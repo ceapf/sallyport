@@ -243,14 +243,7 @@ fn sec_13(image: ImageRef) {
         let lx = Lx::new();
         let r = session_on(&lx, image, "sec13", MANIFEST).await;
         let count = |name: &str| lx.events.list().iter().filter(|e| *e == name).count();
-        let closes = |lx: &Lx| {
-            lx.events
-                .all()
-                .into_iter()
-                .filter(|(e, _)| e == "egress.close")
-                .map(|(_, a)| a)
-                .collect::<Vec<_>>()
-        };
+        let closes = |lx: &Lx| entries(lx, "egress.close");
         async fn close_number(lx: &Lx, n: usize, closes: impl Fn(&Lx) -> Vec<serde_json::Value>) {
             for _ in 0..100 {
                 if closes(lx).len() >= n {
@@ -287,13 +280,7 @@ fn sec_13(image: ImageRef) {
             1,
             "the upstream saw a request"
         );
-        let deny: Vec<_> = lx
-            .events
-            .all()
-            .into_iter()
-            .filter(|(e, _)| e == "egress.deny")
-            .map(|(_, a)| a)
-            .collect();
+        let deny = entries(&lx, "egress.deny");
         assert_eq!(deny.len(), 1, "{deny:?}");
         assert_eq!(deny[0]["reason"], json!("plain-http-unsupported"));
         assert_eq!(deny[0]["target"], json!("http://mock.test/echo-headers"));
@@ -1088,10 +1075,12 @@ fn assert_roots_refused(
 /// (the file type, the owner, the write bits, the size cap, the non-blocking open); the exact
 /// reason is asserted, since a directory or a FIFO with the type check gone still refuses, for
 /// another reason. In-test control, first: the same session against the intact file launches,
-/// intercepts one exchange and is listed. Not covered here: the owner and paths production
-/// requires (root, the system bundles: unit test `production_reads_the_system_bundles_as_root_owned`;
-/// the rig requires the test user), the `fetch`-only session's roots and the Hugging Face
-/// client's (unit tests), and the 4 MiB boundary itself (unit test).
+/// intercepts one exchange and is listed, and its `sandbox.launch` entry records the roots it
+/// loaded (`trust_roots`; control: the workspace's launch args, without which the field is
+/// absent). Not covered here: the owner and paths production requires (root, the system bundles:
+/// unit test `production_reads_the_system_bundles_as_root_owned`; the rig requires the test
+/// user), the `fetch`-only session's roots and the Hugging Face client's (unit tests), and the
+/// 4 MiB boundary itself (unit test).
 #[test]
 fn rt_sec_16_a_tampered_trust_roots_file_refuses_the_launch() {
     use std::os::unix::fs::PermissionsExt;
@@ -1135,6 +1124,14 @@ fn rt_sec_16_a_tampered_trust_roots_file_refuses_the_launch() {
         );
         let started = lx.starter.starts();
         assert_eq!(started, 1, "control: one egress listener started");
+        // The launch entry names the roots the session loaded: the file, its one anchor (the
+        // test CA) and nothing skipped.
+        let launches = entries(&lx, "sandbox.launch");
+        assert_eq!(launches.len(), 1, "{launches:?}");
+        assert_eq!(
+            launches[0]["trust_roots"],
+            json!({ "path": roots.display().to_string(), "anchors": 1, "skipped": 0 })
+        );
 
         let mut refusals = 0;
         let mode = |m: u32| {

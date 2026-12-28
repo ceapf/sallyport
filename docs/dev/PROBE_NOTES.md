@@ -261,6 +261,12 @@ line per fact, with where it was found. Check a note again before relying on it 
   `RESOLVE_IN_ROOT|RESOLVE_NO_SYMLINKS`, a link at or above a destination gives `ELOOP` and an
   absent path `ENOENT`; with `O_NOFOLLOW` a link as the last component would open, so the walk
   never uses it.
+- Seen once (GitHub runner, Podman 4.9.3, crun, rootless, Dec 2026; #591): making that id-mapped
+  copy failed in the probe's `create`, since podman could not remove the copy's `merged` mount point
+  ("device or resource busy"). The half-made layer stayed, and other podman commands then failed for
+  as long as the job ran, 20 minutes: each tried to delete the layer, met the same error and ended
+  with 125 ("loading primary layer store data"). What held the mount point is not known. A probe
+  whose `create` fails refuses the launch.
 - `podman healthcheck run <c>` on Podman 4.9.3 rootless (dev host, Dec 2026; alpine by digest,
   `--network=none`), by case:
   - no health check, whether the image declares none or `--no-healthcheck` disables one the image
