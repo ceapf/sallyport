@@ -8,7 +8,7 @@
 //! same file takes back what other processes free (`common::fill`), and stops short of the floor.
 //! There is no test-only path in the launcher. The fixture is `common::container`; these tests
 //! never skip.
-//! A floor writer test whose disk-free lock never came free has not run: under
+//! A test of the floor whose disk-free lock never came free has not run: under
 //! `scripts/test-run.sh` it lists itself and returns, so its first-pass PASS is not a verdict;
 //! the wrapper re-runs it once and exits 6 if it still cannot run. Outside the wrapper it fails.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -52,10 +52,10 @@ fn serial() -> std::fs::File {
     io_lock(true)
 }
 
-/// The floor writer tests: the disk-free lock first (a mutation run in either worktree frees and
-/// takes gigabytes and so moves their margin), then [`serial`]. `None`:
-/// the lock never came free, so test `name` has not run; under the wrapper it is listed for a
-/// re-run and the caller returns at once.
+/// The tests of the floor, those of a refused launch too: the disk-free lock first (a mutation run
+/// in either worktree frees and takes gigabytes and so moves their margin), then [`serial`].
+/// `None`: the lock never came free, so test `name` has not run; under the wrapper it is listed
+/// for a re-run and the caller returns at once.
 fn floor_serial(name: &str) -> Option<(std::fs::File, std::fs::File)> {
     let disk = disk_free_lock(name)?;
     Some((disk, serial()))
