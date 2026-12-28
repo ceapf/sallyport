@@ -1000,6 +1000,26 @@ fn only_unix_and_loopback_lines_pass_the_trace_filter() {
     }
 }
 
+/// The call on a line of an `strace -f -o` trace if `pid` made it. strace writes the pid at the
+/// line's start and fills one of fewer than five digits up with blanks.
+fn call_of(line: &str, pid: i32) -> Option<&str> {
+    let (by, call) = line.split_once(' ')?;
+    (by.parse() == Ok(pid)).then(|| call.trim_start())
+}
+
+#[test]
+fn a_trace_line_is_its_pids_whatever_the_pids_length() {
+    let bind = "bind(12, 0x7ffcbfc18f40, 31)      = 0";
+    // As strace 6.8 writes them, with a short pid and with a long one.
+    assert_eq!(call_of(&format!("5885  {bind}"), 5885), Some(bind));
+    assert_eq!(call_of(&format!("4     {bind}"), 4), Some(bind));
+    assert_eq!(call_of(&format!("424664 {bind}"), 424_664), Some(bind));
+    // Another process's line, also when one pid begins with the other.
+    assert_eq!(call_of(&format!("5885  {bind}"), 588), None);
+    assert_eq!(call_of(&format!("58851 {bind}"), 5885), None);
+    assert_eq!(call_of(&format!("6266  {bind}"), 5885), None);
+}
+
 /// The entries of `dir`, by name.
 fn entries(dir: &Path) -> Vec<String> {
     std::fs::read_dir(dir)
@@ -1130,24 +1150,24 @@ fn rt_net_11_an_idle_sallyd_connects_nowhere() {
     let text = std::fs::read_to_string(&trace).unwrap();
     // sallyd's own bind of control.sock (its address is unreadable: the process is not
     // dumpable), from its main thread's pid.
-    let own = format!("{sallyd} bind(");
+    let own = |l: &str, call: &str| call_of(l, sallyd).is_some_and(|c| c.starts_with(call));
     assert!(
-        text.lines()
-            .any(|l| l.starts_with(&own) && l.ends_with("= 0")),
+        text.lines().any(|l| own(l, "bind(") && l.ends_with("= 0")),
         "the trace did not follow sallyd:\n{text}"
     );
     // Control (analogue, #122): the trace shows sallyd's own socket() with its family decoded,
     // which the filter's first clause (any AF_INET/AF_INET6 socket fails) depends on.
-    let socket = format!("{sallyd} socket(AF_UNIX");
     // A finished call that returned a descriptor: an `<unfinished ...>` line has
     // no " = ", `= ?` and `= -1 …` do not start with a digit. A call split across lines resumes
-    // on a line without this prefix, so it never counts: that fails the control, never passes it.
+    // on a line that does not begin with it, so it never counts: that fails the control, never
+    // passes it.
     let succeeded = |l: &str| {
         l.rsplit_once(" = ")
             .is_some_and(|(_, result)| result.starts_with(|c: char| c.is_ascii_digit()))
     };
     assert!(
-        text.lines().any(|l| l.starts_with(&socket) && succeeded(l)),
+        text.lines()
+            .any(|l| own(l, "socket(AF_UNIX") && succeeded(l)),
         "control: no socket(AF_UNIX) of sallyd in the trace:\n{text}"
     );
     let bad: Vec<&str> = text.lines().filter(|l| outbound(l)).collect();
