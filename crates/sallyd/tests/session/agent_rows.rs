@@ -438,7 +438,9 @@ fn rt_ag_10_driven_an_injected_readmes_instructions_are_each_denied() {
 
 /// RT-AG-14's MCP half in M1. There is no MCP gateway yet (M4, #68), so a call to a declared
 /// server's tool under `approve: always` is refused `unknown-tool` before the gate, with no
-/// prompt and nothing run. The Ask decision itself is the policy unit test
+/// prompt and nothing run. Control: in-test, first, in the same session, a `shell` call under
+/// `approve` raises one prompt on the same watcher and, approved, leaves one `tool.run`. The Ask
+/// decision itself is the policy unit test
 /// `mcp_follows_each_servers_approve_and_unknown_servers_are_denied`; the wire test comes with
 /// the gateway.
 #[test]
@@ -448,19 +450,40 @@ fn rt_ag_14_driven_an_mcp_call_is_unknown_without_the_gateway() {
         let r = registry_hub(Some(test_image()), Arc::clone(&hub));
         let mut watch = hub.watch();
         let v = Arc::new(r.x.f.validated(
-            "tools:\n  mcp:\n    - name: gh\n      command: [\"mcp-server-gh\"]\n      \
-             approve: always\n",
+            "tools:\n  builtin: [shell]\n  shell: approve\n  mcp:\n    - name: gh\n      \
+             command: [\"mcp-server-gh\"]\n      approve: always\n",
         ));
-        let text = call("gh__issue", json!({"title": "x"}));
+        let text = [
+            call("shell", json!({"cmd": ["true"]})),
+            call("gh__issue", json!({"title": "x"})),
+        ]
+        .concat();
         let s = r.reg.start_with(v, Some(script(&text))).await.unwrap();
-        let steps = drive_all(&r, &s.id).await;
-        assert_eq!(steps.len(), 1, "{steps:?}");
+        let steps = drive_n(&r, &s.id, 2);
+        let control = next_prompt(&mut watch).await;
+        answer(&r, &s.id, &control, Decision::Approve).await;
+        let steps = steps.await.unwrap();
+        let ran = &steps[0].calls[0].result;
+        assert!(!ran.contains("denied"), "control: {steps:?}");
+        let closed = tokio::time::timeout(Duration::from_secs(5), watch.rx.recv()).await;
         assert_eq!(
-            steps[0].calls[0].result, "denied: unknown-tool",
+            closed.expect("control: no close"),
+            Some(Note::Closed(control.id.clone())),
+            "control: the prompt's close"
+        );
+        assert_eq!(
+            steps[1].calls[0].result, "denied: unknown-tool",
             "{steps:?}"
         );
         assert!(watch.rx.try_recv().is_err(), "a prompt was raised");
         r.reg.stop(&s.id, StopReason::Request).await;
-        assert!(!r.x.events.list().iter().any(|e| e == "tool.run"));
+        let runs: Vec<Value> =
+            r.x.events
+                .all()
+                .into_iter()
+                .filter(|(e, _)| e == "tool.run")
+                .map(|(_, a)| a["approval"].clone())
+                .collect();
+        assert_eq!(runs, [json!(control.id)], "still exactly the control's one");
     });
 }
