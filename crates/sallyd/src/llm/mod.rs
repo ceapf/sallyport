@@ -16,6 +16,6 @@ pub mod scripted;
 pub mod server;
 
 #[cfg(test)]
-mod engine_testkit;
+pub(crate) mod engine_testkit;
 #[cfg(test)]
 mod probe_tests;

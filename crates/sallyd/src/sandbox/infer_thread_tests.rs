@@ -183,12 +183,57 @@ async fn a_dropped_half_closes_the_stream_with_bytes_still_on_their_way() {
     drop(open);
 }
 
-/// An engine that answered and closed before it had the request: a write to it fails, and from then
-/// on its answer is there to read, with the error of such a close behind it.
+/// An engine that takes no byte of a request: the write fails, and from then on its answer is there
+/// to read, and what comes behind it.
 struct Answered {
+    /// How a write fails.
+    refuses: io::ErrorKind,
     answer: Vec<u8>,
+    behind: Behind,
     refused: bool,
     reading: Option<Waker>,
+    /// Told as the stream is dropped.
+    closed: std_mpsc::Sender<()>,
+}
+
+/// What an [`Answered`] engine gives once its answer is read.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Behind {
+    /// The end of the stream.
+    End,
+    /// The error of a close with bytes it had not read.
+    Reset,
+    /// Nothing.
+    Silence,
+}
+
+impl Drop for Answered {
+    fn drop(&mut self) {
+        let _ = self.closed.send(());
+    }
+}
+
+/// The backend's half of a connection to an engine that refuses a write with `refuses`, and what
+/// tells that its stream is closed.
+async fn refused(
+    refuses: io::ErrorKind,
+    answer: &[u8],
+    behind: Behind,
+) -> (Way, ProxyHalf, std_mpsc::Receiver<()>) {
+    let (closed, closing) = std_mpsc::channel();
+    let stream = Mutex::new(Some(Answered {
+        refuses,
+        answer: answer.to_vec(),
+        behind,
+        refused: false,
+        reading: None,
+        closed,
+    }));
+    let reach = move |_| Ok(stream.lock().unwrap().take().unwrap());
+    let way = start_with(reach, counted().0).unwrap();
+    let mut half = way.asks().dial(IDS).await.unwrap();
+    half.write_all(b"ask").await.unwrap();
+    (way, half, closing)
 }
 
 impl AsyncRead for Answered {
@@ -203,7 +248,11 @@ impl AsyncRead for Answered {
         }
         let n = buf.remaining().min(self.answer.len());
         if n == 0 {
-            return Poll::Ready(Err(io::ErrorKind::ConnectionReset.into()));
+            return match self.behind {
+                Behind::End => Poll::Ready(Ok(())),
+                Behind::Reset => Poll::Ready(Err(io::ErrorKind::ConnectionReset.into())),
+                Behind::Silence => Poll::Pending,
+            };
         }
         buf.put_slice(&self.answer[..n]);
         self.answer.drain(..n);
@@ -221,7 +270,7 @@ impl AsyncWrite for Answered {
         if let Some(w) = self.reading.take() {
             w.wake();
         }
-        Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()))
+        Poll::Ready(Err(self.refuses.into()))
     }
 
     fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -234,28 +283,39 @@ impl AsyncWrite for Answered {
 }
 
 /// An engine may answer before it has the whole request, and close. Its answer reaches the backend
-/// whole, though it takes no more bytes: only that chat fails then, not the engine.
+/// whole, and then the end it gave, though it takes no more bytes: only that chat fails then, not
+/// the engine.
 #[tokio::test]
 async fn an_answer_is_read_whole_after_a_write_that_failed() {
-    let (kept, _counted) = counted();
-    // More than the pair holds, so that some of it is still unread as the write fails.
+    // More than the pair holds and the thread reads ahead, so some of it is unread for long.
     let answer: Vec<u8> = (0..=255).cycle().take(3 * UP_BYTES).collect();
-    let stream = Mutex::new(Some(Answered {
-        answer: answer.clone(),
-        refused: false,
-        reading: None,
-    }));
-    let reach = move |_| Ok(stream.lock().unwrap().take().unwrap());
-    let way = start_with(reach, kept).unwrap();
-    let mut half = way.asks().dial(IDS).await.unwrap();
-    half.write_all(b"ask").await.unwrap();
-    let mut got = vec![0; answer.len()];
-    soon(half.read_exact(&mut got)).await.unwrap();
-    assert!(got == answer);
-    let end = soon(half.read(&mut [0u8; 4])).await.unwrap_err();
-    assert_eq!(end.kind(), io::ErrorKind::ConnectionReset);
-    let more = half.write(b"more").await.unwrap_err();
-    assert_eq!(more.kind(), io::ErrorKind::BrokenPipe);
+    for refuses in [io::ErrorKind::BrokenPipe, io::ErrorKind::ConnectionReset] {
+        for behind in [Behind::End, Behind::Reset] {
+            let (_way, mut half, _closing) = refused(refuses, &answer, behind).await;
+            let mut got = vec![0; answer.len()];
+            soon(half.read_exact(&mut got)).await.unwrap();
+            assert!(got == answer, "{refuses:?}, {behind:?}");
+            let end = soon(half.read(&mut [0u8; 4])).await.map_err(|e| e.kind());
+            let wanted = match behind {
+                Behind::End => Ok(0),
+                _ => Err(io::ErrorKind::ConnectionReset),
+            };
+            assert_eq!(end, wanted, "{refuses:?}");
+            let more = half.write(b"more").await.unwrap_err();
+            assert_eq!(more.kind(), io::ErrorKind::BrokenPipe);
+        }
+    }
+}
+
+/// An engine that takes no more bytes and says nothing is read on for as long as the backend waits,
+/// and no longer: its stream is closed at once when the backend drops its half.
+#[tokio::test]
+async fn a_silent_engine_is_read_on_until_the_backend_leaves() {
+    let (_way, half, closing) = refused(io::ErrorKind::BrokenPipe, b"", Behind::Silence).await;
+    let early = closing.recv_timeout(Duration::from_millis(100));
+    assert!(early.is_err(), "control: it was closed before");
+    drop(half);
+    told(closing).await;
 }
 
 /// While a stream closes for as long as it likes the daemon's thread goes on, and only a further

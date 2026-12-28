@@ -27,7 +27,7 @@ use tokio::runtime::Runtime;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio::task::JoinSet;
 
-use super::carry::carry;
+use super::carry::{FailedWrite, carry};
 use super::net::{ACCEPT_BACKOFF, NET_SOCK};
 use super::pair::{ProxyHalf, ThreadHalf, pair};
 use super::tunnel::IDLE_LIMIT;
@@ -323,7 +323,7 @@ async fn client<S: AsyncRead + AsyncWrite>(
     place: OwnedSemaphorePermit,
 ) {
     if admission.await.is_ok() {
-        carry(stream, half, IDLE_LIMIT).await;
+        carry(stream, half, FailedWrite::EndsBoth, IDLE_LIMIT).await;
     } else {
         drop(stream);
     }

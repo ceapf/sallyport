@@ -383,7 +383,7 @@ doctor:
 REDTEAM_FILTER := test(/(^|::)rt_/)
 REDTEAM_WSL_TEST := rt_fs_11_wsl_a_windows_executable_does_not_reach_windows
 REDTEAM_WSL_FILTER := test(=$(REDTEAM_WSL_TEST))
-REDTEAM_COUNT := 567
+REDTEAM_COUNT := 569
 REDTEAM_LISTS := target/redteam-lists
 LIST = $(CARGO) nextest list --color never --workspace --message-format oneline
 redteam-lists:
