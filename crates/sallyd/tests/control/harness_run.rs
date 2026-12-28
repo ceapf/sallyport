@@ -132,13 +132,20 @@ fn rt_cli_01_a_harnesss_output_reaches_its_client_escaped() {
 }
 
 /// The id of the one session of `reg`, and what its harness kept in `/tmp/raw`, its length on a
-/// line of its own first; then that harness is told to go on ([`told`]). Blocking.
-fn kept_then_goes(reg: &Registry) -> (String, String) {
+/// line of its own first; then that harness is told to go on ([`told`]). Not before `log`, the
+/// registry's operational log, says that the session has started: it is listed while its harness
+/// is still being launched, and one that goes on then may be gone at the launch's first look.
+/// Blocking.
+fn kept_then_goes(reg: &Registry, log: &Lines) -> (String, String) {
     let read = "[ -s /tmp/raw ] && wc -c </tmp/raw && cat /tmp/raw";
     let end = Instant::now() + Duration::from_secs(60);
     loop {
-        assert!(Instant::now() < end, "no harness kept its bytes");
-        if let Some(s) = reg.list().first() {
+        assert!(
+            Instant::now() < end,
+            "no started harness that kept its bytes"
+        );
+        let started = log.text().contains("\"session started\"");
+        if let Some(s) = reg.list().first().filter(|_| started) {
             let harness = format!("sp-h-{}", s.id);
             let (code, kept) = exec_in(&harness, &["sh", "-c", read]);
             if code == 0 {
@@ -197,8 +204,7 @@ fn rt_cli_01_sally_run_prints_what_its_harness_wrote_escaped() {
     let task = format!("printf '{HOSTILE}' >/tmp/raw; {}", told(&print));
     let (mut out, mut err) = (Vec::new(), Vec::new());
     let (code, (id, kept)) = std::thread::scope(|s| {
-        let reg = Arc::clone(&c.reg);
-        let kept = s.spawn(move || kept_then_goes(&reg));
+        let kept = s.spawn(|| kept_then_goes(&c.reg, &c.log));
         let ask = sally_cli::agent::Ask {
             manifest: &manifest,
             model: Some(model),
@@ -224,6 +230,7 @@ fn rt_cli_01_sally_run_prints_what_its_harness_wrote_escaped() {
     assert!(!printable(raw.as_bytes()), "control: {raw:?}");
 
     assert!(printable(&out), "{out:?}");
+    assert!(printable(&err), "{err:?}");
     let (out, err) = (
         String::from_utf8(out).unwrap(),
         String::from_utf8(err).unwrap(),
