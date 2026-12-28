@@ -17,7 +17,7 @@ use sallyd::sandbox::{
 
 mod common;
 use common::container::*;
-use common::fill::{Fill, Held};
+use common::fill::{Fill, Held, free_now};
 use common::*;
 
 #[test]
@@ -521,6 +521,86 @@ fn rt_ag_09_a_failed_kill_is_tried_again_while_its_entry_waits() {
         x.stop(r).await;
         let ended = ["session.kill_failed", "sandbox.stop"];
         assert_eq!(x.events.list(), [killed, ended].concat());
+    });
+}
+
+/// A podman that writes each `pause` and `unpause` it is asked for to `<at>/calls`, and fails the
+/// next one of a kind once `<at>/fail-<kind>` exists. Otherwise the real one.
+fn unfreezable_podman(at: &std::path::Path, real: &std::path::Path) -> PathBuf {
+    wrap_podman(at, real, |at, real| {
+        format!(
+            "#!/bin/sh\nv=; skip=\nfor a; do\n\
+             if [ -n \"$skip\" ]; then skip=; continue; fi\n\
+             case \"$a\" in --*) [ -z \"$v\" ] && skip=1 ;; *) [ -z \"$v\" ] && v=$a ;; esac\n\
+             done\n\
+             case \"$v\" in pause|unpause)\n\
+             echo \"$v\" >>'{at}/calls'\n\
+             if [ -e '{at}/fail-'\"$v\" ]; then rm '{at}/fail-'\"$v\"; exit 125; fi ;;\n\
+             esac\n\
+             exec '{real}' \"$@\"\n"
+        )
+    })
+}
+
+/// Grows the host file `fill` by 16 MiB at a time, past the headroom of a session of 4 MiB, until
+/// `done`; whether it was within 20 s. More than once, so that space other processes free
+/// meanwhile does not hide the growth that wakes the session's walk.
+async fn grown_until(fill: &Fill, mut done: impl FnMut() -> bool) -> bool {
+    let end = std::time::Instant::now() + Duration::from_secs(20);
+    while std::time::Instant::now() < end {
+        if done() {
+            return true;
+        }
+        fill.down_to(free_now() - (16 << 20));
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    done()
+}
+
+/// RT-AG-09: the walk that measures a session's staged data runs on the frozen container, so a
+/// container that cannot be frozen for it, or thawed after it, is killed. Control: in-test, first
+/// in each session, a walk whose `pause` and `unpause` both work leaves the session running.
+#[test]
+fn rt_ag_09_a_walk_that_cannot_freeze_or_thaw_its_container_kills_the_session() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("launch-unfreezable-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let _cleanup = RemoveOnDrop(dir.clone());
+    rt().block_on(async {
+        let x = Lx::with_podman(|real| unfreezable_podman(&dir, real));
+        let staged = mounts(&[mount("~/code/other", "/workspace/o", "staged")]);
+        let v = x.f.load(&format!("{staged}runtime:\n  stage_size: 4MiB\n"));
+        let mut reasons = Vec::new();
+        for (verb, reason) in [("pause", "pause-failed"), ("unpause", "unpause-failed")] {
+            let _ = std::fs::remove_file(dir.join("calls"));
+            let r = x.launch(&v, verb).await.unwrap();
+            let fill = Fill::at(x.f.root.join("hog"));
+            let walked = || {
+                let calls = std::fs::read_to_string(dir.join("calls")).unwrap_or_default();
+                calls.lines().any(|c| c == "pause") && calls.lines().any(|c| c == "unpause")
+            };
+            assert!(grown_until(&fill, walked).await, "control: no walk");
+            // Behind the walk's own gate, so on a container that is thawed again.
+            let (code, out) = exec(&r, "echo alive").await;
+            assert_eq!((code, out.trim()), (0, "alive"), "control: {verb}");
+
+            let armed = dir.join(format!("fail-{verb}"));
+            std::fs::write(&armed, b"").unwrap();
+            assert!(
+                grown_until(&fill, || !exists(r.container())).await,
+                "a failed {verb} leaves the session running"
+            );
+            assert!(!armed.exists(), "control: no {verb} was failed");
+            reasons.push(reason);
+            let limits = x.events.all().into_iter();
+            let limits: Vec<_> = limits
+                .filter(|(e, _)| e == "session.resource_limit")
+                .map(|(_, a)| a["reason"].as_str().unwrap().to_owned())
+                .collect();
+            assert_eq!(limits, reasons);
+            x.stop(r).await;
+        }
     });
 }
 
