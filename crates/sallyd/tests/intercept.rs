@@ -472,6 +472,72 @@ fn rt_sec_03_a_credential_reaches_only_its_own_grant_host() {
     });
 }
 
+/// The fields of every `event` entry recorded so far, oldest first.
+fn entries(lx: &Lx, event: &str) -> Vec<serde_json::Value> {
+    lx.events
+        .all()
+        .into_iter()
+        .filter(|(e, _)| e == event)
+        .map(|(_, a)| a)
+        .collect()
+}
+
+/// RT-SEC-03, inside a grant host's tunnel: a request naming another host, by its `Host` or by
+/// an absolute-form target, is refused (421 `host-mismatch`, 400 `malformed`) with one
+/// `egress.deny` each, and no head of it reaches the upstream, so the grant's credential never
+/// goes out on a request meant for another host. So is one that follows an accepted request in
+/// the same tunnel. The proxy builds the upstream's `Host` from the CONNECT host, so what the
+/// upstream sees would hide a missing check: the test asserts on the refusal too. Control,
+/// in-test and first: the same request with `Host: mock.test` reaches the upstream. Controls:
+/// `rewrite::check_host` (421) and `rewrite::origin_form` (400); without either, its request is
+/// answered 200 by the upstream.
+#[test]
+fn rt_sec_03_another_host_inside_a_grant_tunnel_is_refused_unforwarded() {
+    rt().block_on(async {
+        let lx = Lx::new();
+        let r = session(&lx, "sec03b").await;
+        let own = get_req("mock.test", "/echo-headers", "");
+        let ok = over(&lx, "sec03b", "mock.test", &own).await;
+        assert!(ok.starts_with("HTTP/1.1 200 "), "control: {ok}");
+        let upstream = &lx.egress.dialer;
+        assert_eq!(upstream.heads().len(), 1, "control: {:?}", upstream.heads());
+        assert!(entries(&lx, "egress.deny").is_empty(), "control");
+
+        let named = get_req("mock3.test", "/echo-headers", "");
+        let other = over(&lx, "sec03b", "mock.test", &named).await;
+        assert!(other.starts_with("HTTP/1.1 421 "), "{other}");
+        assert!(other.ends_with("host-mismatch\n"), "{other}");
+        let absolute = "GET https://mock3.test/echo-headers HTTP/1.1\r\nHost: mock.test\r\n\r\n";
+        let abs = over(&lx, "sec03b", "mock.test", absolute).await;
+        assert!(abs.starts_with("HTTP/1.1 400 "), "{abs}");
+        assert!(abs.ends_with("malformed\n"), "{abs}");
+        let both = over(&lx, "sec03b", "mock.test", &(own + &named)).await;
+        assert!(both.starts_with("HTTP/1.1 200 "), "{both}");
+        assert!(both.contains("HTTP/1.1 421 "), "{both}");
+        assert!(both.ends_with("host-mismatch\n"), "{both}");
+
+        // After the stop, so that nothing can still be on its way. The two that were let through
+        // are the control and the first of the last tunnel.
+        lx.stop(r).await;
+        let heads = upstream.heads();
+        assert_eq!(heads.len(), 2, "a refused head reached it: {heads:?}");
+        let sent = entries(&lx, "egress.request");
+        assert_eq!(sent.len(), 2, "a refused request was let through: {sent:?}");
+        let denied: Vec<_> = entries(&lx, "egress.deny")
+            .iter()
+            .map(|e| (e["host"].clone(), e["reason"].clone()))
+            .collect();
+        assert_eq!(
+            denied,
+            [
+                (json!("mock.test"), json!("host-mismatch")),
+                (json!("mock.test"), json!("malformed")),
+                (json!("mock.test"), json!("host-mismatch")),
+            ]
+        );
+    });
+}
+
 /// RT-SEC-04: a client-supplied copy of the grant header. Controls, a pair: the grant-header drop
 /// in `rewrite::request` and `Prepared::apply`'s `insert` (one value). Each
 /// alone keeps the client's copy away, so this test fails only when both are removed (the drop
