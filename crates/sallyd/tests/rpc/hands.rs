@@ -11,7 +11,7 @@ use sally_core::model::fit::EngineSize;
 use sallyd::approvals::hub::Hub;
 use sallyd::daemon::bundled::Bundled;
 use sallyd::llm::engine::Limits;
-use sallyd::sandbox::{HarnessRequest, ImageRef, RoleRunning};
+use sallyd::sandbox::ImageRef;
 use sallyd::session::taking::OUT_SOCK;
 use sallyd::session::{AGENT_SOCK, HarnessStart, LLM_SOCK, ModelStart};
 
@@ -45,28 +45,17 @@ impl Images {
     }
 }
 
-/// Who launches a session's harness.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum By {
-    /// The session's own start, with a model on the stand-in engine: all its sockets are the
-    /// session's.
-    Session,
-    /// The test, through the launcher, in a session without a model.
-    Test,
-}
-
 /// RT-AG-11 and RT-AG-12's session: a registry session in proxy mode allowing mock.test, with one
 /// rw mount at `~/code/hands` holding `canary.txt`, granting `fs_write`, `fs_delete` and `shell`
 /// (allow, so no call prompts), and its harness, each on its image of `images` (whose entry is the
-/// relay).
+/// relay). The session's own start launches the harness, with a model on the stand-in engine, so
+/// all its sockets are the session's.
 struct Hands {
     reg: Arc<Registry>,
     info: SessionInfo,
     v: ValidatedManifest,
     /// The harness's container.
     harness: String,
-    /// The harness, where the test launched it.
-    launched: Option<RoleRunning>,
     /// The mount's host directory.
     host: PathBuf,
     canary: String,
@@ -88,7 +77,7 @@ fn model_and_harness(x: &Lx) -> ModelStart {
     }
 }
 
-async fn hands(x: &Lx, images: Images, by: By) -> Hands {
+async fn hands(x: &Lx, images: Images) -> Hands {
     let host = x.f.root.join("home/code/hands");
     std::fs::create_dir_all(&host).unwrap();
     let canary = format!("CANARY_HANDS_{:x}", std::process::id());
@@ -112,29 +101,11 @@ async fn hands(x: &Lx, images: Images, by: By) -> Hands {
         x.oplog.clone(),
         Arc::new(Hub::default()),
     );
-    let validated = Arc::new(validated);
-    let (info, launched) = match by {
-        By::Session => {
-            let m = model_and_harness(x);
-            (reg.start_with_model(validated, m).await.unwrap(), None)
-        }
-        By::Test => {
-            let info = reg.start(validated).await.unwrap();
-            let paths = x.session_paths(&info.id);
-            let sockets = paths.harness_sockets();
-            let req = HarnessRequest {
-                default_image: Some(images.harness.clone()),
-                ..x.harness_at(&v, paths)
-            };
-            let launched = x.launcher.launch_harness(req).await.unwrap();
-            output_taken(&sockets).await;
-            (info, Some(launched))
-        }
-    };
+    let m = model_and_harness(x);
+    let info = reg.start_with_model(Arc::new(validated), m).await.unwrap();
     Hands {
         reg,
         harness: format!("sp-h-{}", info.id),
-        launched,
         info,
         v,
         host,
@@ -144,11 +115,7 @@ async fn hands(x: &Lx, images: Images, by: By) -> Hands {
 }
 
 impl Hands {
-    /// The harness that the test launched, if it did, then the session.
-    async fn stop(self, x: &Lx) {
-        if let Some(launched) = self.launched {
-            x.launcher.stop_role(launched).await.unwrap();
-        }
+    async fn stop(self) {
         assert_eq!(
             self.reg.stop(&self.info.id, StopReason::Request).await,
             Some(StopOutcome::Stopped)
@@ -395,7 +362,7 @@ fn the_built_harness_has_no_hands() {
 fn ag_11(images: Images) {
     rt().block_on(async {
         let x = Lx::new();
-        let h = hands(&x, images, By::Session).await;
+        let h = hands(&x, images).await;
         let c = h.harness.clone();
         let home = x.f.root.join("home");
 
@@ -546,24 +513,24 @@ fn ag_11(images: Images) {
                 .all(|d| !d.contains("session: Some(") || d.contains(&own)),
             "seed {seed}: {debug:#?}"
         );
-        h.stop(&x).await;
+        h.stop().await;
     });
 }
 
-/// RT-AG-12: the workspace cannot reach the harness sockets (#149). Beside a live harness that
-/// serves `agent.sock` (the registry's) and `llm.sock` (bound by this test), with its shim on
-/// `127.0.0.1:8080`, from inside the session's workspace:
-/// 1. `agent.sock` and `llm.sock` under `/run/sallyport`, under the harness socket directory's
-///    host path and under the climb from the workspace's socket directory are all absent, while
-///    `/run/sallyport` itself is present;
+/// RT-AG-12: the workspace cannot reach the harness sockets (#149). Beside the live harness of a
+/// session's own start, with its three sockets and its shim on `127.0.0.1:8080`, from inside the
+/// session's workspace:
+/// 1. `agent.sock`, `llm.sock` and `out.sock` under `/run/sallyport`, under the harness socket
+///    directory's host path and under the climb from the workspace's socket directory are all
+///    absent, while `/run/sallyport` itself is present;
 /// 2. a connect to `127.0.0.1:8080` fails `ECONNREFUSED`, and the busybox HTTP client fails on
 ///    `/v1/models`: as the workspace has it, and with its proxy variable unset, where the client
 ///    itself says that `127.0.0.1` refused the connection (with it set, the request goes to the
 ///    proxy).
 ///
 /// Controls, asserted first: (1) the product workspace argv with the harness socket directory
-/// as the source of `/run/sallyport` finds both sockets there; with that directory bound at its
-/// host path and at the climb's landing path it finds them there; (2) (analogue) the same two
+/// as the source of `/run/sallyport` finds all three sockets there; with that directory bound at
+/// its host path and at the climb's landing path it finds them there; (2) (analogue) the same two
 /// probes succeed inside the harness, and the same connect and the same client, its proxy
 /// variable unset, reach a listener on the workspace's own loopback.
 #[test]
@@ -583,22 +550,14 @@ fn the_built_workspace_reaches_no_harness_socket() {
 fn ag_12(images: Images) {
     rt().block_on(async {
         let x = Lx::new();
-        let h = hands(&x, images, By::Test).await;
+        let h = hands(&x, images).await;
         let paths = x.session_paths(&h.info.id);
         let hs = paths.harness_sockets();
-        let record = Recorder::of_session(
-            x.events.clone() as Arc<dyn AuditSink>,
-            h.info.id.clone(),
-            sallyd::approvals::action::ContentKey::fresh().unwrap(),
-            AuditLevel::Full,
-        );
-        let (crash, _) = sallyd::daemon::crash::CrashReporter::channel();
-        let llm = serve_model(&hs, record, &load_script("hello.jsonl"), crash);
         let hc = h.harness.clone();
         llm_relay_ready(&hc).await;
         let ws = format!("sp-ws-{}", h.info.id);
         let up = climb(&paths.workspace_sockets(), &hs);
-        let socks = ["agent.sock", "llm.sock"];
+        let socks = ["agent.sock", "llm.sock", "out.sock"];
 
         // (1)
         let under: Vec<String> = socks
@@ -673,7 +632,6 @@ fn ag_12(images: Images) {
             out.contains("127.0.0.1") && out.contains("Connection refused"),
             "{out}"
         );
-        llm.shutdown().await;
-        h.stop(&x).await;
+        h.stop().await;
     });
 }
