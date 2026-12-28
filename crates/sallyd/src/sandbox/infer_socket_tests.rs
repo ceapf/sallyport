@@ -374,25 +374,41 @@ async fn answered_early(
         let read = conn.read(&mut [0u8; 1024]).await.unwrap();
         assert!(read > 0, "control: the request had begun");
         conn.write_all(answer.as_bytes()).await.unwrap();
-        // More than the socket holds is still to come: it never gets the whole request.
+        let unread = usize::try_from(rustix::io::ioctl_fionread(&conn).unwrap()).unwrap();
+        assert!(read + unread < LONG_TEXT, "control: it has it all");
     };
     let both = async { tokio::join!(backend.complete(chat), engine).0 };
     let got = tokio::time::timeout(WAIT, both).await;
     (got.expect("no end"), backend, lost)
 }
 
-/// Over a real socket and the instance's thread: an engine that answers 400 and closes before it
-/// has the whole of a large request fails that chat alone, and the next one is served, 50 times.
-/// One that closes without an answer has ended early, and is lost.
-async fn an_early_answer_fails_its_chat_alone(name: &str, stream: bool) {
-    let r = Rig::new(name);
+/// Bytes of the text of a request that is nearly as long as one may be, more than a socket holds.
+const LONG_TEXT: usize = MAX_BODY - 1024;
+
+/// Rounds of one test of an early answer. Without the control each loses the engine in about every
+/// second one. A round prepares a request of 4 MiB, so 25 keep a test short, also in a mutation run
+/// on a busy machine.
+const ROUNDS: usize = 25;
+
+/// An answer of 400 with nothing behind its head, and one with a body of its own.
+const REFUSAL: &str = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n";
+const REFUSAL_WITH_BODY: &str =
+    "HTTP/1.1 400 Bad Request\r\nContent-Length: 20\r\n\r\n{\"error\":\"too long\"}";
+
+fn engine_at(r: &Rig) -> tokio::net::UnixListener {
     let listener = UnixListener::bind(r.short_name()).unwrap();
     listener.set_nonblocking(true).unwrap();
-    let listener = tokio::net::UnixListener::from_std(listener).unwrap();
-    let long = chat(&"x".repeat(MAX_BODY - 1024), stream);
-    let refusal = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n";
+    tokio::net::UnixListener::from_std(listener).unwrap()
+}
+
+/// Over a real socket and the instance's thread: an engine that says `refusal` and closes before it
+/// has the whole of a large request fails that chat alone, and the next one is served, each round.
+async fn an_early_answer_fails_its_chat_alone(name: &str, stream: bool, refusal: &str) {
+    let r = Rig::new(name);
+    let listener = engine_at(&r);
+    let long = chat(&"x".repeat(LONG_TEXT), stream);
     let mut wrong = Vec::new();
-    for _ in 0..50 {
+    for _ in 0..ROUNDS {
         let (got, backend, mut lost) = answered_early(&r, &listener, long.clone(), refusal).await;
         let told = lost.try_recv();
         if !matches!(got, Err(BackendError::Status(400))) || told.is_ok() {
@@ -409,22 +425,45 @@ async fn an_early_answer_fails_its_chat_alone(name: &str, stream: bool) {
         let next = next.expect("the next chat waits");
         assert!(matches!(next, Ok(Reply::Whole(_))), "{next:?}");
     }
-    assert!(wrong.is_empty(), "{} of 50: {wrong:?}", wrong.len());
-    let (got, _, mut lost) = answered_early(&r, &listener, long, "").await;
-    assert_eq!(got.unwrap_err(), BackendError::Lost);
-    assert_eq!(lost.try_recv(), Ok(Loss::EarlyEnd));
+    assert!(wrong.is_empty(), "{} of {ROUNDS}: {wrong:?}", wrong.len());
 }
 
 /// RT-INF-08, a chat that asks for a whole reply ([`an_early_answer_fails_its_chat_alone`]).
 #[tokio::test]
 async fn rt_inf_08_an_answer_before_the_whole_request_fails_that_chat_alone() {
-    an_early_answer_fails_its_chat_alone("early", false).await;
+    an_early_answer_fails_its_chat_alone("early", false, REFUSAL).await;
+}
+
+/// RT-INF-08, the same with an answer that has a body.
+#[tokio::test]
+async fn rt_inf_08_an_early_answer_with_a_body_fails_that_chat_alone() {
+    an_early_answer_fails_its_chat_alone("early-body", false, REFUSAL_WITH_BODY).await;
 }
 
 /// RT-INF-08, the same for a chat that asks for a stream.
 #[tokio::test]
 async fn rt_inf_08_an_early_answer_to_a_streamed_chat_fails_that_chat_alone() {
-    an_early_answer_fails_its_chat_alone("early-stream", true).await;
+    an_early_answer_fails_its_chat_alone("early-stream", true, REFUSAL).await;
+}
+
+/// RT-INF-08, a stream, and an answer that has a body.
+#[tokio::test]
+async fn rt_inf_08_an_early_answer_with_a_body_to_a_streamed_chat_fails_that_chat_alone() {
+    an_early_answer_fails_its_chat_alone("early-stream-body", true, REFUSAL_WITH_BODY).await;
+}
+
+/// An engine that closes before it has the whole of a large request, and says nothing, has ended
+/// early, and is lost: a close with bytes it had not read is a reset.
+#[tokio::test]
+async fn an_engine_that_closes_in_a_request_without_an_answer_has_ended_early() {
+    let r = Rig::new("early-close");
+    let listener = engine_at(&r);
+    for stream in [false, true] {
+        let long = chat(&"x".repeat(LONG_TEXT), stream);
+        let (got, _, mut lost) = answered_early(&r, &listener, long, "").await;
+        assert_eq!(got.unwrap_err(), BackendError::Lost, "stream: {stream}");
+        assert_eq!(lost.try_recv(), Ok(Loss::EarlyEnd), "stream: {stream}");
+    }
 }
 
 /// A handle of no instance, and one whose `Debug` names its session and nothing of the launcher.

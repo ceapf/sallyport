@@ -247,8 +247,8 @@ async fn a_write_that_takes_nothing_ends_both_directions() {
     assert_eq!(e.kind(), io::ErrorKind::BrokenPipe);
 }
 
-/// An engine is read on only when the write failed since it has closed. After any other failure it
-/// may still be there, with a part of a request and nothing to say: both directions end.
+/// An engine is read on only when the write failed since it has closed, or reads no more. After any
+/// other failure it may wait for the rest of a request, with nothing to say: both directions end.
 #[tokio::test]
 async fn a_failed_write_to_an_engine_that_may_be_there_ends_both_directions() {
     let failed = FailedWrite::ReadsWhatAClosedPeerSent;

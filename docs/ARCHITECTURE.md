@@ -2313,8 +2313,9 @@ sallyport/
   even when the backend gives a connect up: the thread then closes it. A backend that drops its half
   is done with the engine, so the stream is closed at once and nothing more is delivered. An engine
   that answers and closes before it took the whole request is read to its end all the same: a write
-  that fails since it has closed ends that direction alone, unlike one to a client of `net.sock`, and
-  any other failure ends both (`FailedWrite` in `egress/carry.rs`). While a
+  that fails since it has closed, or reads no more, ends that direction alone, unlike one to a client
+  of `net.sock`, and any other failure ends both (`FailedWrite` in `egress/carry.rs`). An engine that
+  reads no more and stays silent is waited for until the backend's limits (§4.4). While a
   close waits, the next connect to the same engine waits behind it. Once the engine was ready, a wait
   past the backend's connect limit (5 s) loses it, and its session ends `model-lost`; before that the
   start goes on trying until its own limit (300 s). The instance's stop does not wait for this thread,

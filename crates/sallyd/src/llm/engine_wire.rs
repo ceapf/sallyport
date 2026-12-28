@@ -75,7 +75,7 @@ fn fixed(method: Method, path: &'static str) -> hyper::http::request::Builder {
 const READ: usize = 16_384;
 
 /// Every byte read is counted; the one past the cap fails the read. A write that fails since the
-/// engine has closed counts as done: the engine may have answered before it had the whole
+/// engine has closed, or reads no more, counts as done: it may have answered before it had the whole
 /// request, and the reads tell, by that answer or by the end of the stream. The instance's thread
 /// reads on after the same two failures (`egress/carry.rs`, `FailedWrite`).
 struct Counted<S> {

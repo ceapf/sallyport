@@ -33,9 +33,9 @@ pub enum FailedWrite {
     /// They end too: a client of `net.sock` that takes nothing reads no reply any more.
     EndsBoth,
     /// An engine may answer before it has the whole request, and close. So a write that fails since
-    /// it has closed ends its own direction alone, and what the engine sent is read to its end. Any
-    /// other failure ends both: the engine may still be there then, with a part of a request, and
-    /// the backend would wait for an answer to it.
+    /// it has closed, or reads no more, ends its own direction alone, and what the engine sends is
+    /// read to its end; one that is still there and silent is waited for until the backend's
+    /// limits. Any other failure ends both: the engine may wait for the rest of a request then.
     ReadsWhatAClosedPeerSent,
 }
 

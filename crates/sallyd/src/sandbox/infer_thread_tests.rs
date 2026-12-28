@@ -311,7 +311,14 @@ async fn an_answer_is_read_whole_after_a_write_that_failed() {
 /// and no longer: its stream is closed at once when the backend drops its half.
 #[tokio::test]
 async fn a_silent_engine_is_read_on_until_the_backend_leaves() {
-    let (_way, half, closing) = refused(io::ErrorKind::BrokenPipe, b"", Behind::Silence).await;
+    let (_way, mut half, closing) = refused(io::ErrorKind::BrokenPipe, b"", Behind::Silence).await;
+    // The stream has refused a write once the pair takes no more.
+    let refusal = async {
+        while half.write(b"more").await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    soon(refusal).await;
     let early = closing.recv_timeout(Duration::from_millis(100));
     assert!(early.is_err(), "control: it was closed before");
     drop(half);
