@@ -397,6 +397,9 @@ fn ran(f: &Fx) -> Vec<Bound> {
     f.exec.ran.lock().unwrap().clone()
 }
 
+/// RT-AG-02 (a): a call nobody answers is denied `timeout` and never runs, and an approve after
+/// that is refused and recorded under the prompt's id. Control: in-test, first, the same call
+/// approved.
 #[tokio::test(start_paused = true)]
 async fn rt_ag_02_a_a_call_nobody_answers_times_out_and_never_runs() {
     let f = fx(Duration::from_secs(30), 5);
@@ -413,7 +416,18 @@ async fn rt_ag_02_a_a_call_nobody_answers_times_out_and_never_runs() {
         decide(&f.desk, &p.id, Decision::Approve, ME).await,
         Err(DecideError::UnknownId)
     );
+    assert_refused_unknown(&f, &p);
     assert_eq!(ran(&f).len(), 1);
+}
+
+/// The last entry is the refusal of a decision on `p`, which is not pending any more.
+fn assert_refused_unknown(f: &Fx, p: &Prompt) {
+    let rows = f.sink.rows();
+    let last = rows.last().expect("an entry");
+    assert_eq!(last.event, "approval.decide", "{last:?}");
+    assert_eq!(last.decision.as_deref(), Some("refuse"), "{last:?}");
+    assert_eq!(last.args["id"], p.id.as_str(), "{last:?}");
+    assert_eq!(last.args["reason"], "unknown-id", "{last:?}");
 }
 
 /// The in-test control of RT-AG-02 a and b: the same call, approved, on the same connection
@@ -438,6 +452,9 @@ async fn rt_ag_02_b_a_denied_call_never_runs() {
     assert_eq!(ran(&f).len(), 1);
 }
 
+/// RT-AG-02 (c): an approval runs its call once. A second decision on it, and one on a cancelled
+/// call's prompt, is refused `unknown-id` and recorded; an identical call asks again. Control:
+/// the first leg, approved.
 #[tokio::test]
 async fn rt_ag_02_c_an_approval_runs_once_and_is_never_reused() {
     let f = fx(Duration::from_secs(300), 5);
@@ -483,6 +500,7 @@ async fn rt_ag_02_c_an_approval_runs_once_and_is_never_reused() {
         decide(&f.desk, &third.id, Decision::Approve, ME).await,
         Err(DecideError::UnknownId)
     );
+    assert_refused_unknown(&f, &third);
     c.send(&touch(4)).await;
     let fourth = shown(&f, 4).await;
     assert_ne!(fourth.id, third.id);
@@ -493,6 +511,9 @@ async fn rt_ag_02_c_an_approval_runs_once_and_is_never_reused() {
     assert_eq!(ran(&f).len(), 1);
 }
 
+/// RT-AG-02 (d): other arguments under a pending call's id are refused `duplicate-id` on the same
+/// connection, and are a call of their own on another. Control: the approved call, which runs
+/// once with the arguments its prompt showed.
 #[tokio::test]
 async fn rt_ag_02_d_other_arguments_under_the_same_id_never_run_as_the_approved_ones() {
     let f = fx(Duration::from_secs(300), 5);
@@ -510,6 +531,7 @@ async fn rt_ag_02_d_other_arguments_under_the_same_id_never_run_as_the_approved_
     .await;
     let dup = a.recv().await;
     assert_eq!(dup["error"]["code"], -32600);
+    assert_eq!(dup["error"]["data"]["reason"], "duplicate-id");
     assert_eq!(f.exec.prepared.load(Ordering::SeqCst), 1);
     // Same id on another connection: a call of its own, with its own prompt and digest.
     b.send(&call(
@@ -665,6 +687,9 @@ async fn rt_ag_14_a_fetch_write_waits_for_approval_and_is_denied_on_timeout() {
     assert_eq!(f.shown.prompts.lock().unwrap().len(), 2);
 }
 
+/// RT-AG-02: a call that cannot be prepared is denied with its reason, and each denial has its
+/// `tool.deny` with that reason and the tool. The two calls are each other's control: each has a
+/// reason of its own.
 #[tokio::test]
 async fn a_call_the_executor_cannot_prepare_is_denied_and_audited() {
     let f = fx(Duration::from_secs(30), 5);
@@ -677,6 +702,9 @@ async fn a_call_the_executor_cannot_prepare_is_denied_and_audited() {
     c.send(&call(2, "shell", json!({"cmd": "not a list"})))
         .await;
     assert_eq!(text(&c.recv().await), "denied: bad-arguments");
+    let e = f.sink.last("tool.deny");
+    assert_eq!(e["code"], "bad-arguments");
+    assert_eq!(e["tool"], "shell");
 }
 
 /// The tool name whose preparation panics in [`Recording`].
