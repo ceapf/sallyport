@@ -208,39 +208,67 @@ async fn a_streamed_reply_is_server_sent_events_then_done() {
     assert_eq!(resp["content_mac"], mac(passed.as_bytes()));
 }
 
-/// `llm.response` says how many bytes of reasoning the backend left out: of a whole reply, one
-/// over the cap, a stream and a failure. Control: with none left out it has no such member. A chat's count is its
-/// own: the second chat of a server has what the first had.
+/// Asks a server whose backend is `fake` twice. Each `llm.response` says that as many bytes of
+/// reasoning were left out as the backend says, and has no such member if it says none. A chat's
+/// count is its own: the second chat has what the first had.
+async fn left_out_is_told(stream: bool, fake: Fake) {
+    let told = (fake.thinks > 0).then(|| json!(fake.thinks));
+    let case = format!("{stream} {:?} {}", fake.fail, fake.whole_bytes);
+    let (llm, _, sink) = setup_with(fake);
+    for asked in 1..=2 {
+        exchange(&llm, &post(&chat(json!({"stream": stream})))).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while sink.events().len() < 2 * asked {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let entry = sink.last("llm.response");
+        let bytes = entry.get("reasoning_bytes").cloned();
+        assert_eq!(bytes, told, "{case} {asked}");
+    }
+}
+
+/// `llm.response` says how many bytes of reasoning the backend left out: of a whole reply, a stream
+/// and a failure. Control: with none left out it has no such member.
 #[tokio::test]
 async fn an_entry_says_how_much_reasoning_was_left_out() {
-    for (thinks, told) in [(0, None), (7, Some(json!(7)))] {
-        for (stream, fail, whole_bytes) in [
-            (false, None, 0),
-            (false, None, MAX_RESPONSE + 1),
-            (true, None, 0),
-            (false, Some(BackendError::Busy), 0),
+    for thinks in [0, 7] {
+        for (stream, fail) in [
+            (false, None),
+            (true, None),
+            (false, Some(BackendError::Busy)),
         ] {
-            let (llm, _, sink) = setup_with(Fake {
+            let fake = Fake {
                 thinks,
                 fail,
-                whole_bytes,
                 ..Fake::default()
-            });
-            for asked in 1..=2 {
-                exchange(&llm, &post(&chat(json!({"stream": stream})))).await;
-                tokio::time::timeout(Duration::from_secs(5), async {
-                    while sink.events().len() < 2 * asked {
-                        tokio::task::yield_now().await;
-                    }
-                })
-                .await
-                .unwrap();
-                let entry = sink.last("llm.response");
-                let bytes = entry.get("reasoning_bytes").cloned();
-                assert_eq!(bytes, told, "{stream} {fail:?} {whole_bytes} {asked}");
-            }
+            };
+            left_out_is_told(stream, fake).await;
         }
     }
+}
+
+/// The same of a whole reply over the cap. The control is a test of its own, the next one: these
+/// replies are large, and a test has a limit in mutation runs.
+#[tokio::test]
+async fn an_entry_of_a_reply_over_the_cap_says_how_much_reasoning_was_left_out() {
+    let fake = Fake {
+        thinks: 7,
+        whole_bytes: MAX_RESPONSE + 1,
+        ..Fake::default()
+    };
+    left_out_is_told(false, fake).await;
+}
+
+#[tokio::test]
+async fn an_entry_of_a_reply_over_the_cap_says_nothing_of_reasoning_when_none_was_left_out() {
+    let fake = Fake {
+        whole_bytes: MAX_RESPONSE + 1,
+        ..Fake::default()
+    };
+    left_out_is_told(false, fake).await;
 }
 
 /// RT-INF-05 (llm.sock half): endpoints other than the two served are 404 and recorded; image

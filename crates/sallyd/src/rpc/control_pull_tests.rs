@@ -9,7 +9,7 @@ use std::sync::{OnceLock, Weak};
 use sally_core::library::{Entry, LibraryError};
 
 use super::*;
-use crate::hf::testkit::{Hub as MockHub, STALL, gguf, gguf_of, list_json, reply, sha};
+use crate::hf::testkit::{Hub as MockHub, STALL, found, gguf, gguf_of, list_json, reply, sha};
 use crate::hf::{PullError, Underway};
 
 /// The bytes a pull gathers before it writes them to the partial.
@@ -489,19 +489,47 @@ fn auths(hub: &MockHub, from: usize) -> Vec<Option<String>> {
     hub.seen()[from..].iter().map(|s| s.auth.clone()).collect()
 }
 
-/// With `HF_TOKEN` stored, a pull that does not ask for it sends no `Authorization`. The
-/// control first: the same store and Hub, asked with `use_token`, carries it on every hop to the
-/// Hub. Both entries say which it was, and the value is in no entry and no reply.
+/// A Hub that sends every request for a file on, first to another path of the API host, then to
+/// the CDN, which answers `files`.
+fn sending_on(files: Vec<(&'static str, Vec<u8>)>) -> MockHub {
+    let list = {
+        let listed: Vec<(&str, &[u8])> = files.iter().map(|(n, b)| (*n, b.as_slice())).collect();
+        list_json(&listed)
+    };
+    MockHub::new(move |seen, _| {
+        if seen.path.starts_with("/api/") {
+            return reply("200 OK", &[], &list);
+        }
+        let (name, bytes) = files
+            .iter()
+            .find(|(n, _)| seen.path.ends_with(&format!("/{n}")))
+            .expect("a file of the list");
+        if seen.host != "huggingface.co" {
+            return reply("200 OK", &[], bytes);
+        }
+        if seen.path.starts_with("/moved/") {
+            return found(&format!("https://cdn-lfs.hf.co/{name}"));
+        }
+        found(&format!("/moved/{name}"))
+    })
+}
+
+/// With `HF_TOKEN` stored, a pull that does not ask for it sends no `Authorization` on any hop:
+/// the list, the file, a redirect on the API host and one to the CDN. The control first: the same
+/// store and Hub, asked with `use_token`, carries it on every hop to the API host and not to the
+/// CDN. Both entries say which it was, and the value is in no entry and no reply.
 #[tokio::test]
 async fn rt_mdl_11_a_pull_that_does_not_ask_carries_no_token() {
-    let hub = serving(vec![("a.gguf", gguf("asks")), ("b.gguf", gguf("does not"))]);
+    let hub = sending_on(vec![("a.gguf", gguf("asks")), ("b.gguf", gguf("does not"))]);
     let f = storing("pull-token", &hub, &["HF_TOKEN"]);
     let mut w = f.connect_storing();
     let value = stored("HF_TOKEN");
     let asked = w.call("models.pull", ask_with_token("a.gguf")).await;
     assert!(asked.get("result").is_some(), "control: {asked}");
     let bearer = Some(format!("Bearer {value}"));
-    assert_eq!(auths(&hub, 0), [bearer.clone(), bearer], "control");
+    let api = [bearer.clone(), bearer.clone(), bearer];
+    assert_eq!(auths(&hub, 0)[..3], api, "control: the API host's hops");
+    assert_eq!(auths(&hub, 3), [None], "control: the CDN's");
     for event in ["rpc.request", "model.pull"] {
         assert_eq!(f.sink.last(event)["token"], json!(true), "{event}");
     }
@@ -509,7 +537,7 @@ async fn rt_mdl_11_a_pull_that_does_not_ask_carries_no_token() {
     let from = hub.seen().len();
     let plain = w.call("models.pull", ask("b.gguf")).await;
     assert!(plain.get("result").is_some(), "{plain}");
-    assert_eq!(auths(&hub, from), [None, None]);
+    assert_eq!(auths(&hub, from), [None, None, None, None]);
     for event in ["rpc.request", "model.pull"] {
         assert_eq!(f.sink.last(event)["token"], json!(false), "{event}");
     }

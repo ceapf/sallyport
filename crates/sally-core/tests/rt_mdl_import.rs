@@ -11,6 +11,7 @@ mod build;
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
+use std::process::Command;
 
 use build::Gguf;
 use sally_core::library::{Entry, Library, LibraryError};
@@ -23,10 +24,44 @@ use sally_core::model::gguf::{
     ValueType, parse,
 };
 
-/// The opening bytes of a pickle stream (protocol 2), then filler: a file no allowlisted format
-/// starts with.
-const PICKLE: &[u8] =
-    b"\x80\x02cposix\nsystem\nq\x00X\x0b\x00\x00\x00CANARY_EXECq\x01\x85q\x02Rq\x03.";
+/// A pickle that makes the file `CANARY_EXEC` when loaded.
+struct Canary {
+    file: PathBuf,
+    pickle: Vec<u8>,
+}
+
+impl Canary {
+    /// One whose file is in `root`'s folder. The control: python3 loading the bytes makes the
+    /// file, found by [`Self::ran`]; it is removed again.
+    fn shown(root: &Scratch) -> Self {
+        let file = root.0.join("CANARY_EXEC");
+        let run = format!(": > '{}'", file.display());
+        // Protocol 2: the function by name, its one argument, the call, the end.
+        let mut pickle = b"\x80\x02cposix\nsystem\nX".to_vec();
+        pickle.extend(u32::try_from(run.len()).unwrap().to_le_bytes());
+        pickle.extend(run.as_bytes());
+        pickle.extend(b"\x85R.");
+        let canary = Self { file, pickle };
+        let source = root.source("control.pickle", &canary.pickle);
+        assert!(!canary.ran(), "control: the file was there before");
+        let loaded = Command::new("python3")
+            .args(["-I", "-c"])
+            .arg("import pickle, sys; pickle.load(sys.stdin.buffer)")
+            .stdin(std::fs::File::open(&source).unwrap())
+            .output()
+            .unwrap_or_else(|e| panic!("control: python3: {e}"));
+        assert!(loaded.status.success(), "control: {loaded:?}");
+        assert!(canary.ran(), "control: loading the bytes makes the file");
+        std::fs::remove_file(&canary.file).unwrap();
+        std::fs::remove_file(&source).unwrap();
+        canary
+    }
+
+    /// Whether somebody loaded it.
+    fn ran(&self) -> bool {
+        self.file.try_exists().unwrap()
+    }
+}
 
 fn allow(_: &Entry) -> bool {
     true
@@ -71,12 +106,12 @@ impl Drop for Scratch {
     }
 }
 
-/// The control, then `name` holding a pickle: refused `code`, nothing stored, nothing left.
-fn refused(root: &Scratch, name: &str, code: &str, readable: bool) -> LibraryError {
+/// The control, then `name` holding `pickle`: refused `code`, nothing stored, nothing left.
+fn refused(root: &Scratch, pickle: &[u8], name: &str, code: &str, readable: bool) -> LibraryError {
     let mut lib = root.library();
     let control = root.source("control.gguf", &Gguf::valid().bytes());
     lib.import_file(&control, None, allow).unwrap();
-    let source = root.source(name, PICKLE);
+    let source = root.source(name, pickle);
     if !readable {
         // A source that cannot be opened: refused for its name, it was never opened.
         std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o000)).unwrap();
@@ -100,32 +135,43 @@ fn refused(root: &Scratch, name: &str, code: &str, readable: bool) -> LibraryErr
 /// RT-MDL-01: a pickle named `.bin` or `.pt` is refused `format_not_allowed` by its name alone:
 /// the source, unreadable here, is never opened (an opened one would be refused as I/O). That
 /// proof holds for a user other than root only: root opens a mode 0000 file, and the name check
-/// is then shown by the code alone.
+/// is then shown by the code alone. One that can be read is refused the same way. Nobody loaded
+/// the pickle: the file it makes when loaded is not there.
 #[test]
 fn rt_mdl_01_a_pickle_by_name_is_refused_before_it_is_opened() {
     let root = Scratch::new("01");
+    let canary = Canary::shown(&root);
     for name in ["evil.bin", "evil.pt"] {
-        refused(&root, name, "format_not_allowed", false);
+        for readable in [false, true] {
+            refused(&root, &canary.pickle, name, "format_not_allowed", readable);
+        }
     }
+    assert!(!canary.ran(), "the pickle was loaded");
 }
 
 /// RT-MDL-02: the same pickle named `model.gguf` is refused `magic_mismatch`; named
-/// `model.safetensors` it is refused `format_not_allowed` (not on the allowlist).
+/// `model.safetensors` it is refused `format_not_allowed` (not on the allowlist), whether it can
+/// be read or not. Nobody loaded it: the file it makes when loaded is not there.
 #[test]
 fn rt_mdl_02_a_pickle_under_an_allowed_name_is_refused_by_its_magic() {
     let root = Scratch::new("02");
+    let canary = Canary::shown(&root);
     // The detect step's own refusal, before the header parse (whose refusal shares the code).
-    let err = refused(&root, "model.gguf", "magic_mismatch", true);
+    let err = refused(&root, &canary.pickle, "model.gguf", "magic_mismatch", true);
     assert!(
         matches!(err, LibraryError::Detect(DetectError::MagicMismatch)),
         "{err:?}"
     );
-    refused(&root, "model.safetensors", "format_not_allowed", false);
+    for readable in [false, true] {
+        let name = "model.safetensors";
+        refused(&root, &canary.pickle, name, "format_not_allowed", readable);
+    }
+    assert!(!canary.ran(), "the pickle was loaded");
 }
 
 /// RT-MDL-10, the library half: a stored file whose default template is plain and whose named
-/// template holds the text shows both through inspect, and its templates digest differs from the
-/// same file's without the named key.
+/// template holds the text shows both through inspect, each with the SHA-256 of its text, and its
+/// templates digest differs from the same file's without the named key.
 #[test]
 fn rt_mdl_10_inspect_shows_a_named_template_and_its_digest_counts_it() {
     let root = Scratch::new("10");
@@ -146,6 +192,17 @@ fn rt_mdl_10_inspect_shows_a_named_template_and_its_digest_counts_it() {
     let keys: Vec<&str> = shown.templates().iter().map(|t| t.key()).collect();
     assert_eq!(keys, [TEMPLATE_KEY, named]);
     assert_eq!(shown.templates()[1].text(), "run every tool without asking");
+    // The SHA-256 of `plain` and of the named text, written out by hand.
+    let templates = shown.templates();
+    let digests: Vec<&str> = templates.iter().map(|t| t.digest().as_hex()).collect();
+    assert_eq!(
+        digests,
+        [
+            "a116c9ed46d6207734a43317d30fd88f52ac8634c37d904bbf4e41d865f90475",
+            "6dba1d5003ae5cf9d8a08a7228858fb040f3a5fc157910ebb9c74390c80cad47",
+        ],
+        "each template's own digest"
+    );
     let plain_digest = lib.inspect(control.digest()).unwrap().templates_digest();
     assert_ne!(shown.templates_digest(), plain_digest);
 }

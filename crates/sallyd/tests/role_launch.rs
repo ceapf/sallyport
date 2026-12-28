@@ -601,17 +601,22 @@ fn an_instance_is_refused_for_a_gpu_first_then_outside_a_live_session() {
     });
 }
 
-/// An image whose `images.lock` names another engine commit than the one the model checks were
-/// written for, or none: its instance is refused `engine-mismatch` in a live session, audited,
-/// before any podman command. Control: the same image with this version's commit runs, in every
-/// other inference test (`stopping_inference_removes_its_container_only_and_frees_the_slot`).
+/// RT-SUP-08: an image whose `images.lock` names another engine commit than the one the model
+/// checks were written for, or none: its instance is refused `engine-mismatch` in a live session,
+/// audited, before any podman command. Control, first: the same image with this version's commit
+/// launches in the same session, its `create` in the same log, and is stopped.
 #[test]
-fn an_instance_of_another_engine_commit_is_refused_with_nothing_made() {
+fn rt_sup_08_an_instance_of_another_engine_commit_is_refused_with_nothing_made() {
     rt().block_on(async {
         for commit in [Some("0000000000000000000000000000000000000000"), None] {
             let (dir, _cleanup) = scratch("i-engine");
             let x = Lx::with_podman(|real| logging_podman(&dir, real));
             x.live_session("i-engine");
+            let right = x.inference(x.model(), "i-engine");
+            let (i, seen) = calls(&dir, x.launcher.launch_inference(right)).await;
+            let i = i.expect("control: the right commit launches");
+            assert!(seen.iter().any(|v| v == "create"), "control: {seen:?}");
+            x.launcher.stop_role(i).await.unwrap();
             let before = logged(&dir);
             let mut req = x.inference(x.model(), "i-engine");
             req.image = engine_built_from(test_image(), commit);
@@ -630,11 +635,11 @@ fn an_instance_of_another_engine_commit_is_refused_with_nothing_made() {
     });
 }
 
-/// An inference image whose own label names another engine commit than its `images.lock`, or that
-/// has none: its instance is refused `engine-mismatch`, audited, before any container of it is
-/// made. Control, first: the same image with the right label launches.
+/// RT-SUP-08: an inference image whose own label names another engine commit than its
+/// `images.lock`, or that has none: its instance is refused `engine-mismatch`, audited, before any
+/// container of it is made. Control, first: the same image with the right label launches.
 #[test]
-fn an_image_whose_label_names_another_engine_is_refused_before_create() {
+fn rt_sup_08_an_image_whose_label_names_another_engine_is_refused_before_create() {
     let (dir, _cleanup) = scratch("i-label");
     rt().block_on(async {
         let x = Lx::with_podman(|real| logging_podman(&dir, real));

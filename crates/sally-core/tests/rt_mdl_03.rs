@@ -1,12 +1,13 @@
 //! RT-MDL-03 (malformed GGUF corpus) and RT-MDL-10's parser half (hostile chat templates).
 //!
-//! Every refused file sits beside an accepted twin that differs in one field, parsed by the same
-//! call, twin first. Each file is parsed three times and the fastest parse, the call alone, is
-//! bounded by [`PARSE_TIME`]; the memory a parse adds is measured in a child process of its own
-//! (`common::peak`) by two meters, resident memory and address space, each bounded by
-//! [`PARSE_PEAK_BOUND_KIB`]. Two accepted headers of exactly the header cap, streamed and never
-//! held, are held to the same memory bound. The files come from the parser's own test writer,
-//! included below, so the corpus and the unit tests cannot drift apart.
+//! Every refused file sits beside an accepted twin that differs in one field, or in that field
+//! and the bytes that follow from it, parsed by the same call, twin first. Each file is parsed
+//! three times and the fastest parse, the call alone, is bounded by [`PARSE_TIME`]; the memory a
+//! parse adds is measured in a child process of its own (`common::peak`) by two meters, resident
+//! memory and address space, each bounded by [`PARSE_PEAK_BOUND_KIB`]. Two accepted headers of
+//! exactly the header cap, streamed and never held, are held to the same memory bound. The files
+//! come from the parser's own test writer, included below, so the corpus and the unit tests
+//! cannot drift apart.
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
 mod common;
@@ -23,7 +24,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use build::{
-    ARRAY, F32, Gguf, ONE_BYTE_STRING, STRING, Tensor, U8, U32, array, header_of,
+    ARRAY, BOOL, F32, Gguf, I8, ONE_BYTE_STRING, Q4_0, STRING, Tensor, U8, U32, array, header_of,
     header_of_elements, s,
 };
 use common::peak::{Peaks, measure_both};
@@ -64,11 +65,14 @@ const CAP_CHILD: &str = "peak_child_of_rt_mdl_03_cap";
 const U16_ID: u32 = 2;
 const I32_ID: u32 = 5;
 const F32_ID: u32 = 6;
+/// One past the last value type id the format has.
+const UNKNOWN_ID: u32 = 13;
 
 const TEMPLATE: &str = "tokenizer.chat_template";
 const TOKENS: &str = "tokenizer.ggml.tokens";
 
-/// One corpus case: a file the parser accepts and the file that differs from it in one field.
+/// One corpus case: a file the parser accepts and the file that differs from it in one field, or
+/// in that field and the bytes that follow from it.
 struct Case {
     name: &'static str,
     twin: Vec<u8>,
@@ -123,6 +127,11 @@ fn two_tensors(offset: u64) -> Gguf {
         offset: Some(offset),
         ..Tensor::of("v", F32, &[8])
     })
+}
+
+/// A file with one tensor and no metadata.
+fn one_tensor(name: &str, ty: u32, dims: &[u64]) -> Gguf {
+    Gguf::empty().tensor(Tensor::of(name, ty, dims))
 }
 
 /// The corpus: the row's cases, the engine-divergence cases, and the parser's own refusals no
@@ -288,6 +297,78 @@ fn cases() -> Vec<Case> {
             &two_tensors(0),
             "tensor_not_contiguous",
         ),
+        case(
+            "an unknown version",
+            &valid,
+            &Gguf {
+                version: 4,
+                ..valid.clone()
+            },
+            "bad_version",
+        ),
+        case(
+            "no tensors",
+            &valid,
+            &Gguf {
+                tensors: Vec::new(),
+                ..valid.clone()
+            },
+            "no_tensors",
+        ),
+        case(
+            "a key past 256 bytes",
+            &valid.clone().kv(&[b'k'; 256], U8, &[0]),
+            &valid.clone().kv(&[b'k'; 257], U8, &[0]),
+            "key_too_long",
+        ),
+        case(
+            "a key twice",
+            &valid.clone().kv(b"a", U8, &[0]).kv(b"b", U8, &[0]),
+            &valid.clone().kv(b"a", U8, &[0]).kv(b"a", U8, &[0]),
+            "duplicate_key",
+        ),
+        case(
+            "an unknown value type",
+            &valid.clone().kv(b"a", U8, &[0]),
+            &valid.clone().kv(b"a", UNKNOWN_ID, &[0]),
+            "bad_value_type",
+        ),
+        case(
+            "a bool of 2",
+            &valid.clone().kv(b"a", BOOL, &[1]),
+            &valid.clone().kv(b"a", BOOL, &[2]),
+            "invalid_bool",
+        ),
+        case(
+            "a tensor name with a control character",
+            &one_tensor("a b", F32, &[8]),
+            &one_tensor("a\x1bb", F32, &[8]),
+            "bad_tensor_name",
+        ),
+        case(
+            "a tensor name past 63 bytes",
+            &one_tensor(&"w".repeat(63), F32, &[8]),
+            &one_tensor(&"w".repeat(64), F32, &[8]),
+            "tensor_name_too_long",
+        ),
+        case(
+            "no dimensions",
+            &one_tensor("w", F32, &[1]),
+            &one_tensor("w", F32, &[]),
+            "no_dims",
+        ),
+        case(
+            "a dimension of 0",
+            &one_tensor("w", F32, &[8]),
+            &one_tensor("w", F32, &[0]),
+            "bad_dim",
+        ),
+        case(
+            "a first dimension that is not whole blocks",
+            &one_tensor("w", Q4_0, &[32]),
+            &one_tensor("w", Q4_0, &[33]),
+            "partial_block",
+        ),
         // The row's original cases.
         case(
             "tensor_count=2^63",
@@ -328,16 +409,32 @@ fn cases() -> Vec<Case> {
         case(
             "tensor offset past EOF",
             &Gguf::empty().tensor(Tensor::of("w", F32, &[8])),
-            &Gguf::empty().tensor(Tensor {
-                offset: Some(1 << 40),
-                ..Tensor::of("w", F32, &[8])
-            }),
+            &Gguf {
+                // The data the tensor needs is there: only the offset is wrong.
+                data: Some(32),
+                ..Gguf::empty().tensor(Tensor {
+                    offset: Some(1 << 40),
+                    ..Tensor::of("w", F32, &[8])
+                })
+            },
             "tensor_out_of_bounds",
         ),
         case(
             "dims product overflow",
-            &Gguf::empty().tensor(Tensor::of("w", F32, &[8])),
-            &Gguf::empty().tensor(Tensor::of("w", F32, &[1 << 32, 1 << 32])),
+            &one_tensor("w", F32, &[8, 1]),
+            &one_tensor("w", F32, &[1 << 32, 1 << 32]),
+            "dims_overflow",
+        ),
+        case(
+            "dims product overflow by the element count alone",
+            &one_tensor("w", I8, &[8, 2]),
+            &one_tensor("w", I8, &[1 << 62, 2]),
+            "dims_overflow",
+        ),
+        case(
+            "dims product overflow by the byte count alone",
+            &one_tensor("w", F32, &[8]),
+            &one_tensor("w", F32, &[1 << 62]),
             "dims_overflow",
         ),
         case(
@@ -415,12 +512,12 @@ fn timed(bytes: &[u8], code: &str, what: &str) -> Duration {
 }
 
 /// RT-MDL-03: each case's twin is accepted and the other file gets its own code, the fastest of
-/// three parses of each in under [`PARSE_TIME`]. Removing any of the parser's checks makes its
-/// case's file accepted here.
+/// three parses of each in under [`PARSE_TIME`]. With one of the parser's checks removed, its
+/// case's file is accepted or gets another code, and the case fails here.
 #[test]
 fn rt_mdl_03_each_case_is_refused_by_name_beside_its_twin_in_time() {
     let cases = cases();
-    assert_eq!(cases.len(), 32);
+    assert_eq!(cases.len(), 45);
     for c in &cases {
         let what = format!("control: {}: the twin is accepted", c.name);
         let took = timed(&c.twin, "accepted", &what);

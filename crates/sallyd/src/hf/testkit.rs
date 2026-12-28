@@ -43,7 +43,7 @@ pub(crate) const STALL: &[u8] = b"\0stall\0";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Seen {
     /// The `Host` header.
-    pub(super) host: String,
+    pub(crate) host: String,
     /// The request target.
     pub(crate) path: String,
     /// The `Range` header, if any.
@@ -408,7 +408,7 @@ pub(super) fn chunked(status: &str, headers: &[&str], body: &[u8]) -> Vec<u8> {
 }
 
 /// A 302 to `location`.
-pub(super) fn found(location: &str) -> Vec<u8> {
+pub(crate) fn found(location: &str) -> Vec<u8> {
     reply("302 Found", &[&format!("Location: {location}")], b"")
 }
 

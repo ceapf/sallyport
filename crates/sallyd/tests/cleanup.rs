@@ -1527,8 +1527,15 @@ fn a_launch_lost_after_its_refusal_was_written_is_refused_twice() {
         };
         let mut at = x.steps.arm_next(End::Panic, written);
         std::fs::write(dir.join("start-fails"), b"").unwrap();
+        // The append waits until the task waits for it. One thread runs this test and the task:
+        // once the append is seen waiting, the poll that started it is over, so the task is polled
+        // again, and its trigger checked, after the entry is written. Unheld, the append and the
+        // release of the forms could both end within that one poll, and the task with them.
+        let unhold = x.events.held(&["sandbox.refuse"]);
         let launcher = Arc::clone(&x.launcher);
         let launch = tokio::spawn(async move { launcher.launch_workspace(req).await });
+        x.events.until_parked("sandbox.refuse", 1).await;
+        drop(unhold);
         at.reached().await;
         at.go();
         let e = launch.await.unwrap().unwrap_err();

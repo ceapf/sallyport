@@ -12,7 +12,8 @@ use super::testkit::{
 };
 use super::*;
 use crate::egress::addr::Net;
-use crate::egress::roots::{BundleFiles, RootsError};
+use crate::egress::roots::{BundleFiles, RootsError, SYSTEM_BUNDLES};
+use crate::egress::scratch::scratch;
 
 /// A token assembled at run time, so no credential-shaped literal is in the source.
 fn token() -> String {
@@ -352,10 +353,34 @@ async fn rt_mdl_11_a_redirect_off_the_hub_is_not_followed() {
 }
 
 /// The file list is read from the API host only: a redirect of the list call to another Hub
-/// host is refused, and that host is never looked up or dialled. Control: a relative redirect
-/// on the API host is followed, with the token, and the list is read.
+/// host is refused, and that host is never looked up or dialled. Control, first: a relative
+/// redirect on the API host is followed, with the token, and the list is read.
 #[tokio::test]
 async fn rt_mdl_11_a_list_redirected_off_the_api_host_is_refused() {
+    let body = list_json(&[]);
+    let same = Hub::new(move |_, i| {
+        if i == 0 {
+            found("/api/models/org/m/revision/main?blobs=true&moved=1")
+        } else {
+            reply("200 OK", &[], &body)
+        }
+    });
+    bounded(
+        same.client(Some(&token()))
+            .files(&repo(), &Revision::main()),
+    )
+    .await
+    .expect("control: a redirect on the API host is followed");
+    let seen = same.seen();
+    assert_eq!(seen.len(), 2, "control");
+    assert_eq!(seen[1].host, "huggingface.co", "control");
+    assert_eq!(
+        seen[1].path, "/api/models/org/m/revision/main?blobs=true&moved=1",
+        "control"
+    );
+    let bearer = Some(format!("Bearer {}", token()));
+    assert_eq!(seen[1].auth, bearer, "control");
+
     let body = list_json(&[]);
     let hub = Hub::new(move |s, _| {
         if s.host == "huggingface.co" {
@@ -373,29 +398,6 @@ async fn rt_mdl_11_a_list_redirected_off_the_api_host_is_refused() {
     assert_eq!(seen[0].auth, Some(format!("Bearer {}", token())));
     assert_eq!(hub.lookups(), ["huggingface.co"]);
     assert_eq!(hub.dialled(), [public_443()]);
-
-    let body = list_json(&[]);
-    let same = Hub::new(move |_, i| {
-        if i == 0 {
-            found("/api/models/org/m/revision/main?blobs=true&moved=1")
-        } else {
-            reply("200 OK", &[], &body)
-        }
-    });
-    bounded(
-        same.client(Some(&token()))
-            .files(&repo(), &Revision::main()),
-    )
-    .await
-    .unwrap();
-    let seen = same.seen();
-    assert_eq!(seen.len(), 2);
-    assert_eq!(seen[1].host, "huggingface.co");
-    assert_eq!(
-        seen[1].path,
-        "/api/models/org/m/revision/main?blobs=true&moved=1"
-    );
-    assert_eq!(seen[1].auth, Some(format!("Bearer {}", token())));
 }
 
 /// A Hub host whose certificate does not name it is refused at the TLS step.
@@ -584,7 +586,7 @@ async fn a_poisoned_library_has_its_own_code() {
 }
 
 /// The client's anchors come only from a checked bundle file: a missing bundle, or one others
-/// could write, refuses the client; the control, the mock Hub's own bundle at 0644, gives a
+/// could write, refuses the client; the control, first: the mock Hub's own bundle at 0644 gives a
 /// client that lists. (The owner check needs a second uid; `egress::roots`'s tests cover it.)
 #[tokio::test]
 async fn rt_mdl_11_the_client_takes_its_roots_only_from_a_checked_bundle() {
@@ -594,28 +596,34 @@ async fn rt_mdl_11_the_client_takes_its_roots_only_from_a_checked_bundle() {
     let make = |roots: &BundleFiles| {
         HfClient::with_roots(hub.clone(), hub.clone(), hub.clone(), roots, None).map(|_| ())
     };
+    let bundle = hub.roots().paths[0].clone();
+    let set = |m| std::fs::set_permissions(&bundle, std::fs::Permissions::from_mode(m)).unwrap();
+    set(0o644);
+    let client = HfClient::with_roots(hub.clone(), hub.clone(), hub.clone(), hub.roots(), None)
+        .expect("control: a checked bundle gives a client");
+    bounded(client.files(&repo(), &Revision::main()))
+        .await
+        .expect("control: it lists");
+
     let mut missing = hub.roots().clone();
     missing.paths = vec![hub.bundles().absent()];
     assert_eq!(make(&missing).unwrap_err().code(), "hf_roots_failed");
-    let bundle = hub.roots().paths[0].clone();
-    let set = |m| std::fs::set_permissions(&bundle, std::fs::Permissions::from_mode(m)).unwrap();
     set(0o666);
     assert_eq!(make(hub.roots()).unwrap_err().code(), "hf_roots_failed");
-    set(0o644);
-    let client =
-        HfClient::with_roots(hub.clone(), hub.clone(), hub.clone(), hub.roots(), None).unwrap();
-    bounded(client.files(&repo(), &Revision::main()))
-        .await
-        .unwrap();
 }
 
 /// The client trusts no anchor but its bundle's: with a bundle holding only an unrelated CA
-/// the handshake to the Hub fails and no request reaches it; the control, the Hub's own bundle
-/// through the same seams, lists.
+/// the handshake to the Hub fails and no request reaches it; the control, first: the Hub's own
+/// bundle through the same seams lists.
 #[tokio::test]
 async fn rt_mdl_11_the_client_trusts_no_anchor_but_its_bundle() {
     let body = list_json(&[]);
     let hub = Hub::new(move |_, _| reply("200 OK", &[], &body));
+    bounded(hub.client(None).files(&repo(), &Revision::main()))
+        .await
+        .expect("control: the Hub's own bundle lists");
+    assert_eq!(hub.seen().len(), 1, "control");
+
     let foreign = hub.bundles().write("foreign.pem", &foreign_ca_pem());
     let client =
         HfClient::with_roots(hub.clone(), hub.clone(), hub.clone(), &foreign, None).unwrap();
@@ -623,11 +631,89 @@ async fn rt_mdl_11_the_client_trusts_no_anchor_but_its_bundle() {
         .await
         .unwrap_err();
     assert_eq!(err.code(), "hf_tls_failed");
-    assert!(hub.seen().is_empty(), "a request reached the Hub");
-    bounded(hub.client(None).files(&repo(), &Revision::main()))
+    assert_eq!(hub.seen().len(), 1, "a request reached the Hub");
+}
+
+/// Set in the child of [`rt_mdl_11_the_environment_never_chooses_the_roots`] alone.
+const ROOTS_CHILD: &str = "SALLY_HF_ROOTS_CHILD";
+/// What that child prints once all of it has held.
+const ROOTS_HELD: &str = "sally-hf-roots-held";
+
+/// The child's half, in a process whose environment names the mock Hub's CA: the control, first,
+/// is a client whose bundle is that very file; then a foreign bundle, an absent one and the
+/// default are what they are without it. Returns at once anywhere else.
+#[tokio::test]
+async fn environment_child_of_rt_mdl_11() {
+    use std::os::unix::fs::PermissionsExt as _;
+    if std::env::var_os(ROOTS_CHILD).is_none() {
+        return;
+    }
+    let named = |var: &str| std::path::PathBuf::from(std::env::var_os(var).unwrap());
+    let file = named("SSL_CERT_FILE");
+    let body = list_json(&[]);
+    let hub = Hub::new(move |_, _| reply("200 OK", &[], &body));
+    for to in [file.clone(), named("SSL_CERT_DIR").join("hub.pem")] {
+        std::fs::copy(&hub.roots().paths[0], &to).unwrap();
+        std::fs::set_permissions(&to, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    let make = |roots: &BundleFiles| {
+        HfClient::with_roots(hub.clone(), hub.clone(), hub.clone(), roots, None)
+    };
+    let own = BundleFiles {
+        paths: vec![file],
+        owner: hub.roots().owner,
+    };
+    bounded(make(&own).unwrap().files(&repo(), &Revision::main()))
         .await
+        .expect("control: the file that the environment names holds the Hub's CA");
+    assert_eq!(hub.seen().len(), 1, "control");
+
+    let foreign = hub.bundles().write("foreign.pem", &foreign_ca_pem());
+    let listed = bounded(make(&foreign).unwrap().files(&repo(), &Revision::main())).await;
+    let code = listed.map_err(|e| e.code()).map(|_| ());
+    assert_eq!(
+        code,
+        Err("hf_tls_failed"),
+        "the environment chose the roots"
+    );
+    assert_eq!(hub.seen().len(), 1, "a request reached the Hub");
+    let absent = BundleFiles {
+        paths: vec![hub.bundles().absent()],
+        owner: hub.roots().owner,
+    };
+    let made = make(&absent).map(|_| ()).map_err(|e| e.code());
+    assert_eq!(made, Err("hf_roots_failed"));
+    let default = BundleFiles {
+        paths: SYSTEM_BUNDLES.map(std::path::PathBuf::from).to_vec(),
+        owner: 0,
+    };
+    assert_eq!(BundleFiles::default(), default);
+    println!("\n{ROOTS_HELD}");
+}
+
+/// `SSL_CERT_FILE` and `SSL_CERT_DIR` choose nothing: in a process whose environment names the
+/// Hub's own CA in both, a client over another bundle still refuses the Hub, one over an absent
+/// bundle is not made, and the default is the system's bundles owned by root. The control is the
+/// child's first step ([`environment_child_of_rt_mdl_11`]); this test asserts that the child ran
+/// to its end.
+#[test]
+fn rt_mdl_11_the_environment_never_chooses_the_roots() {
+    let dir = scratch("hf-roots-env", "parent");
+    let certs = dir.join("certs");
+    std::fs::create_dir(&certs).unwrap();
+    let module = module_path!().split_once("::").unwrap().1;
+    let entry = format!("{module}::environment_child_of_rt_mdl_11");
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &entry, "--nocapture", "--test-threads=1"])
+        .env(ROOTS_CHILD, "1")
+        .env("SSL_CERT_FILE", dir.join("named.pem"))
+        .env("SSL_CERT_DIR", &certs)
+        .output()
         .unwrap();
-    assert_eq!(hub.seen().len(), 1);
+    let said = String::from_utf8_lossy(&out.stdout);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{said}{err}");
+    assert!(said.lines().any(|l| l == ROOTS_HELD), "{said}{err}");
 }
 
 /// An empty answer, or one with more addresses than the bound, is a failed lookup and nothing
