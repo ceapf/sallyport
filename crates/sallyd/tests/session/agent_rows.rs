@@ -173,7 +173,7 @@ async fn next_prompt(watch: &mut Watch) -> Arc<Prompt> {
 }
 
 /// Answers `prompt` of session `id` from its desk.
-async fn answer(r: &Rx, id: &str, prompt: &Prompt, d: Decision) {
+pub(super) async fn answer(r: &Rx, id: &str, prompt: &Prompt, d: Decision) {
     let who = Client { uid: 1, pid: 1 };
     let seen = Seen {
         digest: &prompt.digest,
