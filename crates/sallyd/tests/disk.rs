@@ -545,9 +545,25 @@ impl Scope {
         self.has("cgroup.freeze", "1")
     }
 
-    /// Whether a process of it is left.
+    /// Whether a process of it is left. It says no only on the kernel's word: `populated 0`, or the
+    /// scope is gone. Any other answer is an error, and no end.
+    fn populated(&self) -> std::io::Result<bool> {
+        let gone = [
+            rustix::io::Errno::NOENT.raw_os_error(),
+            rustix::io::Errno::NODEV.raw_os_error(),
+        ];
+        match std::fs::read_to_string(self.0.join("cgroup.events")) {
+            Ok(t) if t.lines().any(|l| l == "populated 1") => Ok(true),
+            Ok(t) if t.lines().any(|l| l == "populated 0") => Ok(false),
+            Ok(t) => Err(std::io::Error::other(t)),
+            Err(e) if e.raw_os_error().is_some_and(|n| gone.contains(&n)) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// [`Self::populated`], for a test that is red on an error.
     fn alive(&self) -> bool {
-        self.has("cgroup.events", "populated 1")
+        self.populated().expect("cgroup.events")
     }
 }
 
@@ -1385,8 +1401,9 @@ fn rt_ag_09_a_kill_does_not_wait_for_a_log_that_hangs() {
 /// A podman whose `kill` waits while `<at>/holdkill` exists (`<at>/killing` says that one began to),
 /// and whose `create` of a harness (its probe's not) waits after the real one while `<at>/park`
 /// does (`<at>/parked`). A `pause` waits while `<at>/holdpause` exists, for at most 100 s, less than
-/// the launcher gives one podman command; while it waits, `<at>/pausing` holds its arguments.
-/// Otherwise the real one; `<at>/started` says that it was asked for a `start`.
+/// the launcher gives one podman command, by the uptime, since the wall clock can be set forward
+/// meanwhile; while it waits, `<at>/pausing` holds its arguments. Otherwise the real one;
+/// `<at>/started` says that it was asked for a `start`.
 fn holding_podman(at: &std::path::Path, real: &std::path::Path) -> std::path::PathBuf {
     wrap_podman(at, real, |at, real| {
         format!(
@@ -1400,9 +1417,10 @@ fn holding_podman(at: &std::path::Path, real: &std::path::Path) -> std::path::Pa
              while [ -e '{at}/holdkill' ]; do sleep 0.1; done\n\
              fi\n\
              if [ \"$v\" = pause ] && [ -e '{at}/holdpause' ]; then\n\
-             end=$(($(date +%s) + 100))\n\
+             now() {{ read -r up _ < /proc/uptime; up=${{up%.*}}${{up#*.}}; }}\n\
+             now; end=$((up + 10000))\n\
              printf '%s' \"$*\" > '{at}/pausing'\n\
-             while [ -e '{at}/holdpause' ] && [ $(date +%s) -lt $end ]; do sleep 0.1; done\n\
+             while [ -e '{at}/holdpause' ] && now && [ $up -lt $end ]; do sleep 0.1; done\n\
              rm -f '{at}/pausing'\n\
              fi\n\
              case \"$v $*\" in create*\" sp-h-\"*)\n\
@@ -1750,7 +1768,14 @@ const ENTRY_WITHIN: Duration = Duration::from_secs(2);
 /// more: a later end is looked into, and is no reason for a wider limit.
 const GONE_WITHIN: Duration = Duration::from_secs(20);
 
-/// When a writer crossed the floor and when the floor's entry came, both since the clock's start.
+/// How long after the crossing a process of the writer's container may still be there. The floor's
+/// thread kills a second time 10 s after its first act, which comes after the crossing. So an end
+/// within this is the work of that act or of podman's kill, never of the second one. Never more: a
+/// later end is a finding about the kill.
+const DEAD_WITHIN: Duration = Duration::from_secs(10);
+
+/// When a writer crossed the floor, when the floor's entry came and when the writer's last process
+/// was gone, all since the clock's start.
 #[derive(Debug, Default)]
 struct Times {
     /// The writer's file holds its first byte.
@@ -1761,6 +1786,9 @@ struct Times {
     /// The first look that found the writer's `session.resource_limit` entry: the other session is
     /// on the same filesystem, so its floor writes one as well.
     entry: Option<Duration>,
+    /// After the first look that found no process in the writer's container, one having been seen
+    /// before.
+    dead: Option<Duration>,
     /// What the writer's file held at the last look.
     written: u64,
 }
@@ -1771,33 +1799,42 @@ impl Times {
         self.crossing.and_then(|(c, _)| at.checked_sub(c))
     }
 
-    /// The four times and what was written past the crossing, for a message. `gone` is `None` when
+    /// The five times and what was written past the crossing, for a message. `gone` is `None` when
     /// the container was still there.
     fn told(&self, gone: Option<Duration>) -> String {
         let past = self
             .crossing
             .map(|(_, held)| self.written.saturating_sub(held) / MIB);
         format!(
-            "first byte {:?}, crossing {:?}, entry {:?}, container gone {gone:?} after the start; \
-             {past:?} MiB written past the crossing",
+            "first byte {:?}, crossing {:?}, entry {:?}, last process gone {:?}, container gone \
+             {gone:?} after the start; {past:?} MiB written past the crossing",
             self.first_byte,
             self.crossing.map(|(c, _)| c),
             self.entry,
+            self.dead,
         )
     }
 }
 
 /// Looks every few milliseconds for the [`Times`] of a writer, on a thread of its own: the floor
 /// under test runs on the test's runtime. A look that is held up makes the time from the crossing
-/// to the entry longer, never shorter. The thread ends with the value, also when the test fails.
+/// to the entry, and to the last process's end, longer and never shorter. The thread ends with the
+/// value, also when the test fails.
 struct Looker {
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<Times>>,
 }
 
 impl Looker {
-    /// `fill` is the file `writer` writes, on the host.
-    fn start(started: Instant, x: &Lx, writer: &Running, fill: PathBuf, floor: u64) -> Looker {
+    /// `fill` is the file `writer` writes, on the host, and `scope` the writer's.
+    fn start(
+        started: Instant,
+        x: &Lx,
+        writer: &Running,
+        scope: Scope,
+        fill: PathBuf,
+        floor: u64,
+    ) -> Looker {
         let events = Arc::clone(&x.events);
         let sid = writer.name().strip_prefix("sp-ws-").unwrap().to_owned();
         let stop = Arc::new(AtomicBool::new(false));
@@ -1805,7 +1842,10 @@ impl Looker {
         let thread = std::thread::spawn(move || {
             let mut t = Times::default();
             let mut above = (Duration::ZERO, 0);
-            while !ended.load(Ordering::Relaxed) {
+            let mut ran = false;
+            loop {
+                // One look more once the test is done, so that nothing it saw is missing here.
+                let last = ended.load(Ordering::Relaxed);
                 let at = started.elapsed();
                 t.written = std::fs::metadata(&fill).map_or(0, |m| m.blocks() * 512);
                 if t.written > 0 {
@@ -1822,9 +1862,16 @@ impl Looker {
                 if t.entry.is_none() && events.debug().iter().any(its) {
                     t.entry = Some(started.elapsed());
                 }
+                match scope.populated() {
+                    Ok(true) => ran = true,
+                    Ok(false) if ran && t.dead.is_none() => t.dead = Some(started.elapsed()),
+                    _ => {}
+                }
+                if last {
+                    return t;
+                }
                 std::thread::sleep(Duration::from_millis(10));
             }
-            t
         });
         Looker {
             stop,
@@ -1849,8 +1896,9 @@ impl Drop for Looker {
 /// never waits for the walk permit, and so for no other session's walk. The busy session's
 /// `podman pause` is held, and its stage task takes the one walk permit before it pauses, so the
 /// permit is held from before the writer starts until its container is gone. The floor's entry
-/// comes within [`ENTRY_WITHIN`] of the crossing, and the writer's container is gone within
-/// [`GONE_WITHIN`] of it. Controls, first, in-test: that session's `podman pause` is seen held; and
+/// comes within [`ENTRY_WITHIN`] of the crossing, no process of the writer's container is left
+/// [`DEAD_WITHIN`] after it, read from its cgroup, and the container is gone within [`GONE_WITHIN`]
+/// of it. Controls, first, in-test: that session's `podman pause` is seen held; and
 /// it is still held at the end. The writer starts when no other command of the test is starting in
 /// its container; `rt_ag_09_a_command_begun_in_a_frozen_session_ends_with_it` has that case.
 #[test]
@@ -1899,22 +1947,35 @@ fn rt_ag_09_a_busy_walk_does_not_delay_another_sessions_floor() {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         hog.down_to(floor + 768 * MIB);
+        let scope = Scope::of(&x, &writer).await;
         let started = Instant::now();
         let project = x.f.root.join("home/code/myproject");
         let (fill, go) = (project.join("fill"), project.join("go"));
-        let looker = Looker::start(started, &x, &writer, fill.clone(), floor);
+        let looker = Looker::start(started, &x, &writer, scope, fill.clone(), floor);
         let (fill, go) = (("/workspace/p/fill", fill), ("/workspace/p/go", go));
         let wrote = write_and_wait(&writer, fill, hog, floor, 768 * MIB, Some(go)).await;
         let gone = started.elapsed();
         let still_held = held().contains(busy.container());
         let times = looker.end();
+        // The floor's own lines about the writer: what its entry says as `held`, and whether its
+        // thread killed a second time.
+        let sid = writer.name().strip_prefix("sp-ws-").unwrap();
+        let log = x.oplog_text();
+        let of_it = |l: &&str| l.contains("free-space floor") && l.contains(sid);
+        let floor_said = log.lines().filter(of_it).collect::<Vec<_>>();
         let told = times.told(wrote.gone.then_some(gone));
+        let told = format!("{told}; {floor_said:?}");
         wrote.killed(&told);
         assert!(still_held, "control: the walk ended before that: {told}");
         let entry = times.entry.and_then(|e| times.after_crossing(e));
         assert!(
             entry.is_some_and(|e| e <= ENTRY_WITHIN),
             "the floor's entry came {entry:?} after the crossing: {told}"
+        );
+        let dead = times.dead.and_then(|d| times.after_crossing(d));
+        assert!(
+            dead.is_some_and(|d| d < DEAD_WITHIN),
+            "the writer's last process was gone {dead:?} after the crossing: {told}"
         );
         let killed = times.after_crossing(gone);
         assert!(
