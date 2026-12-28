@@ -839,12 +839,17 @@ fn rt_ag_08b_a_started_container_that_cannot_be_removed_keeps_its_claim_and_no_l
 /// `sallyd`'s hook logs every panic's message, masked and capped, which
 /// `tests/panic_hook.rs` checks), removes the directories,
 /// frees the claim and releases the forms; nothing is left among the unconfirmed containers,
-/// and no task the launcher spawned panicked. Hand check: with the guard's hand-off removed
-/// the refusal never comes.
+/// and no task the launcher spawned panicked. The order at the end: while `sandbox.refuse`
+/// waits in the log the claim is free already and the forms are still registered. A session on
+/// another folder, launched first, still answers at the end. Hand check: with the guard's
+/// hand-off removed the refusal never comes.
 #[test]
 fn rt_ag_08b_a_launch_task_that_unwinds_before_create_holds_nothing() {
     rt().block_on(async {
         let x = Lx::new();
+        let other =
+            x.f.load(&mounts(&[mount("~/code/other", "/workspace/o", "rw")]));
+        let beside = x.launch(&other, "beside").await.unwrap();
         let body = format!(
             "{}{FORMS}",
             mounts(&[mount("~/code/myproject", "/workspace/p", "rw")])
@@ -871,12 +876,24 @@ fn rt_ag_08b_a_launch_task_that_unwinds_before_create_holds_nothing() {
         for d in paths.created_dirs() {
             assert!(d.exists(), "control: {} not made", d.display());
         }
+        let hold = x.events.held(&["sandbox.refuse"]);
         drop(parked);
         let e = launch.await.unwrap().unwrap_err();
         assert!(
             matches!(&e, LaunchError::Lost(s) if s.as_str() == id),
             "{e}"
         );
+        x.events.until_parked("sandbox.refuse", 1).await;
+        assert_eq!(
+            x.redactors.sessions(),
+            std::slice::from_ref(&id),
+            "the forms went before the last entry"
+        );
+        assert!(
+            !x.sessions.is_live(&id),
+            "the claim is held while the last entry waits"
+        );
+        drop(hold);
         let registered = at_panic.lock().unwrap().clone();
         assert_eq!(
             registered.as_deref(),
@@ -932,6 +949,9 @@ fn rt_ag_08b_a_launch_task_that_unwinds_before_create_holds_nothing() {
         let r = x.launch(&v, "after").await;
         let r = r.unwrap_or_else(|e| panic!("the unwound launch still holds its claim: {e}"));
         x.stop(r).await;
+        let (code, out) = exec(&beside, "echo still").await;
+        assert_eq!((code, out.trim()), (0, "still"), "the session beside it");
+        x.stop(beside).await;
     });
 }
 
