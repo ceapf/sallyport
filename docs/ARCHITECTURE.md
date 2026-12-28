@@ -845,9 +845,10 @@ harness with it. The session ends `relay-lost`, and its stop removes the harness
 kill audits `session.kill_failed` once if the first attempt fails, and that entry draws on the same
 second. The kill happens even if an audit write fails or hangs; a late entry is written once the
 log answers, before `session.closed`, and says that it is late (§5.4, "A log that hangs").
-An `exec` begun after the floor's freeze, before the operations close, cannot start, and podman's
-kill waits behind it, until the exec's client is given up on, 10 s after it began, or the judge
-kills through the cgroup, 10 s after the freeze, whichever is first.
+An `exec` begun after the floor's freeze, before the operations close, or still starting at it,
+cannot start, and podman's kill can wait behind it, until the exec's client is given up on, 10 s
+after it began, or the judge kills through the cgroup, 10 s after the freeze, whichever is first.
+The container stays frozen meanwhile.
 
 **Cgroup observer** (#27, every session). Between `podman init` and `podman
 start` (step 7), the launcher reads the init's `0::` line of `/proc/<pid>/cgroup` through the

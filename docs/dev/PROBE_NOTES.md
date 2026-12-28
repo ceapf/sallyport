@@ -254,6 +254,10 @@ line per fact, with where it was found. Check a note again before relying on it 
     through `cgroup.kill` (0.1 s, crun 1.14.1). While it hangs, `podman kill`, `podman rm --force`
     and `podman inspect` of that container wait behind it: the first two had not returned after
     6 s. Once the exec's client is killed, `podman kill` takes 0.1 s, as without an exec.
+  - An exec that is still starting when the scope freezes can do the same (28 Dec 2026, the floor's
+    own freeze, two loops of `podman exec … true` across the crossing, nothing else on the machine).
+    In two of nine runs `podman kill` was back only 10.0 s later, 0.02 s after the second kill
+    through the cgroup, and the execs with it; in the other seven it took 0.09 to 0.15 s.
   - A freeze waits for calls the kernel is already in. `frozen 1` came after 2 to 14 ms on an idle
     container and with `dd bs=1M`; with `dd bs=1G` after 9 and 137 ms, 30 and 526 MiB written
     meanwhile; and behind eight writers that had saturated the disk, in six runs, after 7, 7, 14
