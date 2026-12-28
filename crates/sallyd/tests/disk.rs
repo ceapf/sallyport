@@ -917,6 +917,14 @@ fn watch_frozen(
 /// entry is a finding about the floor.
 const ENTRY_WITHIN: Duration = Duration::from_secs(2);
 
+/// How long after the crossing the test may take to see the writer's container gone. Counted from
+/// the crossing: before it the floor has nothing to do, and a slow machine takes long to start the
+/// writer and to fill the disk. It ends when [`write_until_killed`] is back: its own `podman exec`
+/// has returned, `podman container exists` has said no, and the host file is removed. So it is
+/// never shorter than the container's own time, and on a loaded disk it can be much longer. Never
+/// more: a later end is looked into, and is no reason for a wider limit.
+const GONE_WITHIN: Duration = Duration::from_secs(20);
+
 /// When a writer crossed the floor and when the floor's entry came, both since the clock's start.
 #[derive(Debug, Default)]
 struct Times {
@@ -1012,11 +1020,12 @@ impl Drop for Looker {
 }
 
 /// One session busy with a walk of a large tree does not delay another session's floor: the floor
-/// never waits for the walk permit, and so for no other session's walk. The busy session's `podman pause` is
-/// held, and its stage task takes the one walk permit before it pauses, so the permit is held from
-/// before the writer starts until its container is gone. The floor's entry comes within
-/// [`ENTRY_WITHIN`] of the crossing. Control, first, in-test: that session's `podman pause` is seen
-/// held; and it is still held at the end.
+/// never waits for the walk permit, and so for no other session's walk. The busy session's
+/// `podman pause` is held, and its stage task takes the one walk permit before it pauses, so the
+/// permit is held from before the writer starts until its container is gone. The floor's entry
+/// comes within [`ENTRY_WITHIN`] of the crossing, and the writer's container is gone within
+/// [`GONE_WITHIN`] of it. Control, first, in-test: that session's `podman pause` is seen held; and
+/// it is still held at the end.
 #[test]
 fn rt_ag_09_a_busy_walk_does_not_delay_another_sessions_floor() {
     let Some(_serial) = floor_serial("rt_ag_09_a_busy_walk_does_not_delay_another_sessions_floor")
@@ -1077,9 +1086,10 @@ fn rt_ag_09_a_busy_walk_does_not_delay_another_sessions_floor() {
             entry.is_some_and(|e| e <= ENTRY_WITHIN),
             "the floor's entry came {entry:?} after the crossing: {told}"
         );
+        let killed = times.after_crossing(gone);
         assert!(
-            gone < Duration::from_secs(20),
-            "the writer was gone within 20 s of its start: {told}"
+            killed.is_some_and(|k| k < GONE_WITHIN),
+            "the writer was gone {killed:?} after the crossing: {told}"
         );
         let a = x.events.args("session.resource_limit").expect("audited");
         assert_eq!(a["reason"], "disk-floor", "{a}");
