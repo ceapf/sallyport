@@ -650,6 +650,51 @@ fn rt_ag_08b_a_failed_orphan_removal_is_audited_and_the_sweep_goes_on() {
     });
 }
 
+/// RT-AG-08b: an orphan is removed only after its `sandbox.orphan_removed` is written. While
+/// that entry waits in the log the orphan still exists; let go, it is removed. An entry the log
+/// refuses ends the sweep with the audit error, and neither of two orphans is removed. Control:
+/// in-test, with the log taking entries again the next sweep removes both.
+#[test]
+fn rt_ag_08b_an_orphan_goes_only_after_its_entry() {
+    rt().block_on(async {
+        let x = Lx::new();
+        let waiting = format!("sp-ws-{}-waiting", x.scope);
+        orphan(&waiting, x.installation.as_str());
+        let hold = x.events.held(&["sandbox.orphan_removed"]);
+        let (launcher, scope) = (Arc::clone(&x.launcher), x.scope.clone());
+        let sweep =
+            tokio::spawn(async move { launcher.remove_orphans(&scope, Sweep::Periodic).await });
+        x.events.until_parked("sandbox.orphan_removed", 1).await;
+        assert!(exists(&waiting), "it was removed before its entry");
+        drop(hold);
+        let removed = sweep.await.unwrap().unwrap();
+        assert_eq!(removed, std::slice::from_ref(&waiting));
+        assert!(!exists(&waiting), "it was not removed after its entry");
+
+        let two = ["a", "b"].map(|n| format!("sp-ws-{}-{n}", x.scope));
+        for name in &two {
+            orphan(name, x.installation.as_str());
+        }
+        x.events.fail(&["sandbox.orphan_removed"]);
+        let refused = x.launcher.remove_orphans(&x.scope, Sweep::Periodic).await;
+        assert!(matches!(refused, Err(LaunchError::Audit(_))), "{refused:?}");
+        for name in &two {
+            assert!(exists(name), "{name} was removed without its entry");
+        }
+        x.events.fail(&[]);
+        let mut removed = x
+            .launcher
+            .remove_orphans(&x.scope, Sweep::Periodic)
+            .await
+            .unwrap();
+        removed.sort();
+        assert_eq!(removed, two, "control: the log takes entries again");
+        for name in &two {
+            assert!(!exists(name), "control: {name} is still there");
+        }
+    });
+}
+
 /// What the launcher's check that a started container runs asks `inspect` for.
 const RUNNING_FORMAT: &str = "{{.State.Running}} {{.State.Pid}}";
 
