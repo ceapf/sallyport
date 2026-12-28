@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use sally_core::audit::{AuditError, NewEntry};
 use sally_core::manifest::AuditLevel;
+use sallyd::approvals::Decision;
 use sallyd::approvals::hub::{Hub, Note};
 use sallyd::sandbox::{AuditSink, LaunchError};
 use sallyd::session::{
@@ -1227,11 +1228,19 @@ fn rt_ag_15_nothing_of_a_session_follows_its_stop() {
 /// RT-AG-15 with a prompt pending at the stop (#65): with a watcher
 /// attached, a shell call waits for its answer; the stop withdraws the prompt (`approval.withdraw`
 /// `session-stop`) and denies the call before `session.stop`, the watcher is told the prompt
-/// closed, the call gets its refusal, and nothing of the session follows. Control: the desk's
-/// stop step (without it the prompt outlives the session's entries).
+/// closed, the call gets its refusal, and nothing of the session follows. The defence is the desk's
+/// stop step (without it the prompt outlives the session's entries). Control: in-test, first, the
+/// same call in a session of its own, approved and not stopped: the same looks find its `tool.run`
+/// and its file.
 #[test]
 fn rt_ag_15_a_prompt_pending_at_the_stop_is_withdrawn_before_it() {
-    rt().block_on(async {
+    let ran = |r: &Rx, at: &Path| {
+        let runs = r.x.events.all();
+        let runs = runs.iter().filter(|(e, _)| e == "tool.run").count();
+        (runs, at.join("ran").exists())
+    };
+    // One session whose call waits at its prompt, which `answered` approves.
+    let one = async |answered: bool| {
         let hub = Arc::new(Hub::default());
         let r = registry_hub(Some(test_image()), Arc::clone(&hub));
         let mut watch = hub.watch();
@@ -1259,6 +1268,18 @@ fn rt_ag_15_a_prompt_pending_at_the_stop_is_withdrawn_before_it() {
             panic!("{note:?}")
         };
         assert_eq!(prompt.session, s.id);
+        assert_eq!(ran(&r, &at), (0, false), "it ran before anybody answered");
+        if answered {
+            agent_rows::answer(&r, &s.id, &prompt, Decision::Approve).await;
+            let mut reply = String::new();
+            let mut rd = BufReader::new(rd);
+            let read = rd.read_line(&mut reply);
+            let read = tokio::time::timeout(Duration::from_secs(30), read).await;
+            read.expect("control: no reply").unwrap();
+            assert_eq!(ran(&r, &at), (1, true), "control: {reply}");
+            r.reg.stop(&s.id, StopReason::Request).await;
+            return;
+        }
         assert_eq!(
             r.reg.stop(&s.id, StopReason::Request).await,
             Some(StopOutcome::Stopped)
@@ -1296,13 +1317,13 @@ fn rt_ag_15_a_prompt_pending_at_the_stop_is_withdrawn_before_it() {
             "nobody answered: {all:#?}"
         );
         // Whatever the reply did or did not say, the call never ran: no `tool.run`, no file.
-        assert!(
-            !all.iter().any(|(e, _)| e == "tool.run"),
-            "the waiting call ran: {all:#?}"
-        );
-        assert!(!at.join("ran").exists(), "the waiting command ran");
+        assert_eq!(ran(&r, &at), (0, false), "the waiting call ran: {all:#?}");
         let (_, after) = after_stop(&r.x);
         assert!(after.is_empty(), "entries after session.stop: {after:?}");
+    };
+    rt().block_on(async {
+        one(true).await;
+        one(false).await;
     });
 }
 

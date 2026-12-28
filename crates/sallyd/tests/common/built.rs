@@ -14,8 +14,9 @@
 //! ends at once where no tools answer it, is replaced by one that idles, and
 //! [`only_the_command_replaced`] checks that this layer changes nothing else. So these rows judge
 //! the image's relay, sockets and mounts beside a command that does nothing. The shipped command
-//! runs in the test of the locked image itself (`tests/escape.rs`). TODO(#499): these rows beside
-//! the shipped command, in a session with tools and a model.
+//! runs on the locked image itself: with no tools in `tests/escape.rs`, in a session with tools and
+//! a model in `tests/control/agent_rows.rs`, and `tests/control/at_work.rs` looks at its container
+//! meanwhile.
 
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
@@ -67,13 +68,30 @@ pub fn built_image(key: &str) -> ImageRef {
 /// per run and checked at every call: the command itself ends when its task has, or cannot begin,
 /// and the relay and the container with it.
 pub fn idle_harness_image() -> ImageRef {
+    harness_image_with(STAND_IN)
+}
+
+/// The built harness image whose command gives up a tool call that has no answer after `seconds`,
+/// built and checked as [`idle_harness_image`]: the shipped program, which sets no limit, with the
+/// stock client's own one at the one place that calls a tool. Its packages are the image's.
+#[allow(dead_code)] // Only the row of a cancelled call has a client that cancels.
+pub fn impatient_harness_image(seconds: u32) -> ImageRef {
+    const CALL: &str = "tools.call_tool(name, arguments)";
+    let shipped = std::fs::read_to_string(repo().join("images/harness/harness")).unwrap();
+    assert_eq!(shipped.matches(CALL).count(), 1, "the harness's one call");
+    let limited = format!("tools.call_tool(name, arguments, read_timeout_seconds={seconds})");
+    harness_image_with(&shipped.replace(CALL, &limited))
+}
+
+/// The built harness image with the text `command` as its command, and nothing else changed.
+fn harness_image_with(command: &str) -> ImageRef {
     let built = built_image("harness");
     let text = format!("FROM {}\nCOPY harness {HARNESS_PATH}\n", built.as_str());
-    let (image, _held) = derived_image_held(&text, &STAND_IN, |context| {
-        executable(&context.join("harness"), STAND_IN.as_bytes());
+    let (image, _held) = derived_image_held(&text, &command, |context| {
+        executable(&context.join("harness"), command.as_bytes());
     });
     if let Err(e) = only_the_command_replaced(&built, &image) {
-        panic!("the idle harness image: {e}");
+        panic!("the harness image with another command: {e}");
     }
     image
 }

@@ -55,7 +55,7 @@ async fn goes(id: &str) {
 
 /// The harness's output on `w` up to its session's end, and that end, less the session `id` that
 /// all of it names.
-async fn until_end(w: &mut Wire, id: &str) -> (Vec<Value>, Value) {
+pub(super) async fn until_end(w: &mut Wire, id: &str) -> (Vec<Value>, Value) {
     let mut notes = Vec::new();
     loop {
         let mut f = w.frame().await;
