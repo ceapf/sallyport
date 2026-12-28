@@ -1033,8 +1033,8 @@ fn the_demonstration_manifest_grants_one_staged_folder() {
     assert!(!s.contains("secret"), "{s}");
     assert_eq!(
         sally_core::manifest::recap(&v.manifest, 7),
-        "Recap: 7 lines above; writable mounts 1, allowed host rules 0, credential grants 0, \
-         tools that run unasked 2."
+        "Recap: 7 lines above; writable mounts 1 of 1, allowed host rules 0, credential grants 0, \
+         MCP servers started at launch 0, tools that run unasked 2."
     );
 }
 

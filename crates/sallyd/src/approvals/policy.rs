@@ -720,6 +720,7 @@ mod tests {
         let cases: Vec<String> = vec![
             String::new(),
             tools("shell"),
+            format!("{}  shell: approve\n", tools("shell")),
             format!("{}  shell: allow\n", tools("shell")),
             format!(
                 "{}  shell: allow\n  destructive_requires_approval: false\n  \
