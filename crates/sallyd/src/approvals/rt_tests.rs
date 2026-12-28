@@ -19,7 +19,7 @@ use super::policy::{MountRule, Policy};
 use super::queue::tests::decide;
 use super::queue::{self, Approver, Client, DecideError, Decision, Desk, Limits, Ticket};
 use super::render::Prompt;
-use crate::rpc::agent::{Agent, MAX_FRAME};
+use crate::rpc::agent::{Agent, MAX_FRAME, Withdraw};
 use crate::rpc::mcp::{META_CAPABILITIES, META_VERSION, MODERN, Tool, ToolOutcome};
 use crate::rpc::testkit::{Sink, recorder};
 
@@ -313,10 +313,18 @@ async fn rt_ag_02_c_a_cancel_during_preparation_keeps_the_call_from_ever_being_s
     assert_eq!(f.gate.kept(), (0, 0));
 }
 
-/// A cancel that comes after its call has ended is not kept (a harness cannot grow the map).
+/// RT-AG-02: a cancel that comes after its call has ended is not kept (a harness cannot grow the
+/// map), sent on the socket or given to the gate itself, and a later call on the same connection
+/// is shown and, approved, runs once. Control: in-test, first, the cancel of a live call is kept
+/// until that call ends.
 #[tokio::test]
 async fn a_cancel_for_a_call_that_has_ended_leaves_nothing_behind() {
     let f = fx(Duration::from_secs(300), 5);
+    let n = f.gate.begin();
+    f.gate.withdraw(n, Withdraw::Cancel).await;
+    assert_eq!(f.gate.kept(), (1, 1), "control: a live call's cancel");
+    f.gate.forget(n);
+    assert_eq!(f.gate.kept(), (0, 0), "control: its end");
     let mut c = open(&f);
     let cancel = |id| json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": id}});
     for id in 1..20 {
@@ -331,6 +339,24 @@ async fn a_cancel_for_a_call_that_has_ended_leaves_nothing_behind() {
         }
     }
     until("all ended", || f.gate.kept() == (0, 0)).await;
+    // The gate itself: the control's call and the twenty above, each ended.
+    for ended in n..=n + 20 {
+        f.gate.withdraw(ended, Withdraw::Cancel).await;
+    }
+    assert_eq!(f.gate.kept(), (0, 0), "a cancel of an ended call was kept");
+    c.send(&touch(100)).await;
+    let p = shown(&f, 1).await;
+    decide(&f.desk, &p.id, Decision::Approve, ME).await.unwrap();
+    // Replies of the calls above can still come first.
+    let reply = loop {
+        let r = c.recv().await;
+        if r["id"] == 100 {
+            break r;
+        }
+    };
+    assert_eq!(text(&reply), "ran");
+    assert_eq!(ran(&f).len(), 1);
+    assert_eq!(f.shown.prompts.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]
