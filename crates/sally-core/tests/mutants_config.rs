@@ -2,7 +2,8 @@
 //! operator (never by line), sits under a reason comment, names a file that exists, and every
 //! `|` -> `^` exclusion is proven equivalent: the flag constants its function combines (with the
 //! flags each call site passes, for a flags parameter) are distinct and pairwise disjoint, so
-//! `a ^ b == a | b` for every combination.
+//! `a ^ b == a | b` for every combination. Checks `.config/nextest.toml` too: the tests that
+//! its profile for mutation runs leaves out are the four written here.
 //!
 //! Its two modules hold the skip-rule guards: what cargo-mutants never mutates (a method named
 //! `new`, an `impl Default`: `new_and_default`; `mutants::skip`: `scope`, which also reads the
@@ -649,6 +650,92 @@ fn every_cited_proof_test_exists() {
         cited += 1;
     }
     assert!(cited >= 2, "the proofs are no longer cited");
+}
+
+/// The module of the tests that mutation runs leave out, and its file.
+const LEFT_OUT_MODULE: &str = "egress::server::intercept::tests::flood";
+const LEFT_OUT_FILE: &str = "crates/sallyd/src/egress/intercept_flood_tests.rs";
+/// Where each module on that path is declared: a filter with a wrong path leaves nothing out, and
+/// nextest says nothing of it. The empty line before an attribute shows that no other stands there.
+const LEFT_OUT_PATH: [(&str, &str); 5] = [
+    ("lib.rs", "\npub mod egress;"),
+    ("egress/mod.rs", "\npub mod server;"),
+    (
+        "egress/server.rs",
+        "\n\n#[path = \"intercept.rs\"]\nmod intercept;",
+    ),
+    (
+        "egress/intercept.rs",
+        "\n\n#[cfg(test)]\n#[path = \"intercept_tests.rs\"]\nmod tests;",
+    ),
+    (
+        "egress/intercept_tests.rs",
+        "\n\n#[path = \"intercept_flood_tests.rs\"]\nmod flood;",
+    ),
+];
+/// These four and no other: each opens 1024 TLS tunnels, too slow for the slow period.
+const LEFT_OUT: [&str; 4] = [
+    "rt_net_15_a_thousand_requests_without_an_end_do_not_hold_the_daemon",
+    "rt_net_15_a_thousand_requests_in_other_pieces_do_not_hold_the_daemon",
+    "rt_net_15_a_thousand_answers_without_an_end_do_not_hold_the_daemon",
+    "rt_net_15_a_thousand_answers_in_other_pieces_do_not_hold_the_daemon",
+];
+
+/// Every `default-filter` in `v`, with the path of its table.
+fn default_filters(v: &toml::Value, at: &str, out: &mut Vec<(String, String)>) {
+    match v {
+        toml::Value::Table(t) => {
+            for (key, v) in t {
+                if key == "default-filter" {
+                    let text = v.as_str().expect("a filter is a string");
+                    let words: Vec<&str> = text.split_whitespace().collect();
+                    out.push((at.to_owned(), words.join(" ")));
+                } else {
+                    default_filters(v, &format!("{at}.{key}"), out);
+                }
+            }
+        }
+        toml::Value::Array(a) => a.iter().for_each(|v| default_filters(v, at, out)),
+        _ => {}
+    }
+}
+
+/// `.config/nextest.toml` leaves tests out in one place, the profile of the mutation runs, and
+/// leaves out exactly [`LEFT_OUT`], by full name.
+#[test]
+fn mutation_runs_leave_out_four_tests_by_name() {
+    let text = std::fs::read_to_string(root().join(".config/nextest.toml")).unwrap();
+    assert!(!text.contains("inherits"), "a profile takes its filter");
+    let mut found = Vec::new();
+    default_filters(&toml::from_str(&text).unwrap(), "", &mut found);
+    let terms = LEFT_OUT.map(|name| format!("test(={LEFT_OUT_MODULE}::{name})"));
+    let filter = format!("not ( {} )", terms.join(" or "));
+    assert_eq!(found, [(".profile.mutants".to_owned(), filter)]);
+}
+
+/// Each of [`LEFT_OUT`] is where the filter says, and a test that every other run has:
+/// `#[tokio::test]` is all that stands between it and the item before it, so no `ignore` and no
+/// `cfg`.
+#[test]
+fn the_tests_left_out_of_mutation_runs_are_live() {
+    for (file, declared) in LEFT_OUT_PATH {
+        let src = std::fs::read_to_string(root().join("crates/sallyd/src").join(file)).unwrap();
+        assert!(src.contains(declared), "{file} has no `{declared}`");
+    }
+    let path = LEFT_OUT_PATH.map(|(_, declared)| {
+        let name = declared.rsplit(' ').next().unwrap();
+        name.trim_end_matches(';')
+    });
+    assert_eq!(path.join("::"), LEFT_OUT_MODULE);
+    let src = strip_literals(&std::fs::read_to_string(root().join(LEFT_OUT_FILE)).unwrap());
+    assert!(!src.contains("#![cfg"), "{LEFT_OUT_FILE} has a condition");
+    for name in LEFT_OUT {
+        let (before, _) = src
+            .split_once(&format!("async fn {name}()"))
+            .unwrap_or_else(|| panic!("{LEFT_OUT_FILE}: no `async fn {name}`"));
+        let above = before.rsplit('}').next().unwrap().trim();
+        assert_eq!(above, "#[tokio::test]", "{LEFT_OUT_FILE}: {name}");
+    }
 }
 
 /// Each group of entries sits under a reason comment.

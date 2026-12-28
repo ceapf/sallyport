@@ -1,6 +1,10 @@
 //! RT-NET-15 for bytes that never end, from clients or from upstreams: no wait for the next of them
 //! bounds what one connection reads. What does is its turn in the
 //! session's line (`line.rs`), and no more than one of the session's connections has one.
+//!
+//! The four with [`MANY`] connections do not run in mutation runs: `.config/nextest.toml` leaves
+//! them out by their full names, and a test in `sally-core/tests/mutants_config.rs` holds that list.
+//! A mutant that has to be caught needs a test with [`FEW`] connections, or one without a clock.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::path::PathBuf;

@@ -19,3 +19,18 @@ slow-timeout = { period = "7500ms", terminate-after = 4 }
 # 4 test processes x 2 GiB data cap each (Makefile MUTANTS_DATA_CAP) = 8 GiB, half the runner's
 # memory; change the two together.
 test-threads = 4
+
+# Four tests of RT-NET-15 stay out of mutation runs. Each opens 1024 TLS tunnels through one thread,
+# which takes a CI runner 12 to 17 s, longer than the slow period. The default profile runs them
+# (`make nextest`, `make redteam`, the `rust` and `redteam` jobs), and so does the `coverage` job,
+# which does not use nextest. Leaving them out hides nothing: a mutant that only they would catch is
+# reported as missed. Named in full, never by a pattern; `sally-core/tests/mutants_config.rs` holds
+# the four names, and that they are live tests.
+default-filter = '''
+not (
+  test(=egress::server::intercept::tests::flood::rt_net_15_a_thousand_requests_without_an_end_do_not_hold_the_daemon)
+  or test(=egress::server::intercept::tests::flood::rt_net_15_a_thousand_requests_in_other_pieces_do_not_hold_the_daemon)
+  or test(=egress::server::intercept::tests::flood::rt_net_15_a_thousand_answers_without_an_end_do_not_hold_the_daemon)
+  or test(=egress::server::intercept::tests::flood::rt_net_15_a_thousand_answers_in_other_pieces_do_not_hold_the_daemon)
+)
+'''

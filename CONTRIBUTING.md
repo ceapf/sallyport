@@ -80,7 +80,10 @@ Orchestration that only container tests can prove (`sandbox/launch.rs`, `launch/
 `harness_observer.rs`, `commands.rs`, `inside.rs`, `tools/exec.rs`) stays with the `rt_` tests. Per mutant only
 container-free tests run: unit tests, all of sally-core's `tests/`, `sallyd` `argv` + `scan`,
 `sally-shim` `relay` + `relay_bin` + `relay_write_errors` + `relay_nothread` + `relay_panic`
-(`relay_stall`, which waits out the binary's real bounds, runs in `make test` and CI only). A new file that fits the rule joins its list in the same PR. Nightly, two jobs:
+(`relay_stall`, which waits out the binary's real bounds, runs in `make test` and CI only).
+RT-NET-15's four tests with 1024 connections are too slow for a run per mutant, so
+`.config/nextest.toml` leaves them out by name; `make test`, `make redteam` and CI run them, and a
+mutant that only they would catch is reported as missed. A new file that fits the rule joins its list in the same PR. Nightly, two jobs:
 - `make mutants` (deny paths): sally-core `manifest/validate/*.rs`, `manifest/paths.rs`,
   `manifest/links.rs`, `manifest/location.rs`, `manifest/host.rs`, `manifest/mountinfo.rs`,
   `config.rs`, `trusted.rs`.

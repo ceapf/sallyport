@@ -235,6 +235,9 @@ MUTANTS_WIDE_PACKAGE_SALLYD := sallyd
 MUTANTS_WIDE_PACKAGE_SHIM := sally-shim
 MUTANTS_WIDE_PACKAGE_CLI := sally-cli
 MUTANTS_WIDE_TESTS_CORE :=
+# Four tests of sallyd's library are left out on purpose, by name in the mutation profile
+# (.config/nextest.toml): RT-NET-15's with 1024 connections, too slow on a CI runner for its slow
+# period. make nextest, make redteam and CI run them.
 MUTANTS_WIDE_TESTS_SALLYD := --lib --test=argv --test=scan
 # The shim's relay_stall binary is left out on purpose: its tests wait out the binary's fixed 5 s
 # connect and accept bounds (about 5 s to 8 s, around the mutation profile's 7.5 s slow period,
