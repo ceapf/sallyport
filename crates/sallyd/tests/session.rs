@@ -23,6 +23,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 mod common;
 use common::container::*;
 use common::egress::tls_upstream;
+use common::served::uptime;
 use common::*;
 
 type Hook = Box<dyn Fn(&Path) -> Result<(), AuditError> + Send + Sync>;
@@ -87,7 +88,11 @@ fn registry_with(default_image: Option<sallyd::sandbox::ImageRef>) -> Rx {
 
 /// A registry whose prompts go to `hub` (a watcher on it answers them).
 fn registry_hub(default_image: Option<sallyd::sandbox::ImageRef>, hub: Arc<Hub>) -> Rx {
-    let x = Lx::new();
+    registry_over(Lx::new(), default_image, hub)
+}
+
+/// A registry over the launcher of `x`.
+fn registry_over(x: Lx, default_image: Option<sallyd::sandbox::ImageRef>, hub: Arc<Hub>) -> Rx {
     let sink = Arc::new(Hooked {
         events: x.events.clone(),
         sockets: x.xdg.join("sallyport/sessions"),
@@ -732,10 +737,66 @@ fn rt_ag_09_a_session_past_its_timeout_is_stopped() {
     });
 }
 
-/// One clock: `runtime.timeout` counts from the workspace's `podman init`, so a start that takes
-/// longer ends `timeout` when it gets to its supervisor, with no socket bound and nothing served.
+/// A podman that writes the host's uptime to `<at>/init` just before the `init` of a container
+/// that is not a probe, and whose `start` waits 20 s first and writes the uptime to
+/// `<at>/started` when it is done. Otherwise the real one.
+fn slow_starting_podman(at: &Path, real: &Path) -> PathBuf {
+    wrap_podman(at, real, |at, real| {
+        format!(
+            "#!/bin/sh\nif [ $# -eq 4 ] && [ \"$1\" = --default-mounts-file ]; then\n\
+             case \"$3 $4\" in\n\
+             'init sp-probe-'*) ;;\n\
+             'init '*) cat /proc/uptime >'{at}/init' ;;\n\
+             'start '*) sleep 20; '{real}' \"$@\"; s=$?\n\
+             cat /proc/uptime >'{at}/started'; exit $s ;;\n\
+             esac\nfi\n\
+             exec '{real}' \"$@\"\n"
+        )
+    })
+}
+
+/// RT-AG-09, the clock of `runtime.timeout`: it begins at the workspace's `podman init`, so a
+/// `podman start` that takes 20 s is inside the session's minute. Both times are the kernel's
+/// uptime, which no step of the wall clock moves. Control: in-test, first, the `init` was seen and
+/// the start came back 20 s or more after it.
 #[test]
-fn a_start_longer_than_the_sessions_time_ends_timeout() {
+fn rt_ag_09_the_timeout_counts_from_the_workspaces_init() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("session-slow-start-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let _cleanup = RemoveOnDrop(dir.clone());
+    let at = |p: &Path| uptime(&std::fs::read_to_string(p).unwrap());
+    rt().block_on(async {
+        let x = Lx::with_podman(|real| slow_starting_podman(&dir, real));
+        let r = registry_over(x, Some(test_image()), Arc::new(Hub::default()));
+        let v = Arc::new(r.x.f.validated("runtime:\n  timeout: 1m\n"));
+        let info = r.reg.start(v).await.unwrap();
+        let init = at(&dir.join("init"));
+        let started = at(&dir.join("started"));
+        assert!(started - init >= 20.0, "control: {init}, {started}");
+
+        until("session.timeout", Duration::from_secs(90), || {
+            r.x.events.args("session.timeout").is_some()
+        })
+        .await;
+        let after = at(Path::new("/proc/uptime")) - init;
+        // A clock that began when the launch was over would give about 80 s.
+        assert!((59.0..70.0).contains(&after), "{after} s after the init");
+        until("the stop", Duration::from_secs(90), || {
+            r.reg.list().is_empty()
+        })
+        .await;
+        assert_eq!(stops(&r.x), ["timeout"]);
+        assert!(!exists(&info.container));
+    });
+}
+
+/// RT-AG-09, one clock: `runtime.timeout` counts from the workspace's `podman init`, so a start
+/// that takes longer ends `timeout` when it gets to its supervisor, with no socket bound, nothing
+/// served and its container gone.
+#[test]
+fn rt_ag_09_a_start_longer_than_the_sessions_time_ends_timeout() {
     rt().block_on(async {
         let r = registry();
         // The least the manifest allows, and a little more: `init` came before `session.start`.
