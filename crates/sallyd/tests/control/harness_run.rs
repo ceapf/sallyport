@@ -3,7 +3,7 @@
 //! whichever way it did.
 
 use super::library_model::{engines, params, stored};
-use super::line::{HOSTILE, HOSTILE_ESCAPED, HOSTILE_RAW_LEN, joined, printable};
+use super::line::{HOSTILE, HOSTILE_ESCAPED, HOSTILE_RAW_LEN, Served, joined, printable};
 use super::*;
 use common::model::gguf;
 use common::served::{obeying, until_ended, within};
@@ -129,6 +129,118 @@ fn rt_cli_01_a_harnesss_output_reaches_its_client_escaped() {
         }
         assert_told(&c, &mut w, &end, "harness-exit", "done").await;
     });
+}
+
+/// The id of the one session of `reg`, and what its harness kept in `/tmp/raw`, its length on a
+/// line of its own first; then that harness is told to go on ([`told`]). Blocking.
+fn kept_then_goes(reg: &Registry) -> (String, String) {
+    let read = "[ -s /tmp/raw ] && wc -c </tmp/raw && cat /tmp/raw";
+    let end = Instant::now() + Duration::from_secs(60);
+    loop {
+        assert!(Instant::now() < end, "no harness kept its bytes");
+        if let Some(s) = reg.list().first() {
+            let harness = format!("sp-h-{}", s.id);
+            let (code, kept) = exec_in(&harness, &["sh", "-c", read]);
+            if code == 0 {
+                // It may take its container away before the command's status is read.
+                let _ = exec_in(&harness, &["touch", "/tmp/go"]);
+                return (s.id.clone(), kept);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// RT-CLI-01, the CLI's half for a harness: `sally run` over a real `control.sock`, off a terminal
+/// and with the value that `sally manifest summary --model` gave for the same manifest and model,
+/// prints on standard output exactly the escaped text of what its harness wrote there, on standard
+/// error, last, exactly that text and then its own closing lines, and exits 0. The defence:
+/// `sallyd`'s per-stream `StreamEscaper` (`session/output.rs`); without it on either stream the
+/// CLI's clean-check escapes differently, says that text was not clean and exits 1. Control, first,
+/// in-test: the same bytes, kept in the container by the same `printf`, fail the probe that the
+/// standard output passes.
+#[test]
+fn rt_cli_01_sally_run_prints_what_its_harness_wrote_escaped() {
+    let c = engines("valid");
+    let model = rt().block_on(async { stored(&c, &mut c.connect(), &gguf("run")).await });
+    let model = model["digest"].as_str().unwrap();
+    // The session's time bounds a harness that nobody tells to go on.
+    let manifest = c.x.f.root.join("cli01.yaml");
+    let image = obeying();
+    let text = format!(
+        "{HEADER}runtime:\n  timeout: 5m\nharness:\n  image: {}\n",
+        image.as_str()
+    );
+    std::fs::write(&manifest, text).unwrap();
+    let (store, config) = (c.x.f.root.join("no-store"), c.x.f.root.join("no-config"));
+    let files = sally_cli::local::Files {
+        store: &store,
+        config: &config,
+    };
+    let served = Served::start(&c, "cli01-run");
+    let connect = || sally_cli::client::Client::connect(&served.path);
+
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let mut o = sally_cli::commands::Out {
+        out: &mut out,
+        err: &mut err,
+    };
+    let code = sally_cli::agent::summary(connect, &manifest, model, files, &mut o);
+    let (shown, err) = (
+        String::from_utf8(out).unwrap(),
+        String::from_utf8_lossy(&err),
+    );
+    assert_eq!(code, 0, "{shown}{err}");
+    let accept = shown.split_whitespace().last().unwrap();
+
+    let print = format!("printf '{HOSTILE}'; printf '{HOSTILE}' >&2");
+    let task = format!("printf '{HOSTILE}' >/tmp/raw; {}", told(&print));
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let (code, (id, kept)) = std::thread::scope(|s| {
+        let reg = Arc::clone(&c.reg);
+        let kept = s.spawn(move || kept_then_goes(&reg));
+        let ask = sally_cli::agent::Ask {
+            manifest: &manifest,
+            model: Some(model),
+            accept: Some(accept),
+            task: &task,
+            files,
+            terminal: None,
+            sizes: sally_cli::streams::Sizes::default(),
+        };
+        let mut o = sally_cli::commands::Out {
+            out: &mut out,
+            err: &mut err,
+        };
+        let code = sally_cli::agent::run(connect, ask, &mut o);
+        let kept = kept.join();
+        (
+            code,
+            kept.unwrap_or_else(|_| panic!("{code}: {}", String::from_utf8_lossy(&err))),
+        )
+    });
+    let (bytes, raw) = kept.split_once('\n').unwrap();
+    assert_eq!(bytes.trim().parse(), Ok(HOSTILE_RAW_LEN), "control");
+    assert!(!printable(raw.as_bytes()), "control: {raw:?}");
+
+    assert!(printable(&out), "{out:?}");
+    let (out, err) = (
+        String::from_utf8(out).unwrap(),
+        String::from_utf8(err).unwrap(),
+    );
+    assert_eq!((code, out.as_str()), (0, HOSTILE_ESCAPED), "{err}");
+    let last = format!(
+        "\n{HOSTILE_ESCAPED}sally: the harness reported that it is done (session {id})\n\
+         sally: no staged changes\n"
+    );
+    assert!(err.ends_with(&last), "{err}");
+    served.stop();
+    let all = c.x.events.all();
+    let stops: Vec<_> = all.iter().filter(|(e, _)| e == "session.stop").collect();
+    assert_eq!(stops.len(), 1, "{all:#?}");
+    assert_eq!(stops[0].1["reason"], "harness-exit");
+    assert!(!c.x.listed() && c.reg.list().is_empty());
+    c.x.assert_no_crash();
 }
 
 /// The arguments of the session's `harness.exit`, once it is written.

@@ -258,15 +258,15 @@ fn rt_cli_01_sally_sandbox_run_prints_the_escaped_text() {
 }
 
 /// The control server on a Unix socket, on a runtime of its own.
-struct Served {
-    path: std::path::PathBuf,
+pub(super) struct Served {
+    pub(super) path: std::path::PathBuf,
     dir: std::path::PathBuf,
     stop: tokio::sync::oneshot::Sender<()>,
     thread: std::thread::JoinHandle<()>,
 }
 
 impl Served {
-    fn start(c: &Cx, tag: &str) -> Self {
+    pub(super) fn start(c: &Cx, tag: &str) -> Self {
         let dir = std::env::temp_dir().join(format!("sp-ctl-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir(&dir).unwrap();
@@ -294,7 +294,7 @@ impl Served {
         }
     }
 
-    fn stop(self) {
+    pub(super) fn stop(self) {
         self.stop.send(()).unwrap();
         self.thread.join().unwrap();
         let _ = std::fs::remove_dir_all(&self.dir);
