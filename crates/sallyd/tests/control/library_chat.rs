@@ -204,7 +204,8 @@ fn a_session_with_a_harness_is_refused_the_hosts_chat() {
 /// podman's environment, its `inspect`, the config's check) is below it. The create's two entries
 /// have its size, and `session.start` its value under the session's key; no entry and no line of
 /// the launcher's or the registry's oplog has a character of it or its plain hash (RT-SEC-07).
-/// Control: in-test, the text searched holds the lines of the session's start and of its stop.
+/// Control: in-test, the text searched holds the lines of the session's start and of its stop, and
+/// one that the test writes to the launcher's log.
 #[test]
 fn a_create_with_the_longest_task_starts_its_harness() {
     rt().block_on(async {
@@ -237,8 +238,13 @@ fn a_create_with_the_longest_task_starts_its_harness() {
         // of them is written after the stop is answered.
         let stopped = || c.log.text().contains("session stopped");
         until_done(&c.x, "control: the stop's line", stopped).await;
+        // A create and stop that go well leave the launcher's log empty: a line of its own shows
+        // that it is searched too.
+        c.x.oplog.info("test", "a line of the control", &[]);
         let log = c.x.oplog_text() + &c.log.text();
-        assert!(log.contains("session started"), "control: {log}");
+        for held in ["session started", "a line of the control"] {
+            assert!(log.contains(held), "control: {held}: {log}");
+        }
         for told in ["\u{1}", "\\u0001", "\\u{1}", "\\x01", &sha] {
             assert!(!log.contains(told), "{told:?}: {log}");
         }

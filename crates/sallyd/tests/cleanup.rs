@@ -166,7 +166,7 @@ fn a_failed_launch_cleanup_is_retried_until_the_container_is_gone() {
         );
         assert!(exists(&name));
         let e = x.launch(&v, "while-kept").await.unwrap_err();
-        assert!(matches!(e, LaunchError::Overlap(_)), "{e}");
+        assert_held_by(&e, &id, "while the retries hold the claim");
         assert!(!x.events.list().iter().any(|e| e == "sandbox.cleaned"));
         assert_eq!(
             x.launcher.unconfirmed_containers(),
@@ -181,10 +181,7 @@ fn a_failed_launch_cleanup_is_retried_until_the_container_is_gone() {
         until(&x, "the container removed", || !exists(&name)).await;
         x.events.until_parked("sandbox.cleaned", 1).await;
         let e = x.launch(&v, "while-held").await.unwrap_err();
-        assert!(
-            matches!(e, LaunchError::Overlap(_)),
-            "the claim was freed before sandbox.cleaned: {e}"
-        );
+        assert_held_by(&e, &id, "while sandbox.cleaned waits");
         assert_eq!(x.redactors.sessions(), std::slice::from_ref(&id));
         assert_eq!(x.redacted.redact(&gh), "[REDACTED:GITHUB_TOKEN]");
         drop(unhold);
