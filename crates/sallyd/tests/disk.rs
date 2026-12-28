@@ -1935,7 +1935,14 @@ fn rt_ag_09_a_busy_walk_does_not_delay_another_sessions_floor() {
         let end = Instant::now() + Duration::from_secs(60);
         let mut again = Instant::now() + Duration::from_secs(5);
         while !held().contains(busy.container()) {
-            assert!(Instant::now() < end, "control: no walk: {:?}", held());
+            // The host file grows only when others have left it room to.
+            let room = free_now().saturating_sub(floor) / MIB;
+            assert!(
+                Instant::now() < end,
+                "control: no walk: {:?}, {room} MiB above the floor, events {:?}",
+                held(),
+                x.events.list()
+            );
             if Instant::now() >= again {
                 drop(hog);
                 // More than two of the floor's polls, so that it reads the space as free.
