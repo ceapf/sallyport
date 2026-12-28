@@ -5,8 +5,8 @@
 //!
 //! One chat at a time is with the engine; the others wait here, each at most the total limit,
 //! and the place comes back once the chat's connection is given up. A chat that is dropped, or
-//! whose stream nobody reads any more, gives up its connection at once: the instance's thread closes
-//! it (`sandbox/infer_thread.rs`), before it connects for the next.
+//! whose stream nobody reads any more, gives up its connection at once, and the instance's thread
+//! closes it (`sandbox/infer_thread.rs`).
 //!
 //! A chat can fail alone: the engine answered another status, gave up in the middle of a stream,
 //! or made a tool call no client could send back; its reply is too long as the broker writes it;

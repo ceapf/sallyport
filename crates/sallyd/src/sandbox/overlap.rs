@@ -719,6 +719,7 @@ impl From<u64> for Needs {
 mod tests {
     #![allow(clippy::unwrap_used)]
 
+    use super::super::threads::stuck;
     use super::*;
 
     /// A budget no test reaches.
@@ -1293,8 +1294,7 @@ mod tests {
         s.reserve("a", vec![], threaded).unwrap();
         left.push(s.thread_of("old").0);
         let refused = s.reserve("b", vec![], threaded);
-        let why = StuckThreads { left: 8 };
-        assert_eq!(refused, Err(ReserveError::StuckThreads(why)));
+        assert_eq!(refused, Err(ReserveError::StuckThreads(stuck("old"))));
         assert!(!s.is_live("b"));
         assert_eq!(s.threads_left(), 8);
         s.reserve("b", vec![], 1).unwrap();
@@ -1310,7 +1310,7 @@ mod tests {
         let s = Arc::new(Sessions::new(BIG, MANY));
         s.reserve("a", vec![], 1).unwrap();
         let mut left: Vec<ThreadRuns> = (0..8).map(|_| s.thread_of("old").0).collect();
-        let why = StuckThreads { left: 8 };
+        let why = stuck("old");
         let create = |engine| s.admits_model(1, engine, 1 << 40);
         assert_eq!(create(1), Err(ModelRefusal::StuckThreads(why.clone())));
         let refused = s.claim_instance("a");

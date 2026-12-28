@@ -540,10 +540,10 @@ impl Launcher {
         self.unfinished.ids()
     }
 
-    /// Whether a session with a model may start now, before anything of it exists: not with memory
-    /// limits over the host's share, `workspace` and `engine` bytes of `host` in all, and not while
-    /// too many threads are left behind (RT-NET-15). Its instance's claim looks at those again. A
-    /// refusal is the caller's to audit.
+    /// Whether a session with a model may start now, before anything of it exists: not when its
+    /// containers' memory limits, `workspace`, `engine` and the harness's own, are together over the
+    /// share of a host with `host` bytes, and not while too many threads are left behind
+    /// (RT-NET-15). Its instance's claim looks at those again. A refusal is the caller's to audit.
     ///
     /// # Errors
     /// [`ModelRefusal`].

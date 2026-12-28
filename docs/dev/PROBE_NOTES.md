@@ -979,7 +979,7 @@ timed.
 
 - On another machine the read that closed a file written in 50,000 pieces waited 3 s, and 12 s for
   200,000. How that one was written and on which filesystem was not noted, so the two machines are
-  not compared. Both grow about fourfold for four times the pieces: no size bounds the wait.
+  not compared. Both grow about fourfold for four times the pieces, and no fixed limit is known.
 - A file on a hung filesystem was not measured: nothing here makes one without a device of its own.
 - No test makes such a file, because the time depends on the machine: RT-NET-15 uses a close that is
   told how long to wait.

@@ -14,7 +14,7 @@
 //!
 //! Pure bookkeeping, under the lock of [`super::Sessions`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 /// Threads left behind at which no further session with one starts. Together with those of the live
@@ -28,11 +28,24 @@ pub const MAX_STUCK_THREADS: usize = 8;
 #[error(
     "{left} threads of ended sessions still wait for the kernel to close what their sandboxes had \
      sent, and at {MAX_STUCK_THREADS} no session with network access or a model starts (wait for \
-     them; if a disk hangs, restart the machine)"
+     them; if a disk hangs, restart the machine); they are of {}",
+    .sessions.join(", ")
 )]
 pub struct StuckThreads {
     /// The threads left behind.
     pub left: usize,
+    /// The sessions they were of, each once. An instance's thread that waits for good is told
+    /// nowhere else. Last in the text, which its entry cuts at a fixed length.
+    pub sessions: Vec<String>,
+}
+
+/// The refusal for eight threads that `session` left behind.
+#[cfg(test)]
+pub(crate) fn stuck(session: &str) -> StuckThreads {
+    StuckThreads {
+        left: 8,
+        sessions: vec![session.to_owned()],
+    }
 }
 
 #[derive(Debug)]
@@ -70,13 +83,21 @@ impl Threads {
         if left < MAX_STUCK_THREADS {
             Ok(())
         } else {
-            Err(StuckThreads { left })
+            let sessions: BTreeSet<&String> = self.left_behind().map(|t| &t.session).collect();
+            Err(StuckThreads {
+                left,
+                sessions: sessions.into_iter().cloned().collect(),
+            })
         }
     }
 
     /// The threads left behind.
     pub(crate) fn left(&self) -> usize {
-        self.running.values().filter(|t| t.left.is_some()).count()
+        self.left_behind().count()
+    }
+
+    fn left_behind(&self) -> impl Iterator<Item = &Thread> {
+        self.running.values().filter(|t| t.left.is_some())
     }
 
     /// A thread of `session`, from before it starts; its number.
@@ -143,7 +164,7 @@ mod tests {
         assert_eq!((t.left(), t.admit()), (7, Ok(())));
         t.leave(all[0], now);
         t.leave(all[0], now);
-        assert_eq!((t.left(), t.admit()), (8, Err(StuckThreads { left: 8 })));
+        assert_eq!((t.left(), t.admit()), (8, Err(stuck("s"))));
         t.end(all[3], now);
         assert_eq!((t.left(), t.admit()), (7, Ok(())));
     }
@@ -200,8 +221,26 @@ mod tests {
 
     #[test]
     fn the_refusal_says_what_to_do() {
-        let text = StuckThreads { left: 8 }.to_string();
+        let now = Instant::now();
+        let mut t = Threads::default();
+        // Two of them are of `s-0`: its workspace's and its instance's.
+        for n in 0..MAX_STUCK_THREADS {
+            let thread = t.begin(&format!("s-{}", n % 7));
+            t.leave(thread, now);
+        }
+        let _ = t.begin("live");
+        let refused = t.admit().unwrap_err();
+        let all = ["s-0", "s-1", "s-2", "s-3", "s-4", "s-5", "s-6"];
+        assert_eq!(
+            (refused.left, &refused.sessions[..]),
+            (8, &all.map(str::to_owned)[..])
+        );
+        let text = refused.to_string();
         assert!(text.starts_with("8 threads "), "{text}");
+        assert!(
+            text.ends_with("are of s-0, s-1, s-2, s-3, s-4, s-5, s-6"),
+            "{text}"
+        );
         assert!(text.contains("network access or a model"), "{text}");
         assert!(text.contains("wait for them"), "{text}");
         assert!(text.contains("restart the machine"), "{text}");

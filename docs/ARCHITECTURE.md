@@ -2323,8 +2323,8 @@ sallyport/
   held, the session's descriptors stay reserved, and `sallyd`'s line at its exit can count it. With 8
   left behind of either kind, a create with a model is refused `stuck-threads` before anything of the
   session exists (`session.refuse`), and an instance's claim of the model slot, in one step with the
-  slot, is refused the same way (`sandbox.refuse`). A thread that ends later than 1 s after its
-  container is an oplog line.
+  slot, is refused the same way (`sandbox.refuse`); the detail names the sessions whose threads they
+  are. A thread that ends later than 1 s after its container is an oplog line.
 - **The line** (`egress/line.rs`; RT-NET-15). `sallyd`'s one scheduler thread reads and parses what
   clients and upstreams send, and a task that wants to run waits behind every task that is ready. A
   bound for each connection would add up over the up to 1024 of a session. So all of a session's
