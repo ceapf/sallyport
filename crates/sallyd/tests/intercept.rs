@@ -243,14 +243,7 @@ fn sec_13(image: ImageRef) {
         let lx = Lx::new();
         let r = session_on(&lx, image, "sec13", MANIFEST).await;
         let count = |name: &str| lx.events.list().iter().filter(|e| *e == name).count();
-        let closes = |lx: &Lx| {
-            lx.events
-                .all()
-                .into_iter()
-                .filter(|(e, _)| e == "egress.close")
-                .map(|(_, a)| a)
-                .collect::<Vec<_>>()
-        };
+        let closes = |lx: &Lx| entries(lx, "egress.close");
         async fn close_number(lx: &Lx, n: usize, closes: impl Fn(&Lx) -> Vec<serde_json::Value>) {
             for _ in 0..100 {
                 if closes(lx).len() >= n {
@@ -287,13 +280,7 @@ fn sec_13(image: ImageRef) {
             1,
             "the upstream saw a request"
         );
-        let deny: Vec<_> = lx
-            .events
-            .all()
-            .into_iter()
-            .filter(|(e, _)| e == "egress.deny")
-            .map(|(_, a)| a)
-            .collect();
+        let deny = entries(&lx, "egress.deny");
         assert_eq!(deny.len(), 1, "{deny:?}");
         assert_eq!(deny[0]["reason"], json!("plain-http-unsupported"));
         assert_eq!(deny[0]["target"], json!("http://mock.test/echo-headers"));
