@@ -381,7 +381,8 @@ async fn gone_within_deadline(container: &str) -> bool {
 }
 
 /// RT-AG-09, `runtime.stage_size` (#14): a sandbox that writes past the limit into a staged
-/// mount is killed and `session.resource_limit` is audited first. Within the limit it keeps
+/// mount is killed and `session.resource_limit` is audited first: while that entry waits, the
+/// container still has its processes, running or frozen. Within the limit it keeps
 /// running, and so does another session (6c-1 security review L4). `stop` still tears the killed
 /// session down and keeps its staged data. A host file takes back what other processes free
 /// ([`Held`]), here and in the test below, so the session's own growth is enough to wake the walk.
@@ -414,12 +415,18 @@ fn rt_ag_09_writing_past_stage_size_kills_the_session() {
         let (code, out) = exec(&small, ": > /workspace/o/big").await;
         assert_eq!(code, 0, "{out}");
         let big = small.paths().stage(1).upper.join("big");
+        let cg = cgroup(&x, &small).await;
         let mut held = Held::start(Fill::at(x.f.root.join("hog")), &[big], None, 0);
+        let hold = x.events.held(&["session.resource_limit"]);
         // The write itself may be cut short by the kill.
-        let _ = exec(&small, "dd if=/dev/zero of=/workspace/o/big bs=1M count=16").await;
+        let (seen, _) = tokio::join!(
+            while_its_entry_waits(&x, &cg, hold),
+            exec(&small, "dd if=/dev/zero of=/workspace/o/big bs=1M count=16")
+        );
         let gone = gone_within_deadline(small.container()).await;
         let saw = held.end();
         assert!(gone, "the watchdog killed the session: {saw:?}");
+        assert!(seen.contains("populated 1"), "killed first: {seen:?}");
         let limit = x.events.args("session.resource_limit").expect("audited");
         assert_eq!(limit["resource"], "stage_size", "{limit}");
         assert_eq!(limit["limit"], 4 << 20, "{limit}");

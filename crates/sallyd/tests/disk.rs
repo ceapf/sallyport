@@ -469,7 +469,8 @@ fn writes_no_host_folder() -> String {
 /// rates its sockets admit in a test's time. The file grows with the free space until the kill, so
 /// space that other processes free cannot lift it back. Control, first, in-test: the session runs
 /// past several floor readings with nothing audited. The label `audit` is the proof that the
-/// audit log's entry, not a state or mount entry, killed it.
+/// audit log's entry, not a state or mount entry, killed it. The entry comes before the kill:
+/// while it waits the container still has its processes.
 #[test]
 fn rt_ag_09_a_session_that_writes_no_host_folder_is_killed_when_the_audit_filesystem_crosses_the_floor()
  {
@@ -494,10 +495,17 @@ fn rt_ag_09_a_session_that_writes_no_host_folder_is_killed_when_the_audit_filesy
             std::fs::metadata(&x.audit_dir).unwrap().dev(),
             "fill: on the audit directory's filesystem"
         );
+        let cg = cgroup(&x, &r).await;
+        let hold = x.events.held(&["session.resource_limit"]);
+        let (seen, gone) = tokio::join!(
+            while_its_entry_waits(&x, &cg, hold),
+            gone_while_held_below(r.container(), &fill, floor)
+        );
         assert!(
-            gone_while_held_below(r.container(), &fill, floor).await,
+            gone,
             "not killed in 20 s with the free space held below the floor"
         );
+        assert!(seen.contains("populated 1"), "killed first: {seen:?}");
         let a = x.events.args("session.resource_limit").expect("audited");
         assert_eq!(a["reason"], "disk-floor", "{a}");
         assert_eq!(a["filesystem"], "audit", "{a}");
@@ -507,21 +515,6 @@ fn rt_ag_09_a_session_that_writes_no_host_folder_is_killed_when_the_audit_filesy
         );
         x.stop(r).await;
     });
-}
-
-/// The cgroup folder of `r`'s container on the host.
-async fn cgroup(x: &Lx, r: &Running) -> PathBuf {
-    let path = x
-        .hermetic(&[
-            "inspect".into(),
-            "--format".into(),
-            "{{.State.CgroupPath}}".into(),
-            r.container().into(),
-        ])
-        .await;
-    let cg = std::path::Path::new("/sys/fs/cgroup").join(path.trim().trim_start_matches('/'));
-    assert!(cg.join("cgroup.events").exists(), "{}", cg.display());
-    cg
 }
 
 /// A log that hangs does not keep a container alive that the floor is to end: with its
