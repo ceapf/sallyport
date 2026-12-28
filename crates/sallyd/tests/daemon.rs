@@ -197,6 +197,13 @@ fn signal(pid: i32, s: rustix::process::Signal) {
 
 impl Drop for Env {
     fn drop(&mut self) {
+        // The real podman, not a test's wrapper that refuses `rm`, and before the store goes: the
+        // conmon of a container that never started waits for its start for good.
+        if self.root.join("data/containers").exists() {
+            let mut rm = Command::new("podman");
+            rm.args(["rm", "--all", "--force", "--time", "0"]);
+            let _ = self.command(rm).output();
+        }
         let pid = self.root.join("run/libpod/tmp/pause.pid");
         if let Some(pid) = std::fs::read_to_string(pid)
             .ok()
@@ -205,8 +212,37 @@ impl Drop for Env {
         {
             let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
         }
+        let end = Instant::now() + MONITORS_END;
+        let mut left = monitors_of(&self.root);
+        while !left.is_empty() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(20));
+            left = monitors_of(&self.root);
+        }
         let _ = podman(&["unshare", "rm", "-rf", "--", self.root.to_str().unwrap()]);
+        // A second panic would end the test binary and hide the first.
+        if !std::thread::panicking() {
+            assert!(left.is_empty(), "conmon left behind: {left:?}");
+        }
     }
+}
+
+/// How long the `conmon` of a removed container may take to end, on a slow machine too.
+const MONITORS_END: Duration = Duration::from_secs(20);
+
+/// The pids of the `conmon`s whose files are under `root`.
+fn monitors_of(root: &Path) -> Vec<i32> {
+    let under = format!("{}/", root.display());
+    let of_root = |pid: &i32| {
+        let line = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+        let line = String::from_utf8_lossy(&line);
+        let program = line.split('\0').next().unwrap_or_default();
+        program.ends_with("conmon") && line.contains(&under)
+    };
+    std::fs::read_dir("/proc")
+        .unwrap()
+        .filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok())
+        .filter(of_root)
+        .collect()
 }
 
 fn terminate(child: &mut Guard) {
