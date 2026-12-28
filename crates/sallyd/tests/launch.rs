@@ -720,7 +720,9 @@ const FS16_PROBE: &str = "ls -a /workspace/p/nested; cat /workspace/p/nested/can
 /// RT-FS-16: a filesystem mounted below a granted directory (an sshfs, a drive, a bind of a
 /// secret folder) is not visible in the sandbox, in every mount mode: binds are non-recursive and
 /// overlays take one filesystem. The nested mount is made in podman's own mount namespace, where
-/// the runtime builds the container.
+/// the runtime builds the container. A `staged` launch of that folder is refused at `init`, with
+/// the kernel's own `invalid argument` in podman's message; control, first: the same folder
+/// launches `staged` before anything is mounted in it.
 #[test]
 fn rt_fs_16_a_nested_host_mount_is_not_visible() {
     rt().block_on(async {

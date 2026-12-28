@@ -2646,7 +2646,8 @@ fn begins_with(msg: &str, want: &str) {
 /// RT-FS-19: a denylist whose link scan could not be completed fails closed. A manifest with a
 /// mount is refused `denylist-incomplete` at `filesystem` when the scan passes its entry budget,
 /// when `$PATH` or `$GOPATH` names more folders than become rules, and when a scanned folder can
-/// be entered but not listed. Control: after each cause is taken away, the same manifest loads.
+/// be entered but not listed; the message names each cause, and for the last one the folder and
+/// that it could not be listed. Control: after each cause is taken away, the same manifest loads.
 #[test]
 fn rt_fs_19_an_incomplete_denylist_refuses_a_mount() {
     use std::os::unix::fs::PermissionsExt;
@@ -2710,8 +2711,9 @@ fn rt_fs_19_an_incomplete_denylist_refuses_a_mount() {
     twin_ok(&f, &body);
 }
 
-/// A symlink inside a protected folder makes its target part of what the host runs or loads:
-/// mounting the target's folder is refused, naming the link (MANIFEST_SPEC §2). Control: the
+/// RT-FS-19: a symlink inside a protected folder makes its target part of what the host runs or
+/// loads: mounting the target's folder is refused, naming the link (MANIFEST_SPEC §2), and the
+/// re-check (`recheck_mounts`) of a manifest validated before the link names it too. Control: the
 /// same mount is accepted before the link exists, by the same validator.
 #[test]
 fn rt_fs_19_a_link_out_of_a_protected_folder_protects_its_target() {

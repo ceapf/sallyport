@@ -526,6 +526,10 @@ fn a_write_below_the_free_space_floor_is_refused_before_any_effect() {
     assert_eq!(std::fs::read(m.join("new")).unwrap(), b"x");
 }
 
+/// RT-FS-21, the write: it makes or replaces a regular file, and a directory or a FIFO as its
+/// target is `not-a-file` and never opened, by an [`Opens`] watch; the FIFO has a reader, which
+/// gets no byte. Controls: the watches see an allowed write, the test's own open of the
+/// directory and the reader's own open of the FIFO.
 #[test]
 fn rt_fs_21_a_write_creates_or_replaces_a_regular_file_only() {
     let (m, _) = mount("write");
@@ -646,7 +650,9 @@ fn rt_fs_20_a_brokered_write_refuses_a_hard_link_and_leaves_its_other_name_untou
     );
 }
 
-/// The target is re-resolved from the pinned root at run time.
+/// RT-FS-22: the target is re-resolved from the pinned root at run time, so a directory swapped
+/// for a symlink after the checks passed is refused, and the file outside is untouched. Control,
+/// before the swap: the same write, and a delete of a file beside it, run.
 #[test]
 fn rt_fs_22_a_directory_swapped_for_a_symlink_after_prepare_is_refused_at_run() {
     let (m, out) = mount("swap");
@@ -780,6 +786,10 @@ fn rt_fs_18_reads_follow_the_sandbox_identity_not_sallyds() {
     }
 }
 
+/// RT-FS-18: without the search bit of its class on a folder, an identity is refused
+/// `permission` for every name in it, one that is not there included; a listing needs the read
+/// bit too, and the mount root is judged like every folder. Control, first: on the same objects
+/// the owner reads, lists, and is told `not-found` for the missing name.
 #[test]
 fn rt_fs_18_a_directory_must_be_searchable_before_anything_deeper_is_looked_at() {
     let (m, _) = mount("dac-search");
@@ -827,6 +837,10 @@ fn rt_fs_18_a_directory_must_be_searchable_before_anything_deeper_is_looked_at()
     chmod(&m, 0o755);
 }
 
+/// RT-FS-18: a write needs the file's write bit for the identity's class, a create and a delete
+/// the folder's. In a folder that others may search and not write to (0771) both are refused,
+/// though a read there shows that the search passes. Controls: first, the owner creates and
+/// deletes where the group is refused; last, under 0773 others do.
 #[test]
 fn rt_fs_18_writes_creates_and_deletes_need_the_sandboxs_write_bits() {
     let (m, _) = mount("dac-write");
@@ -973,8 +987,9 @@ impl Drop for Lease {
     }
 }
 
-/// A file another process holds a lease on fails at once (`O_NONBLOCK`) instead of parking
-/// a broker thread, and with it the exec gate on a write, until the lease breaks.
+/// RT-FS-23: a file another process holds a lease on fails at once (`O_NONBLOCK`) instead of
+/// parking a broker thread, and with it the exec gate on a write, until the lease breaks.
+/// Control, before the first lease: a write of the same content and the read both run.
 #[test]
 fn rt_fs_23_a_leased_file_fails_at_once_instead_of_stalling_the_broker() {
     let (m, _) = mount("lease");
