@@ -831,6 +831,52 @@ async fn rt_ag_17_a_peer_that_reads_nothing_holds_at_most_max_in_flight_replies(
     }
 }
 
+/// RT-AG-17: over the session's real listener at most [`MAX_CONNECTIONS`] connections are served
+/// at once. The ninth connects (the kernel queues it) and sends its call, which nobody reads: no
+/// byte comes back and the handler is not called, until one of the eight closes. Control:
+/// in-test, first, the eight, all kept open, each have a call answered.
+#[tokio::test]
+async fn rt_ag_17_a_ninth_connection_waits_until_one_ends() {
+    assert_eq!(MAX_CONNECTIONS, 8);
+    let dir = std::env::temp_dir().join(format!("sp-agent-ninth-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("agent.sock");
+    let listener = tokio::net::UnixListener::bind(&path).unwrap();
+    let (agent, fake, _) = setup();
+    let h = Arc::clone(&agent).listen(listener, rustix::process::getuid().as_raw());
+    let asked = async || {
+        let mut s = tokio::io::BufReader::new(UnixStream::connect(&path).await.unwrap());
+        s.write_all(&framed(&call(1, "echo"))).await.unwrap();
+        s
+    };
+    let answered = async |s: &mut tokio::io::BufReader<UnixStream>| {
+        let mut line = String::new();
+        tokio::time::timeout(Duration::from_secs(10), s.read_line(&mut line))
+            .await
+            .expect("no reply within 10 s")
+            .unwrap();
+        let r: Value = serde_json::from_str(&line).unwrap();
+        r["result"]["content"][0]["text"] == "ran echo"
+    };
+    let mut open = Vec::new();
+    for n in 1..=MAX_CONNECTIONS {
+        let mut s = asked().await;
+        assert!(answered(&mut s).await, "control: connection {n}");
+        open.push(s);
+    }
+    let mut ninth = asked().await;
+    let early = tokio::time::timeout(Duration::from_millis(200), ninth.fill_buf()).await;
+    assert!(early.is_err(), "the ninth connection was served: {early:?}");
+    assert_eq!(fake.calls.load(Ordering::SeqCst), MAX_CONNECTIONS);
+    drop(open.pop());
+    assert!(answered(&mut ninth).await);
+    assert_eq!(fake.calls.load(Ordering::SeqCst), MAX_CONNECTIONS + 1);
+    drop((open, ninth));
+    h.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The same pipe with a peer that reads one reply a second: every id gets exactly one reply,
 /// its result or a recorded too-many-in-flight refusal; the connection stays open and every
 /// slot is free at the end.

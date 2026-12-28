@@ -126,7 +126,7 @@ pub const MAX_IN_FLIGHT: usize = 16;
 pub const RATE: u32 = 20;
 /// Frames read back to back per session at most.
 pub const BURST: u32 = 40;
-/// Connections per session at once.
+/// Connections per session at once; the next one is not accepted until one ends (RT-AG-17).
 pub const MAX_CONNECTIONS: usize = 8;
 /// Time a reply may take to write; a peer that does not read is closed.
 pub const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
