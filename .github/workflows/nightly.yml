@@ -71,15 +71,17 @@ jobs:
           if-no-files-found: ignore
   # The wider scope (CONTRIBUTING.md "Mutation scope"), zero survivors too. Only container-free
   # tests run per mutant, so no podman is needed. Each mutant rebuilds the crate and reruns its
-  # whole test set. Sized as the deny paths are (above), from the same seven nightlies: core 1906
-  # mutants, at least 371 minutes of work on the slowest night, its slowest shard at least 82 at 6
-  # shards (the 90-minute limit cut it), so 41 or more at 12; sallyd about 4000 mutants, about 2800
-  # minutes, 98 at 36 shards, so about 74 at 48; cli 26 and shim 10 unsharded. The counts leave room
-  # for the round-robin split to shift by a third as mutants are added. Mutant TIMEOUTs (#82) need
-  # the 150-minute sallyd limit. At most 20 jobs were seen running at once, so most shards queue;
-  # that is fine for a nightly, but a CI run started meanwhile may queue too. Tests run under
-  # nextest's `mutants` profile, whose 30 s per-test limit ends a hung test long before the
-  # whole-mutant timeout (#82).
+  # whole test set. core and sallyd are sized from the four nightlies of 24 to 27 Dec 2026 (runs
+  # 51626275951 to 52136666105). core: about 2500 mutants, its slowest job 48, 50, 60 and 58 minutes
+  # from start to end at 12 shards, so about 48 at 16. sallyd: about 5000 mutants, its slowest job
+  # 81, 124, 130 and at least 150 minutes at 48 shards; the limit cut that one after 99 of its 105
+  # mutants, none missed and none timed out, at 143 minutes of mutants, baseline included, so about
+  # 78 at 96. cli 26 and shim 10 unsharded, as measured with the deny paths (above). The counts leave
+  # room for the round-robin split to shift by a third as mutants are added: under the job's limit,
+  # not under two-thirds of it. Mutant TIMEOUTs (#82) need the 150-minute sallyd limit. At most 20
+  # jobs were seen running at once, so most shards queue; that is fine for a nightly, but a CI run
+  # started meanwhile may queue too. Tests run under nextest's `mutants` profile, whose 30 s per-test
+  # limit ends a hung test long before the whole-mutant timeout (#82).
   mutants-wide:
     runs-on: ubuntu-24.04
     timeout-minutes: ${{ matrix.set == 'sallyd' && 150 || 90 }}
@@ -87,66 +89,118 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { set: core, shard: 0/12 }
-          - { set: core, shard: 1/12 }
-          - { set: core, shard: 2/12 }
-          - { set: core, shard: 3/12 }
-          - { set: core, shard: 4/12 }
-          - { set: core, shard: 5/12 }
-          - { set: core, shard: 6/12 }
-          - { set: core, shard: 7/12 }
-          - { set: core, shard: 8/12 }
-          - { set: core, shard: 9/12 }
-          - { set: core, shard: 10/12 }
-          - { set: core, shard: 11/12 }
-          - { set: sallyd, shard: 0/48 }
-          - { set: sallyd, shard: 1/48 }
-          - { set: sallyd, shard: 2/48 }
-          - { set: sallyd, shard: 3/48 }
-          - { set: sallyd, shard: 4/48 }
-          - { set: sallyd, shard: 5/48 }
-          - { set: sallyd, shard: 6/48 }
-          - { set: sallyd, shard: 7/48 }
-          - { set: sallyd, shard: 8/48 }
-          - { set: sallyd, shard: 9/48 }
-          - { set: sallyd, shard: 10/48 }
-          - { set: sallyd, shard: 11/48 }
-          - { set: sallyd, shard: 12/48 }
-          - { set: sallyd, shard: 13/48 }
-          - { set: sallyd, shard: 14/48 }
-          - { set: sallyd, shard: 15/48 }
-          - { set: sallyd, shard: 16/48 }
-          - { set: sallyd, shard: 17/48 }
-          - { set: sallyd, shard: 18/48 }
-          - { set: sallyd, shard: 19/48 }
-          - { set: sallyd, shard: 20/48 }
-          - { set: sallyd, shard: 21/48 }
-          - { set: sallyd, shard: 22/48 }
-          - { set: sallyd, shard: 23/48 }
-          - { set: sallyd, shard: 24/48 }
-          - { set: sallyd, shard: 25/48 }
-          - { set: sallyd, shard: 26/48 }
-          - { set: sallyd, shard: 27/48 }
-          - { set: sallyd, shard: 28/48 }
-          - { set: sallyd, shard: 29/48 }
-          - { set: sallyd, shard: 30/48 }
-          - { set: sallyd, shard: 31/48 }
-          - { set: sallyd, shard: 32/48 }
-          - { set: sallyd, shard: 33/48 }
-          - { set: sallyd, shard: 34/48 }
-          - { set: sallyd, shard: 35/48 }
-          - { set: sallyd, shard: 36/48 }
-          - { set: sallyd, shard: 37/48 }
-          - { set: sallyd, shard: 38/48 }
-          - { set: sallyd, shard: 39/48 }
-          - { set: sallyd, shard: 40/48 }
-          - { set: sallyd, shard: 41/48 }
-          - { set: sallyd, shard: 42/48 }
-          - { set: sallyd, shard: 43/48 }
-          - { set: sallyd, shard: 44/48 }
-          - { set: sallyd, shard: 45/48 }
-          - { set: sallyd, shard: 46/48 }
-          - { set: sallyd, shard: 47/48 }
+          - { set: core, shard: 0/16 }
+          - { set: core, shard: 1/16 }
+          - { set: core, shard: 2/16 }
+          - { set: core, shard: 3/16 }
+          - { set: core, shard: 4/16 }
+          - { set: core, shard: 5/16 }
+          - { set: core, shard: 6/16 }
+          - { set: core, shard: 7/16 }
+          - { set: core, shard: 8/16 }
+          - { set: core, shard: 9/16 }
+          - { set: core, shard: 10/16 }
+          - { set: core, shard: 11/16 }
+          - { set: core, shard: 12/16 }
+          - { set: core, shard: 13/16 }
+          - { set: core, shard: 14/16 }
+          - { set: core, shard: 15/16 }
+          - { set: sallyd, shard: 0/96 }
+          - { set: sallyd, shard: 1/96 }
+          - { set: sallyd, shard: 2/96 }
+          - { set: sallyd, shard: 3/96 }
+          - { set: sallyd, shard: 4/96 }
+          - { set: sallyd, shard: 5/96 }
+          - { set: sallyd, shard: 6/96 }
+          - { set: sallyd, shard: 7/96 }
+          - { set: sallyd, shard: 8/96 }
+          - { set: sallyd, shard: 9/96 }
+          - { set: sallyd, shard: 10/96 }
+          - { set: sallyd, shard: 11/96 }
+          - { set: sallyd, shard: 12/96 }
+          - { set: sallyd, shard: 13/96 }
+          - { set: sallyd, shard: 14/96 }
+          - { set: sallyd, shard: 15/96 }
+          - { set: sallyd, shard: 16/96 }
+          - { set: sallyd, shard: 17/96 }
+          - { set: sallyd, shard: 18/96 }
+          - { set: sallyd, shard: 19/96 }
+          - { set: sallyd, shard: 20/96 }
+          - { set: sallyd, shard: 21/96 }
+          - { set: sallyd, shard: 22/96 }
+          - { set: sallyd, shard: 23/96 }
+          - { set: sallyd, shard: 24/96 }
+          - { set: sallyd, shard: 25/96 }
+          - { set: sallyd, shard: 26/96 }
+          - { set: sallyd, shard: 27/96 }
+          - { set: sallyd, shard: 28/96 }
+          - { set: sallyd, shard: 29/96 }
+          - { set: sallyd, shard: 30/96 }
+          - { set: sallyd, shard: 31/96 }
+          - { set: sallyd, shard: 32/96 }
+          - { set: sallyd, shard: 33/96 }
+          - { set: sallyd, shard: 34/96 }
+          - { set: sallyd, shard: 35/96 }
+          - { set: sallyd, shard: 36/96 }
+          - { set: sallyd, shard: 37/96 }
+          - { set: sallyd, shard: 38/96 }
+          - { set: sallyd, shard: 39/96 }
+          - { set: sallyd, shard: 40/96 }
+          - { set: sallyd, shard: 41/96 }
+          - { set: sallyd, shard: 42/96 }
+          - { set: sallyd, shard: 43/96 }
+          - { set: sallyd, shard: 44/96 }
+          - { set: sallyd, shard: 45/96 }
+          - { set: sallyd, shard: 46/96 }
+          - { set: sallyd, shard: 47/96 }
+          - { set: sallyd, shard: 48/96 }
+          - { set: sallyd, shard: 49/96 }
+          - { set: sallyd, shard: 50/96 }
+          - { set: sallyd, shard: 51/96 }
+          - { set: sallyd, shard: 52/96 }
+          - { set: sallyd, shard: 53/96 }
+          - { set: sallyd, shard: 54/96 }
+          - { set: sallyd, shard: 55/96 }
+          - { set: sallyd, shard: 56/96 }
+          - { set: sallyd, shard: 57/96 }
+          - { set: sallyd, shard: 58/96 }
+          - { set: sallyd, shard: 59/96 }
+          - { set: sallyd, shard: 60/96 }
+          - { set: sallyd, shard: 61/96 }
+          - { set: sallyd, shard: 62/96 }
+          - { set: sallyd, shard: 63/96 }
+          - { set: sallyd, shard: 64/96 }
+          - { set: sallyd, shard: 65/96 }
+          - { set: sallyd, shard: 66/96 }
+          - { set: sallyd, shard: 67/96 }
+          - { set: sallyd, shard: 68/96 }
+          - { set: sallyd, shard: 69/96 }
+          - { set: sallyd, shard: 70/96 }
+          - { set: sallyd, shard: 71/96 }
+          - { set: sallyd, shard: 72/96 }
+          - { set: sallyd, shard: 73/96 }
+          - { set: sallyd, shard: 74/96 }
+          - { set: sallyd, shard: 75/96 }
+          - { set: sallyd, shard: 76/96 }
+          - { set: sallyd, shard: 77/96 }
+          - { set: sallyd, shard: 78/96 }
+          - { set: sallyd, shard: 79/96 }
+          - { set: sallyd, shard: 80/96 }
+          - { set: sallyd, shard: 81/96 }
+          - { set: sallyd, shard: 82/96 }
+          - { set: sallyd, shard: 83/96 }
+          - { set: sallyd, shard: 84/96 }
+          - { set: sallyd, shard: 85/96 }
+          - { set: sallyd, shard: 86/96 }
+          - { set: sallyd, shard: 87/96 }
+          - { set: sallyd, shard: 88/96 }
+          - { set: sallyd, shard: 89/96 }
+          - { set: sallyd, shard: 90/96 }
+          - { set: sallyd, shard: 91/96 }
+          - { set: sallyd, shard: 92/96 }
+          - { set: sallyd, shard: 93/96 }
+          - { set: sallyd, shard: 94/96 }
+          - { set: sallyd, shard: 95/96 }
           - { set: shim, shard: 0/1 }
           - { set: cli, shard: 0/1 }
     steps:
@@ -175,7 +229,7 @@ jobs:
         if: always()
         run: df -h / && free -m && du -sh target 2>/dev/null || true
       # The suffix is the matrix row index, not the shard's k: sallyd shard k is
-      # mutants-wide-sallyd-<k+12>, after core's twelve rows.
+      # mutants-wide-sallyd-<k+16>, after core's sixteen rows.
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
