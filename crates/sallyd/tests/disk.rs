@@ -1760,18 +1760,13 @@ fn watch_frozen(
 /// entry is a finding about the floor.
 const ENTRY_WITHIN: Duration = Duration::from_secs(2);
 
-/// How long after the crossing the test may take to see the writer's container gone. Counted from
+/// How long after the crossing a process of the writer's container may still be there. Counted from
 /// the crossing: before it the floor has nothing to do, and a slow machine takes long to start the
-/// writer and to fill the disk. It ends when [`write_until_killed`] is back: its own `podman exec`
-/// has returned, `podman container exists` has said no, and the host file is removed. So it is
-/// never shorter than the container's own time, and on a loaded disk it can be much longer. Never
-/// more: a later end is looked into, and is no reason for a wider limit.
-const GONE_WITHIN: Duration = Duration::from_secs(20);
-
-/// How long after the crossing a process of the writer's container may still be there. The floor's
-/// thread kills a second time 10 s after its first act, which comes after the crossing. So an end
-/// within this is the work of that act or of podman's kill, never of the second one. Never more: a
-/// later end is a finding about the kill.
+/// writer and to fill the disk. The floor's thread kills a second time 10 s after its first act,
+/// which comes after the crossing. So an end within this is the work of that act or of podman's
+/// kill, never of the second one. What podman still tidies up after the last process is not in it:
+/// the container's removal has its own limit, from the end of the writer's command
+/// ([`write_and_wait`]). Never more: a later end is a finding about the kill.
 const DEAD_WITHIN: Duration = Duration::from_secs(10);
 
 /// When a writer crossed the floor, when the floor's entry came and when the writer's last process
@@ -1897,10 +1892,10 @@ impl Drop for Looker {
 /// `podman pause` is held, and its stage task takes the one walk permit before it pauses, so the
 /// permit is held from before the writer starts until its container is gone. The floor's entry
 /// comes within [`ENTRY_WITHIN`] of the crossing, no process of the writer's container is left
-/// [`DEAD_WITHIN`] after it, read from its cgroup, and the container is gone within [`GONE_WITHIN`]
-/// of it. Controls, first, in-test: that session's `podman pause` is seen held; and
-/// it is still held at the end. The writer starts when no other command of the test is starting in
-/// its container; `rt_ag_09_a_command_begun_in_a_frozen_session_ends_with_it` has that case.
+/// [`DEAD_WITHIN`] after it, read from its cgroup, and the container is removed within 20 s of the
+/// writer's command ending. Controls, first, in-test: that session's `podman pause` is seen held;
+/// and it is still held at the end. The writer starts when no other command of the test is starting
+/// in its container; `rt_ag_09_a_command_begun_in_a_frozen_session_ends_with_it` has that case.
 #[test]
 fn rt_ag_09_a_busy_walk_does_not_delay_another_sessions_floor() {
     let Some(_serial) = floor_serial("rt_ag_09_a_busy_walk_does_not_delay_another_sessions_floor")
@@ -1983,11 +1978,6 @@ fn rt_ag_09_a_busy_walk_does_not_delay_another_sessions_floor() {
         assert!(
             dead.is_some_and(|d| d < DEAD_WITHIN),
             "the writer's last process was gone {dead:?} after the crossing: {told}"
-        );
-        let killed = times.after_crossing(gone);
-        assert!(
-            killed.is_some_and(|k| k < GONE_WITHIN),
-            "the writer was gone {killed:?} after the crossing: {told}"
         );
         let a = x.events.args("session.resource_limit").expect("audited");
         assert_eq!(a["reason"], "disk-floor", "{a}");
