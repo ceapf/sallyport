@@ -499,8 +499,9 @@ fn assert_withdrawn(run: &Run, prompt: &Value, reason: &str) {
 }
 
 /// RT-AG-15 through the shipped harness: its command waits for a person as the session is stopped.
-/// The prompt is withdrawn before `session.stop`, the command never runs, and no entry of the
-/// harness's follows. Control: in-test, first, the same command approved: its file is there.
+/// The prompt is withdrawn before `session.stop`, the command never runs, and no entry of a tool,
+/// of an approval or of the agent socket follows. Control: in-test, first, the same command
+/// approved: its file is there.
 #[test]
 #[ignore = "image job only (make images first): runs on target/images/images.lock"]
 fn the_built_harness_has_its_waiting_call_withdrawn_at_the_stop() {
@@ -524,13 +525,21 @@ fn the_built_harness_has_its_waiting_call_withdrawn_at_the_stop() {
             run.arrived(1);
             assert_withdrawn(&run, &prompt, "session-stop");
             assert!(!at.join("ran").exists());
-            let events = run.c.x.events.list();
-            let place = |event: &str| events.iter().position(|e| e == event).unwrap();
+            let events = run.c.x.events.all();
+            let place = |event: &str| events.iter().position(|(e, _)| e == event).unwrap();
             let stopped = place("session.stop");
             assert!(place("approval.withdraw") < stopped, "{events:?}");
-            let late = events[stopped..]
-                .iter()
-                .find(|e| e.starts_with("tool.") || e.starts_with("approval."));
+            // The requests on `control.sock` go on, and each of its entries names it. The agent
+            // socket's name no socket: its requests, its cancels and its refusals.
+            let of_harness = |(e, a): &&(String, Value)| {
+                e.starts_with("tool.")
+                    || e.starts_with("approval.")
+                    || (e.starts_with("rpc.") && a.get("socket").is_none())
+            };
+            let mut before = events[..stopped].iter().filter(of_harness);
+            let request = before.any(|(e, _)| e == "rpc.request");
+            assert!(request, "control: the search: {events:?}");
+            let late = events[stopped..].iter().find(of_harness);
             assert_eq!(late, None, "{events:?}");
             run.c.x.assert_no_crash();
         }

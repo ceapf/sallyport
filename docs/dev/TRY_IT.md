@@ -201,14 +201,18 @@ echo "exit: $?"
 ```
 
 ```text
-hi
-hello
+  | hi
+  | hello
 exit: 0
 ```
 
+On a terminal each row of the command's output has the mark `  | ` before it, and none of `sally`'s
+own lines has.
+
 With `--stdin`, stdin reaches the command as UTF-8 text; without it the command's stdin is empty.
 Its exit code is yours. Piped input is not a
-terminal, so this launch takes the hash `sally manifest summary m.yaml` printed:
+terminal, so this launch takes the hash `sally manifest summary m.yaml` printed. Read the summary
+first, and never compute the hash in the line that launches: that accepts a text unread.
 
 ```sh
 printf 'one\ntwo\n' | sally sandbox run --stdin --manifest m.yaml --accept-manifest <hex> -- sh -c 'cat; exit 3'
@@ -216,8 +220,8 @@ echo "exit: $?"
 ```
 
 ```text
-one
-two
+  | one
+  | two
 exit: 3
 ```
 
@@ -229,17 +233,74 @@ sally sandbox run --manifest m.yaml -- printf '\033[31mred\033]52;c;eA==\007\r\n
 ```
 
 ```text
-\x1b[31mred\x1b]52;c;eA==\x07\x0d
+  | \x1b[31mred\x1b]52;c;eA==\x07\x0d
 ```
 
-Anything there that looks like a prompt, or like a `sally:` line, is the command's output. The
-exit status and `sally audit tail` are what to trust: the session's log holds `sandbox.exec`
+A marked row that looks like a prompt, or like a `sally:` line, is the command's output. Off a
+terminal nothing is marked, and pressing Enter while a row is open can leave the text after it
+without the mark (#581). The exit status and `sally audit tail` are what to trust: the session's log holds `sandbox.exec`
 (the command, actor `user`) and `sandbox.exec_result` (how it ended and the byte counts, never
 the bytes). A command that `sallyd` killed exits 137 with one `sally: the command was killed: …`
 line. Stdin that is not UTF-8 ends the run (`sally: stdin is not UTF-8 text; the command was
 ended`). There is no terminal mode yet (`--tty` is refused as an unknown flag).
 
-## 9. What is refused
+## 9. A task for an agent
+
+`sally run` gives a task to the agent harness, with a model of the library. It needs the images of
+the workspace, the harness and the engine, which are built and installed on your machine. `sallyd`
+has to have run once before the install, and reads what was installed at its next start:
+
+```sh
+make images
+make images-install
+```
+
+Stop `sallyd` in terminal 1 with Ctrl-C and start it again. Then put a model you have as a `.gguf`
+file into the library, and make the folder that the example manifest works in:
+
+```sh
+sally models import ~/models/<file>.gguf
+sally models list
+mkdir ~/sallyport-demo
+```
+
+Start the approver first, in terminal 2. While none runs, each request is denied at once:
+
+```sh
+sally approve
+```
+
+Then, in your first shell, from the repository root:
+
+```sh
+sally manifest summary manifests/examples/demo.yaml
+sally run --manifest manifests/examples/demo.yaml --model <name> "Write a short poem into poem.txt"
+echo "exit: $?"
+```
+
+It shows what the manifest grants, the model with its SHA-256 and that of its chat templates, and
+asks for a `yes`. What the harness prints comes on marked rows, as in section 8. Each command that
+the model asks for waits in terminal 2 until you answer it there. The run ends with how the harness
+ended and with what it staged:
+
+```text
+sally: the harness reported that it is done (session <id>)
+sally: staged changes:
+  | written mounts[0] poem.txt
+exit: 0
+```
+
+`~/sallyport-demo` itself is unchanged: the mount is `staged`, and no command applies the changes
+yet. Exit 0 says that the harness reported it finished, not that the task was done, nor that it was
+done well.
+
+Off a terminal nothing is marked, so a line there that reads as `sally`'s own may be the harness's:
+trust the exit status and `sally session changes <id>`. A run off a terminal takes `--accept-manifest`
+with the value that `sally manifest summary <file> --model <name>` prints last. It is over the
+manifest and the model, so it is not the hash of section 8. Read the summary, then copy the value:
+never compute it in the line that launches, and never use one that came with a manifest.
+
+## 10. What is refused
 
 ```sh
 sally session start m.yaml                  # no script: an ordinary session
@@ -254,7 +315,8 @@ A second connection cannot drive a session another one drives (`driver-busy`), a
 driving connection has closed nobody can (`driver-gone`). The driving connection is never an
 approver: `approvals.decide` on it is refused `driver-seat`.
 
-## 10. Clean up
+## 11. Clean up
 
-Ctrl-C in terminal 1 stops `sallyd`. Remove `~/code/try-it` and `~/try-it` when you are done.
+Ctrl-C in terminal 1 stops `sallyd`. Remove `~/code/try-it`, `~/try-it` and `~/sallyport-demo` when
+you are done.
 The test image stays cached; `podman image rm localhost/sallyport-test:local-<hash>` removes it.
