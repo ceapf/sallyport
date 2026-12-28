@@ -1120,20 +1120,35 @@ async fn stop_ends_the_connection() {
     assert_eq!(c.recv().await, None);
 }
 
+/// RT-AG-19: a peer with another UID gets no byte from `agent.sock`, its call reaches no handler,
+/// and the refusal is recorded. Control: in-test, first, the same call to the same server over a
+/// listener that expects the test's own UID is answered and recorded.
 #[tokio::test]
 async fn rt_ag_19_a_peer_with_another_uid_is_refused_and_recorded() {
     let dir = std::env::temp_dir().join(format!("sp-agent-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir(&dir).unwrap();
-    let path = dir.join("agent.sock");
-    let listener = tokio::net::UnixListener::bind(&path).unwrap();
     let (agent, fake, sink) = setup();
     let me = rustix::process::getuid().as_raw();
+    // A shutdown stops the server, so the control's listener is shut down last.
+    let own = dir.join("own.sock");
+    let listener = tokio::net::UnixListener::bind(&own).unwrap();
+    let served = Arc::clone(&agent).listen(listener, me);
+    let mut s = tokio::io::BufReader::new(UnixStream::connect(&own).await.unwrap());
+    s.write_all(&framed(&call(1, "echo"))).await.unwrap();
+    let mut line = String::new();
+    let read = tokio::time::timeout(Duration::from_secs(5), s.read_line(&mut line)).await;
+    read.expect("control: no reply").unwrap();
+    assert!(line.contains("ran echo"), "control: {line}");
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 1, "control");
+    assert_eq!(sink.events(), ["rpc.request"], "control");
+    drop(s);
+
+    let path = dir.join("agent.sock");
+    let listener = tokio::net::UnixListener::bind(&path).unwrap();
     let h = Arc::clone(&agent).listen(listener, me.wrapping_add(1));
     let mut s = UnixStream::connect(&path).await.unwrap();
-    let msg = serde_json::to_vec(&call(1, "echo")).unwrap();
-    let _ = s.write_all(&msg).await;
-    let _ = s.write_all(b"\n").await;
+    let _ = s.write_all(&framed(&call(1, "echo"))).await;
     let mut buf = Vec::new();
     let n = tokio::time::timeout(
         Duration::from_secs(5),
@@ -1143,13 +1158,16 @@ async fn rt_ag_19_a_peer_with_another_uid_is_refused_and_recorded() {
     .unwrap()
     .unwrap_or(0);
     assert_eq!(n, 0, "a refused peer got bytes back");
-    assert_eq!(fake.calls.load(Ordering::SeqCst), 0);
-    assert_eq!(sink.events(), ["rpc.deny"]);
+    // Bytes read before a reset are kept there, though the read as a whole is an error.
+    assert!(buf.is_empty(), "a refused peer got bytes back: {buf:?}");
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(sink.events()[1..], ["rpc.deny"]);
     assert_eq!(
         sink.last("rpc.deny"),
         json!({"reason": "peer-uid", "uid": me})
     );
     h.shutdown().await;
+    served.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
 

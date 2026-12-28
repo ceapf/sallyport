@@ -1262,27 +1262,45 @@ async fn rt_aud_02_no_reply_leaves_llm_sock_before_its_entry() {
     );
 }
 
+/// RT-AG-19: a peer with another UID gets no byte from `llm.sock`, and the refusal is recorded.
+/// Control: in-test, first, the same request to the same server over a listener that expects the
+/// test's own UID is answered and recorded.
 #[tokio::test]
 async fn rt_ag_19_a_peer_with_another_uid_is_refused_and_recorded() {
+    const MODELS: &[u8] = b"GET /v1/models HTTP/1.1\r\nHost: x\r\n\r\n";
     let dir = std::env::temp_dir().join(format!("sp-llm-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir(&dir).unwrap();
-    let path = dir.join("llm.sock");
-    let listener = tokio::net::UnixListener::bind(&path).unwrap();
     let (llm, _, sink) = setup();
     let me = rustix::process::getuid().as_raw();
     let (crash, _crashes) = crate::rpc::listen::CrashReporter::channel();
+    let ask = async |path: &std::path::Path| {
+        let mut s = UnixStream::connect(path).await.unwrap();
+        let _ = s.write_all(MODELS).await;
+        let mut out = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(5), s.read_to_end(&mut out)).await;
+        String::from_utf8_lossy(&out).into_owned()
+    };
+    // A shutdown stops the server, so the control's listener is shut down last.
+    let own = dir.join("own.sock");
+    let listener = tokio::net::UnixListener::bind(&own).unwrap();
+    let served = Arc::clone(&llm).listen(listener, me, crash.clone());
+    let reply = ask(&own).await;
+    assert!(reply.contains("local-model"), "control: {reply}");
+    assert_eq!(sink.events(), ["llm.request"], "control");
+
+    let path = dir.join("llm.sock");
+    let listener = tokio::net::UnixListener::bind(&path).unwrap();
     let h = Arc::clone(&llm).listen(listener, me.wrapping_add(1), crash);
-    let mut s = UnixStream::connect(&path).await.unwrap();
-    let _ = s.write_all(b"GET /v1/models HTTP/1.1\r\n\r\n").await;
-    let mut out = Vec::new();
-    let _ = tokio::time::timeout(Duration::from_secs(5), s.read_to_end(&mut out)).await;
-    assert!(out.is_empty());
+    let out = ask(&path).await;
+    assert!(out.is_empty(), "{out}");
+    assert_eq!(sink.events()[1..], ["llm.deny"]);
     assert_eq!(
         sink.last("llm.deny"),
         json!({"reason": "peer-uid", "uid": me})
     );
     h.shutdown().await;
+    served.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
 

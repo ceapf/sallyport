@@ -714,32 +714,49 @@ async fn stop_ends_a_live_connection() {
         .expect("stop left the connection open");
 }
 
+/// RT-AG-19: a peer with another UID gets no byte from `control.sock`, and the refusal is
+/// recorded. Control: in-test, first, the same request to the same server over a listener that
+/// expects the test's own UID is answered and recorded.
 #[tokio::test]
 async fn rt_ag_19_a_peer_with_another_uid_is_refused_and_recorded() {
+    const LIST: &[u8] = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"sessions.list\"}\n";
     let f = fx("peer");
     let dir = SockDir::new("peer");
-    let path = dir.0.join("control.sock");
-    let listener = tokio::net::UnixListener::bind(&path).unwrap();
     let me = rustix::process::getuid().as_raw();
     let (crash, _crashes) = crate::rpc::listen::CrashReporter::channel();
-    let h = crate::rpc::listen::spawn(
-        listener,
-        Arc::clone(&f.control),
-        1,
-        me.wrapping_add(1),
-        "control.sock",
-        crash,
-    );
+    let listen = |name: &str, uid: u32| {
+        let path = dir.0.join(name);
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let control = Arc::clone(&f.control);
+        let crash = crash.clone();
+        let h = crate::rpc::listen::spawn(listener, control, 1, uid, "control.sock", crash);
+        (path, h)
+    };
+    // A shutdown stops the server, so the control's listener is shut down last.
+    let (own, served) = listen("own.sock", me);
+    let mut s = BufReader::new(UnixStream::connect(&own).await.unwrap());
+    s.write_all(LIST).await.unwrap();
+    let mut line = String::new();
+    let read = tokio::time::timeout(Duration::from_secs(5), s.read_line(&mut line)).await;
+    read.expect("control: no reply").unwrap();
+    let reply: Value = serde_json::from_str(&line).unwrap();
+    assert!(reply["result"].is_object(), "control: {reply}");
+    assert_eq!(f.sink.events(), ["rpc.request"], "control");
+    drop(s);
+
+    let (path, h) = listen("control.sock", me.wrapping_add(1));
     let mut s = UnixStream::connect(&path).await.unwrap();
-    let _ = s.write_all(b"{}\n").await;
+    let _ = s.write_all(LIST).await;
     let mut out = Vec::new();
     let _ = tokio::time::timeout(Duration::from_secs(5), s.read_to_end(&mut out)).await;
     assert!(out.is_empty());
+    assert_eq!(f.sink.events()[1..], ["rpc.deny"]);
     assert_eq!(
         f.sink.last("rpc.deny"),
         json!({"socket": "control", "reason": "peer-uid", "uid": me})
     );
     h.shutdown().await;
+    served.shutdown().await;
 }
 
 /// The client in the entry is the peer from `SO_PEERCRED`, over a real socket.
