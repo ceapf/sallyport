@@ -1197,7 +1197,7 @@ fn is_full_id(id: &str) -> bool {
 /// RT-AG-08b, an inference instance's container: a live model session (its workspace and its
 /// inference instance under the session's id) and a labelled `sp-infer-<scope>-x` made out of
 /// band. Over the periodic sweeps the session's instance runs on with no orphan entry, and the
-/// other is removed after its entry (`sweep: periodic`, by its full ID). Controls, in the same
+/// other is removed, with its entry (`sweep: periodic`, by its full ID). Controls, in the same
 /// sweeps: the live instance (`Sessions::owns`) and an unlabelled `sp-infer-` container (the label
 /// match) are never taken.
 #[test]
