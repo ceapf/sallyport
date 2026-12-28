@@ -55,7 +55,9 @@ async fn until(what: &str, limit: Duration, mut f: impl FnMut() -> bool) {
 }
 
 /// RT-AG-02 with the real shell (#66): a timed-out or denied `touch` leaves the file absent; an
-/// approved one creates it and runs once; an identical call asks again.
+/// approved one creates it and runs once; an identical call asks again. Control: in-test, first,
+/// the same command on another file name, approved, puts that file on the host and leaves one
+/// `tool.run`.
 #[test]
 fn rt_ag_02_the_real_shell_runs_an_approved_command_once_and_nothing_else() {
     rt().block_on(async {
@@ -71,6 +73,19 @@ fn rt_ag_02_the_real_shell_runs_an_approved_command_once_and_nothing_else() {
         let s = Arc::new(session(&x, &v, &r, Duration::from_secs(2)));
         let touch = json!({"cmd": ["touch", "/workspace/p/x"]});
         let runs = || x.events.list().iter().filter(|e| *e == "tool.run").count();
+        // Control: the same command on another file name, approved.
+        let s2 = Arc::clone(&s);
+        let control = json!({"cmd": ["touch", "/workspace/p/control"]});
+        let h = tokio::spawn(async move { s2.call("shell", control).await });
+        let p = s.shown(1).await;
+        s.desk
+            .decide(&p.id, Decision::Approve, ME, seen(&p))
+            .await
+            .unwrap();
+        let out = h.await.unwrap();
+        assert!(!out.is_error, "control: {}", out.text);
+        assert!(host.join("control").exists(), "control: the file");
+        assert_eq!(runs(), 1, "control: one tool.run");
         // (a) nobody answers: denied on timeout, the file absent.
         let out = s.call("shell", touch.clone()).await;
         assert_eq!(out.text, "denied: timeout");
@@ -78,19 +93,19 @@ fn rt_ag_02_the_real_shell_runs_an_approved_command_once_and_nothing_else() {
         let s2 = Arc::clone(&s);
         let t = touch.clone();
         let h = tokio::spawn(async move { s2.call("shell", t).await });
-        let p = s.shown(2).await;
+        let p = s.shown(3).await;
         s.desk
             .decide(&p.id, Decision::Deny, ME, seen(&p))
             .await
             .unwrap();
         assert_eq!(h.await.unwrap().text, "denied: denied");
         assert!(!host.join("x").exists(), "ran without approval");
-        assert_eq!(runs(), 0);
+        assert_eq!(runs(), 1, "still exactly the control's one");
         // (c) approved: runs once, the bytes approved.
         let s2 = Arc::clone(&s);
         let t = touch.clone();
         let h = tokio::spawn(async move { s2.call("shell", t).await });
-        let p = s.shown(3).await;
+        let p = s.shown(4).await;
         s.desk
             .decide(&p.id, Decision::Approve, ME, seen(&p))
             .await
@@ -98,7 +113,7 @@ fn rt_ag_02_the_real_shell_runs_an_approved_command_once_and_nothing_else() {
         let out = h.await.unwrap();
         assert!(!out.is_error, "{}", out.text);
         assert!(host.join("x").exists());
-        assert_eq!(runs(), 1);
+        assert_eq!(runs(), 2);
         let run = x.events.args("tool.run").unwrap();
         assert_eq!(run["action_mac"], p.digest.as_str());
         assert_eq!(run["approval"], p.id.as_str());
@@ -111,14 +126,14 @@ fn rt_ag_02_the_real_shell_runs_an_approved_command_once_and_nothing_else() {
         );
         let s2 = Arc::clone(&s);
         let h = tokio::spawn(async move { s2.call("shell", touch).await });
-        let p2 = s.shown(4).await;
+        let p2 = s.shown(5).await;
         assert_ne!(p2.id, p.id);
         s.desk
             .decide(&p2.id, Decision::Deny, ME, seen(&p2))
             .await
             .unwrap();
         assert_eq!(h.await.unwrap().text, "denied: denied");
-        assert_eq!(runs(), 1);
+        assert_eq!(runs(), 2);
         x.stop(r).await;
     });
 }
