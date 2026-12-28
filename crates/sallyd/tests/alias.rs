@@ -51,36 +51,7 @@ fn rt_fs_14_a_bind_alias_of_a_protected_folder_is_refused() {
     if std::env::var_os(INNER).is_some() {
         return inner();
     }
-    let exe = std::env::current_exe().unwrap();
-    let flag = format!("{INNER}=1");
-    let out = podman(&[
-        "unshare",
-        "unshare",
-        "-m",
-        "--propagation",
-        "private",
-        "env",
-        &flag,
-        exe.to_str().unwrap(),
-        "--exact",
-        NAME,
-        "--nocapture",
-        "--test-threads=1",
-    ]);
-    let text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(out.status.success(), "{text}");
-    assert!(text.contains(DONE), "the inner run happened: {text}");
-    let info = podman(&["unshare", "cat", "/proc/self/mountinfo"]);
-    let info = String::from_utf8_lossy(&info.stdout);
-    // Only this test's prefix: other tests' overlays live in the pause namespace meanwhile.
-    assert!(
-        !info.contains(PREFIX),
-        "a test mount leaked into the pause namespace: {info}"
-    );
+    in_private_mounts(INNER, NAME, DONE, PREFIX);
 }
 
 const AG_INNER: &str = "SP_RT_AG_08B_INNER";
@@ -177,6 +148,7 @@ fn in_private_mounts(inner: &str, name: &str, done: &str, prefix: &str) {
     assert!(text.contains(done), "the inner run happened: {text}");
     let info = podman(&["unshare", "cat", "/proc/self/mountinfo"]);
     let info = String::from_utf8_lossy(&info.stdout);
+    // Only this test's prefix: other tests' overlays live in the pause namespace meanwhile.
     assert!(
         !info.contains(prefix),
         "a test mount leaked into the pause namespace: {info}"

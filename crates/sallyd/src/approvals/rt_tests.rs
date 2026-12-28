@@ -339,8 +339,11 @@ async fn a_cancel_for_a_call_that_has_ended_leaves_nothing_behind() {
         }
     }
     until("all ended", || f.gate.kept() == (0, 0)).await;
-    // The gate itself: the control's call and the twenty above, each ended.
-    for ended in n..=n + 20 {
+    // The gate itself: the control's call, the twenty above and one more, each ended.
+    let last = f.gate.begin();
+    f.gate.forget(last);
+    assert_eq!(last, n + 21, "control: each call above took a number");
+    for ended in n..=last {
         f.gate.withdraw(ended, Withdraw::Cancel).await;
     }
     assert_eq!(f.gate.kept(), (0, 0), "a cancel of an ended call was kept");

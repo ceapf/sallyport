@@ -36,8 +36,8 @@ fn absent_image() -> ImageRef {
 /// while `<at>/rmfail` exists it fails every `rm` of the real container too, armed or not.
 /// While `<at>/existsfail` exists, every other `container exists` fails, the first one too.
 /// While `<at>/unsharefail` exists, a session's `git` folder cannot be removed (`unshare rm`).
-/// While `<at>/unsharehold` exists, that removal waits, at most about 60 s, and
-/// `<at>/unshareheld` says that it does.
+/// While `<at>/unsharehold` exists, the removal of its `profiles` folder, the last of the two,
+/// waits, at most about 60 s, and `<at>/unshareheld` says that it does.
 /// The verb is the first word after the global `--flag value` pairs.
 fn logging_podman(at: &Path, real: &Path) -> PathBuf {
     wrap_podman(at, real, |at, real| {
@@ -62,7 +62,7 @@ fn logging_podman(at: &Path, real: &Path) -> PathBuf {
              else : >'{at}/asked'; exit 125; fi; fi\n\
              if [ -e '{at}/unsharefail' ]; then case \"$*\" in *'unshare rm '*/git) \
              exit 125 ;; esac; fi\n\
-             if [ -e '{at}/unsharehold' ]; then case \"$*\" in *'unshare rm '*/git) \
+             if [ -e '{at}/unsharehold' ]; then case \"$*\" in *'unshare rm '*/profiles) \
              : >'{at}/unshareheld'; n=0; \
              while [ -e '{at}/unsharehold' ] && [ $n -lt 600 ]; do sleep 0.1; n=$((n+1)); done \
              ;; esac; fi\n\
@@ -915,6 +915,8 @@ fn rt_ag_08b_a_dropped_workspace_found_gone_only_by_the_probe_releases_its_folde
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         assert!(!exists(&name), "the container is gone by then");
+        let there = scratch.each_ref().map(|d| d.exists());
+        assert_eq!(there, [false, true], "control: held at the last folder");
         assert!(x.sessions.is_live(&id_of(&name)), "released before that");
         let e = x.launch(&v, "w-held").await.unwrap_err();
         assert_held_by(&e, &id_of(&name), "while the scratch is removed");

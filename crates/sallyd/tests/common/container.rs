@@ -1473,7 +1473,7 @@ impl Lx {
     }
 
     /// [`Lx::control_workspace`] from `image` instead of the test image.
-    #[allow(dead_code)] // Only the escape and rpc tests run image controls.
+    #[allow(dead_code)] // Only the escape, rpc and session tests run image controls.
     pub async fn control_workspace_image(
         &self,
         v: &ValidatedManifest,

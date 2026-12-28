@@ -833,8 +833,9 @@ async fn rt_ag_17_a_peer_that_reads_nothing_holds_at_most_max_in_flight_replies(
 
 /// RT-AG-17: over the session's real listener at most [`MAX_CONNECTIONS`] connections are served
 /// at once. The ninth connects (the kernel queues it) and sends its call, which nobody reads: no
-/// byte comes back and the handler is not called, until one of the eight closes. Control:
-/// in-test, first, the eight, all kept open, each have a call answered.
+/// byte comes back and the handler is not called, though one of the eight has another call
+/// answered meanwhile, until one of them closes. Control: in-test, first, the eight, all kept
+/// open, each have a call answered.
 #[tokio::test]
 async fn rt_ag_17_a_ninth_connection_waits_until_one_ends() {
     assert_eq!(MAX_CONNECTIONS, 8);
@@ -868,10 +869,19 @@ async fn rt_ag_17_a_ninth_connection_waits_until_one_ends() {
     let mut ninth = asked().await;
     let early = tokio::time::timeout(Duration::from_millis(200), ninth.fill_buf()).await;
     assert!(early.is_err(), "the ninth connection was served: {early:?}");
-    assert_eq!(fake.calls.load(Ordering::SeqCst), MAX_CONNECTIONS);
+    let served = &mut open[0];
+    served.write_all(&framed(&call(2, "echo"))).await.unwrap();
+    assert!(
+        answered(served).await,
+        "control: the eight are still served"
+    );
+    let early = tokio::time::timeout(Duration::from_millis(200), ninth.fill_buf()).await;
+    assert!(early.is_err(), "served after a call of another: {early:?}");
+    let calls = fake.calls.load(Ordering::SeqCst);
+    assert_eq!(calls, MAX_CONNECTIONS + 1, "the ninth's call was run");
     drop(open.pop());
     assert!(answered(&mut ninth).await);
-    assert_eq!(fake.calls.load(Ordering::SeqCst), MAX_CONNECTIONS + 1);
+    assert_eq!(fake.calls.load(Ordering::SeqCst), MAX_CONNECTIONS + 2);
     drop((open, ninth));
     h.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);

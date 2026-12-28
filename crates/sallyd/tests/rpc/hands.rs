@@ -175,11 +175,13 @@ fn source_of(host: &Path) -> LeaveOut<'_> {
 }
 
 /// RT-NET-01's control form (analogue): a listener on the container's own loopback `port`,
-/// then the probe's `connect` to it, printed as `probe => <result>`.
+/// then the probe's `connect` to it, tried again until the listener is up, at most ten times;
+/// the last try is printed as `probe => <result>`.
 fn loopback_listener_reached(port: u16) -> String {
     format!(
-        "nc -l -p {port} >/dev/null 2>&1 & sleep 1; \
-         echo \"probe => $({PROBE} connect 2 1 0 127.0.0.1 {port})\""
+        "nc -l -p {port} >/dev/null 2>&1 & \
+         n=1; until r=$({PROBE} connect 2 1 0 127.0.0.1 {port}); [ \"$r\" = ok ] || [ $n -ge 10 ]; \
+         do n=$((n+1)); sleep 1; done; echo \"probe => $r\""
     )
 }
 
@@ -648,9 +650,14 @@ fn ag_12(images: Images) {
         assert_eq!(code, 0, "control: the harness lists models: {out}");
         let (_, out) = sh(&ws, &loopback_listener_reached(4002)).await;
         assert!(out.contains("probe => ok"), "control: own loopback: {out}");
-        let serve = "printf 'HTTP/1.0 200 OK\\r\\n\\r\\nown-loopback' | nc -l -p 4003 \
-                     >/dev/null 2>&1 & sleep 1";
-        let (code, out) = sh(&ws, &format!("{serve}; {}", direct(4003))).await;
+        // The listener serves one connection; a client refused before it listens tries again.
+        let served = format!(
+            "printf 'HTTP/1.0 200 OK\\r\\n\\r\\nown-loopback' | nc -l -p 4003 >/dev/null 2>&1 & \
+             n=0; until out=$({}); do n=$((n+1)); \
+             [ $n -lt 10 ] || {{ echo \"$out\"; exit 1; }}; sleep 1; done; echo \"$out\"",
+            direct(4003)
+        );
+        let (code, out) = sh(&ws, &served).await;
         assert_eq!(
             (code, out.trim()),
             (0, "own-loopback"),

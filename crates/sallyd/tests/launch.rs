@@ -1131,8 +1131,9 @@ fn a_ps_listing_over_the_output_cap_is_refused_not_cut() {
 /// running) is removed by the periodic sweep (here one every 500 ms, seen gone within 30 s),
 /// with its `sandbox.orphan_removed`, while a live session's container survives the same sweeps
 /// (that the entry comes first: `rt_ag_08b_an_orphan_goes_only_after_its_entry`, `cleanup.rs`).
-/// Without the sweep it would hold mounts the overlap rule does not know. A foreign container with a session name survives every sweep:
-/// one with no label (another daemon's, a test run's) and one with another installation's id.
+/// Without the sweep it would hold mounts the overlap rule does not know. A foreign container
+/// with a session name survives every sweep: one with no label (another daemon's, a test run's)
+/// and one with another installation's id.
 /// Controls: the sweep loop and `Sessions::owns` (the late orphan, the live session); the label
 /// match (the two foreign containers), both layers together: podman's `--filter label=` and the
 /// comparison in `sandbox::orphans`. Removing one layer alone leaves the other refusing them,
