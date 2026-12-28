@@ -710,40 +710,54 @@ async fn a_call_whose_preparation_panics_is_a_crash_with_no_reply() {
     );
 }
 
+/// RT-AG-02: a denial whose entry cannot be written gets no reply, and nothing runs. Control:
+/// in-test, first, a call that the policy allows runs once on the same recording executor.
 #[tokio::test]
 async fn a_refusal_that_cannot_be_written_sends_no_reply() {
     use crate::rpc::agent::ToolHandler;
     let exec = std::sync::Arc::new(Recording::default());
-    let handler = |failing: bool| {
+    let none = || Policy {
+        builtin: vec![],
+        shell: ShellPolicy::Deny,
+        destructive_requires_approval: true,
+        fetch_writes: FetchWrites::Approve,
+        mounts: vec![],
+        mcp: vec![],
+    };
+    let handler = |failing: bool, policy: Policy| {
         let (sink, rec) = recorder("s-rt");
         sink.set_failing(failing);
-        let none = Policy {
-            builtin: vec![],
-            shell: ShellPolicy::Deny,
-            destructive_requires_approval: true,
-            fetch_writes: FetchWrites::Approve,
-            mounts: vec![],
-            mcp: vec![],
-        };
         let limits = Limits {
             timeout: Duration::from_secs(1),
             max_pending: 1,
         };
         let (crash, _) = crate::daemon::crash::CrashReporter::channel();
         let key = ActionKey::fresh().unwrap();
-        let (gate, _) = queue::new("s-rt".to_owned(), key, none, limits, rec, None, crash);
+        let (gate, _) = queue::new("s-rt".to_owned(), key, policy, limits, rec, None, crash);
         Gated::new(gate, std::sync::Arc::clone(&exec))
     };
+    let ran = || exec.ran.lock().unwrap().len();
     let ls = || -> Map<String, Value> { [("cmd".to_owned(), json!(["ls"]))].into_iter().collect() };
+    let allowing = Policy {
+        builtin: vec![BuiltinTool::Shell],
+        shell: ShellPolicy::Allow,
+        destructive_requires_approval: false,
+        ..none()
+    };
+    let out = handler(false, allowing)
+        .call(0, "shell".to_owned(), ls())
+        .await;
+    assert_eq!(out.unwrap().text, "ran", "control: an allowed call");
+    assert_eq!(ran(), 1, "control: the executor");
     // Written: a preparation refusal and a policy refusal are answered.
-    let h = handler(false);
+    let h = handler(false, none());
     let out = h.call(0, "shell".to_owned(), Map::new()).await;
     assert_eq!(out.unwrap().text, "denied: bad-arguments");
     let out = h.call(1, "shell".to_owned(), ls()).await;
     assert_eq!(out.unwrap().text, "denied: tool_not_granted");
     // Not written: nothing is answered and nothing runs.
-    let h = handler(true);
+    let h = handler(true, none());
     assert_eq!(h.call(2, "nope".to_owned(), Map::new()).await, None);
     assert_eq!(h.call(3, "shell".to_owned(), ls()).await, None);
-    assert!(exec.ran.lock().unwrap().is_empty());
+    assert_eq!(ran(), 1, "still exactly the control's one");
 }
