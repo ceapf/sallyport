@@ -1519,6 +1519,23 @@ impl Lx {
             .await
     }
 
+    /// [`Lx::backstop_workspace`] for a harness, on the test image, whose command idles.
+    #[allow(dead_code)] // Only the launch tests run the backstop.
+    pub async fn backstop_harness(&self, v: &ValidatedManifest, tag: &str, secs: u64) -> String {
+        let argv = self.product_harness_argv(v, tag);
+        self.backstop(argv, v.manifest().runtime.timeout, secs)
+            .await
+    }
+
+    /// The product-built harness argv for `v` and session `tag`, its session's directories made.
+    #[allow(dead_code)] // Only the launch tests run the backstop.
+    pub fn product_harness_argv(&self, v: &ValidatedManifest, tag: &str) -> Vec<String> {
+        let paths = self.paths(tag);
+        let dirs = SessionDirs::create(&paths, &self.xdg, &[], 0).unwrap();
+        let common = self.common_args(&dirs);
+        sallyd::sandbox::harness_argv(&common, &paths, v, &test_image(), &super::task()).unwrap()
+    }
+
     /// The product-built inference argv of [`engine_spec`] for session `tag`, its session's
     /// directories made.
     #[allow(dead_code)] // Only the launch tests run the backstop.
