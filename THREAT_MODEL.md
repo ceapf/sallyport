@@ -753,7 +753,11 @@ G7 Make the machine unusable
 │                                                    `stopped` when the harness still ran at the stop's
 │                                                    first step, `oom` after a counted memory kill;
 │                                                    then what its entry reported, and `unknown`
-│                                                    without a report → RT-AUD-03, RT-AG-09;
+│                                                    without a report; one gone at its launch's first
+│                                                    look, 250 ms after its start, has no
+│                                                    `harness.exit`: the launch is refused
+│                                                    `not-running` and the start fails → RT-AUD-03,
+│                                                    RT-AG-09;
 │                                                    RESIDUAL: the report is the sandbox's own word; §6]
 ├─ A session told as closed while one of its containers runs
 │                                                   [`session.closed` is written once the harness, the

@@ -99,24 +99,6 @@ async fn closed(x: &Lx, from: usize) -> Vec<(String, Value)> {
     all
 }
 
-/// The events of `all` on the end of a session and its containers, a container's with its role.
-fn ends(all: &[(String, Value)]) -> Vec<String> {
-    let kept = [
-        HARNESS_EXIT_EVENT,
-        UNLOAD_EVENT,
-        "session.stop",
-        "sandbox.stop",
-        "session.closed",
-    ];
-    all.iter()
-        .filter(|(e, _)| kept.contains(&e.as_str()))
-        .map(|(e, a)| match (e.as_str(), a["role"].as_str()) {
-            ("sandbox.stop", Some(role)) => format!("{e} {role}"),
-            _ => e.clone(),
-        })
-        .collect()
-}
-
 /// RT-AUD-03: a harness that ends by itself ends its session `harness-exit`. Its end is written
 /// once, `unknown`, before the engine's end and `session.stop`; the three containers go in their
 /// order, and `session.closed` is last. Control: until then the session runs and nothing says that
@@ -337,13 +319,13 @@ fn rt_aud_03_a_harness_exit_refused_before_the_seal_is_written_before_session_cl
     });
 }
 
-/// A log that hangs at `harness.exit`, the first entry that the stop of a session with a harness
-/// asks for, keeps neither container: the stop waits one second for its entries and goes on. It is
-/// answered only once the log has everything, in the order of a stop that nothing holds up.
-/// Control, in-test: both containers are there when the entry is seen waiting, and it is held
-/// until both are gone.
+/// RT-AUD-03: a log that hangs at `harness.exit`, the first entry that the stop of a session with
+/// a harness asks for, keeps neither container: the stop waits one second for its entries and goes
+/// on, and both are gone within 30 s. It is answered only once the log has everything, in the
+/// order of a stop that nothing holds up. Control, in-test: both containers are there when the
+/// entry is seen waiting, and it is held until both are gone.
 #[test]
-fn a_stop_ends_its_containers_while_the_log_holds_up_the_harness_exit() {
+fn rt_aud_03_a_stop_ends_its_containers_while_the_log_holds_up_the_harness_exit() {
     rt().block_on(async {
         let x = Lx::new();
         let reg = registry(&x);
@@ -359,10 +341,11 @@ fn a_stop_ends_its_containers_while_the_log_holds_up_the_harness_exit() {
             exists(&harness) && exists(&s.container),
             "control: both run"
         );
-        until(&x, "both containers' end", || {
+        let gone = until(&x, "both containers' end", || {
             !exists(&harness) && !exists(&s.container)
-        })
-        .await;
+        });
+        let gone = tokio::time::timeout(Duration::from_secs(30), gone).await;
+        assert!(gone.is_ok(), "both containers' end: not within 30 s");
         assert_eq!(ends(&x.events.all()[from..]), Vec::<String>::new());
         assert!(!stopping.is_finished(), "answered before the last entry");
         drop(held);

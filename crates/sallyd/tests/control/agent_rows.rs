@@ -500,8 +500,9 @@ fn assert_withdrawn(run: &Run, prompt: &Value, reason: &str) {
 
 /// RT-AG-15 through the shipped harness: its command waits for a person as the session is stopped.
 /// The prompt is withdrawn before `session.stop`, the command never runs, and no entry of a tool,
-/// of an approval or of the agent socket follows. Control: in-test, first, the same command
-/// approved: its file is there.
+/// of an approval or of the agent socket follows, none whose actor is the harness and none of its
+/// model. Controls: in-test, first, the same command approved: its file is there; and the same
+/// search finds both kinds before `session.stop`.
 #[test]
 #[ignore = "image job only (make images first): runs on target/images/images.lock"]
 fn the_built_harness_has_its_waiting_call_withdrawn_at_the_stop() {
@@ -541,6 +542,16 @@ fn the_built_harness_has_its_waiting_call_withdrawn_at_the_stop() {
             assert!(request, "control: the search: {events:?}");
             let late = events[stopped..].iter().find(of_harness);
             assert_eq!(late, None, "{events:?}");
+            // Whatever its event: nothing the harness did, and nothing of its model.
+            let entries = run.c.x.events.debug();
+            let stop = |e: &String| e.contains("event: \"session.stop\"");
+            let (before, after) = entries.split_at(entries.iter().position(stop).unwrap());
+            for kind in ["actor: Harness", "event: \"llm."] {
+                let of_kind = |e: &&String| e.contains(kind);
+                let found = before.iter().any(|e| of_kind(&e));
+                assert!(found, "control: the search for {kind}: {entries:#?}");
+                assert_eq!(after.iter().find(of_kind), None, "{entries:#?}");
+            }
             run.c.x.assert_no_crash();
         }
     });
