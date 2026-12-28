@@ -237,6 +237,14 @@ fn limits(x: &Lx, resource: &str) -> Vec<serde_json::Value> {
         .collect()
 }
 
+/// The counts of the [`limits`] entries naming `resource`, in order.
+fn counts(x: &Lx, resource: &str) -> Vec<u64> {
+    limits(x, resource)
+        .iter()
+        .map(|a| a["count"].as_u64().unwrap())
+        .collect()
+}
+
 /// The observer polls every second: waits up to 5 s for a first entry naming `resource`.
 async fn first_limit(x: &Lx, resource: &str) -> serde_json::Value {
     for _ in 0..50 {
@@ -250,7 +258,9 @@ async fn first_limit(x: &Lx, resource: &str) -> serde_json::Value {
 
 /// A classic shell fork bomb runs for 3 s: the container's process count never exceeds
 /// `runtime.pids`, forks are refused (`pids.events` max) and audited (`pids-max`, at most one
-/// entry per poll), the host still forks, and the session stops cleanly.
+/// entry per poll, with the counter's value by the host's own reads: the first entry's is no more
+/// than what the host reads after it, the last one's no less than what it read before the stop),
+/// the host still forks, and the session stops cleanly.
 #[test]
 fn rt_ag_09_a_fork_bomb_is_held_by_the_pids_limit() {
     rt().block_on(async {
@@ -266,6 +276,13 @@ fn rt_ag_09_a_fork_bomb_is_held_by_the_pids_limit() {
         );
         let (code, out) = exec(&r, "(b() { b | b & }; b) >/dev/null 2>&1 & echo started").await;
         assert_eq!((code, out.trim()), (0, "started"));
+        // The entry carries the counter: never more than the host reads right after it.
+        let first = first_limit(&x, "pids").await["count"].as_u64().unwrap();
+        let refused = event(&read(&x, &r, &cg, "pids.events"), "max ");
+        assert!(
+            first <= refused,
+            "the first entry says {first}, the host {refused}"
+        );
         tokio::time::sleep(Duration::from_secs(3)).await;
         // pids.peak where the kernel has it (6.x), else the count now, mid-bomb.
         let file = if cg.join("pids.peak").exists() {
@@ -300,15 +317,17 @@ fn rt_ag_09_a_fork_bomb_is_held_by_the_pids_limit() {
             std::fs::read_to_string(cg.join("memory.events"))
                 .map_or_else(|e| format!("unreadable: {e}"), |t| t.replace('\n', " "))
         );
+        let refused = event(&read(&x, &r, &cg, "pids.events"), "max ");
         x.stop(r).await;
         let polls = started.elapsed().as_secs() + 2;
         let n = limits(&x, "pids").len() as u64;
         assert!(n <= polls, "{n} entries in {polls} polls");
-        let counts: Vec<u64> = limits(&x, "pids")
-            .iter()
-            .map(|a| a["count"].as_u64().unwrap())
-            .collect();
+        let counts = counts(&x, "pids");
         assert!(counts.windows(2).all(|w| w[0] < w[1]), "{counts:?}");
+        assert!(
+            *counts.last().unwrap() >= refused,
+            "the host read {refused} just before the stop: {counts:?}"
+        );
     });
 }
 
@@ -554,11 +573,14 @@ fn both_limits(image: ImageRef) {
 }
 
 /// A memory bomb (a string that doubles until allocation fails) is OOM-killed inside the
-/// container and audited (`oom-kill`); the session keeps running.
+/// container and audited (`oom-kill`, at most one entry per poll, the last with the count the host
+/// reads just before the stop); the session keeps running.
 #[test]
 fn rt_ag_09_a_memory_bomb_is_oom_killed_inside_the_container() {
     rt().block_on(async {
         let x = Lx::new();
+        // Before the launch, as in the fork bomb's test.
+        let started = std::time::Instant::now();
         let r = launch_small(&x, "oom", MEMORY_MIB).await;
         let cg = cgroup(&x, &r).await;
         assert_eq!(
@@ -585,7 +607,12 @@ fn rt_ag_09_a_memory_bomb_is_oom_killed_inside_the_container() {
         assert!(a["count"].as_u64().unwrap() >= 1, "{a}");
         let (code, out) = exec(&r, "echo alive").await;
         assert_eq!((code, out.trim()), (0, "alive"), "the session survives");
+        let killed = event(&read(&x, &r, &cg, "memory.events"), "oom_kill ");
         x.stop(r).await;
+        let polls = started.elapsed().as_secs() + 2;
+        let counts = counts(&x, "memory");
+        assert!(counts.len() as u64 <= polls, "{counts:?} in {polls} polls");
+        assert_eq!(counts.last(), Some(&killed), "{counts:?}");
         // conmon writes an `oom` marker into the working directory podman started it from: the
         // launcher's podman runs from its private state directory, never the caller's.
         assert!(

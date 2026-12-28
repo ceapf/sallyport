@@ -30,6 +30,14 @@ line per fact, with where it was found. Check a note again before relying on it 
   offset 0 of a held fd reads the current counts. (Task 12 PR C1, #27.) CI's rootless Podman
   (GitHub's Ubuntu runner) reads them the same way: PR #118's `rust` and `redteam` jobs launched
   sessions, and a launch refuses `cgroup-events` if any step fails.
+- Podman mounts `/sys/fs/cgroup` `ro` in a container; `--security-opt unmask=/sys/fs/cgroup` makes
+  it `rw`. From inside, a write to `pids.max` or `memory.max` fails `Read-only file system`
+  without the flag and `Operation not permitted` with it, and the limit stays. (Podman 4.9.3,
+  kernel 6.18 WSL2, alpine, every capability dropped, with and without `--userns=keep-id`, Dec
+  2026; the host's cgroup2 is mounted `nsdelegate`. RT-AG-09) Documented by the kernel, not
+  probed: that this option is what refuses the write, at the root of the container's own cgroup
+  namespace. Not tried: a cgroup2 mounted without it, a container in the host's cgroup namespace,
+  GitHub's runner.
 - `stat -f -c %T /sys/fs/cgroup` printing `cgroup2fs` agrees with `podman info --format
   '{{.Host.CgroupsVersion}}'` printing `v2` on the dev host (WSL2, `cgroup_no_v1=all`).
   `sally doctor` uses the statfs test, so it needs no podman. (Task 12 PR C2)

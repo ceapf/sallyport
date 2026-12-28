@@ -384,19 +384,37 @@ fn rt_ag_09_a_full_speed_writer_in_a_staged_mount_is_stopped_by_the_floor() {
     });
 }
 
-/// A launch is refused when the floor plus `stage_size` is not free. `stage_size` is the
-/// maximum, so no other process's freed space can admit this launch (with 1 GiB, 512 MiB freed
-/// elsewhere between the floor's reading and the launch admitted it, as a mutation run in
-/// another worktree deleting its tree copy did).
+/// Control of the refused launches: on `x`, whose floor leaves room, the launch of `manifest` is
+/// accepted; it is stopped again.
+async fn launches_with_room(x: Lx, manifest: &str) {
+    let r = x.launch(&x.f.load(manifest), "room").await;
+    let r = r.expect("control: a launch with room");
+    assert!(exists(r.container()), "control");
+    x.stop(r).await;
+}
+
+/// A session with a staged mount and this `stage_size`.
+fn staged_with(stage_size: &str) -> String {
+    let staged = mounts(&[mount("~/code/other", "/workspace/o", "staged")]);
+    format!("{staged}runtime:\n  stage_size: {stage_size}\n")
+}
+
+/// RT-AG-09: a launch is refused when the floor plus `stage_size` is not free. `stage_size` is
+/// the maximum, so no other process's freed space can admit this launch (with 1 GiB, 512 MiB
+/// freed elsewhere between the floor's reading and the launch admitted it, as a mutation run in
+/// another worktree deleting its tree copy did). Control: in-test, first, the same launch with a
+/// `stage_size` that has room is accepted.
 #[test]
-fn a_launch_without_room_for_stage_size_above_the_floor_is_refused() {
-    let _serial = serial();
+fn rt_ag_09_a_launch_without_room_for_stage_size_above_the_floor_is_refused() {
+    let Some(_serial) =
+        floor_serial("rt_ag_09_a_launch_without_room_for_stage_size_above_the_floor_is_refused")
+    else {
+        return;
+    };
     rt().block_on(async {
+        launches_with_room(floor_below_free(START_ROOM), &staged_with("1MiB")).await;
         let x = floor_below_free(512 * MIB);
-        let v = x.f.load(&format!(
-            "{}runtime:\n  stage_size: 1TiB\n",
-            mounts(&[mount("~/code/other", "/workspace/o", "staged")])
-        ));
+        let v = x.f.load(&staged_with("1TiB"));
         let e = x.launch(&v, "no-room").await.unwrap_err();
         assert!(matches!(e, LaunchError::DiskSpace(_)), "{e}");
         assert_eq!(x.events.list(), ["sandbox.refuse"]);
@@ -407,24 +425,26 @@ fn a_launch_without_room_for_stage_size_above_the_floor_is_refused() {
     });
 }
 
-/// A launch is refused when the configured floor alone is above the free space.
+/// RT-AG-09: a launch is refused when the configured floor alone is above the free space.
 /// The test above fails if `stage_size` does not reach admission, this
 /// one if the configured floor does not; their sum is unit-tested in
 /// `launch_needs_the_floor_plus_stage_size_and_kills_below_the_floor`. Both are 1 TiB away from
-/// admission, so no other process's freed space admits them and no disk-free lock is needed.
+/// admission, so no other process's freed space admits them; the disk-free lock is for their
+/// controls. Control: in-test, first, the same launch above its floor is accepted.
 /// Known limit: on a filesystem over 95 % full the default floor would refuse this launch too.
 #[test]
-fn a_launch_below_the_configured_floor_is_refused() {
-    let _serial = serial();
+fn rt_ag_09_a_launch_below_the_configured_floor_is_refused() {
+    let Some(_serial) = floor_serial("rt_ag_09_a_launch_below_the_configured_floor_is_refused")
+    else {
+        return;
+    };
     rt().block_on(async {
+        launches_with_room(floor_below_free(START_ROOM), &staged_with("1MiB")).await;
         let x = Lx::with_floor(DiskFloor {
             min_bytes: free_now().saturating_add(1 << 40),
             percent: 0,
         });
-        let v = x.f.load(&format!(
-            "{}runtime:\n  stage_size: 1MiB\n",
-            mounts(&[mount("~/code/other", "/workspace/o", "staged")])
-        ));
+        let v = x.f.load(&staged_with("1MiB"));
         let e = x.launch(&v, "below-floor").await.unwrap_err();
         assert!(matches!(e, LaunchError::DiskSpace(_)), "{e}");
         assert_eq!(x.events.list(), ["sandbox.refuse"]);
@@ -449,7 +469,8 @@ fn writes_no_host_folder() -> String {
 /// rates its sockets admit in a test's time. The file grows with the free space until the kill, so
 /// space that other processes free cannot lift it back. Control, first, in-test: the session runs
 /// past several floor readings with nothing audited. The label `audit` is the proof that the
-/// audit log's entry, not a state or mount entry, killed it.
+/// audit log's entry, not a state or mount entry, killed it. The entry comes before the kill:
+/// while it waits the container still has its processes.
 #[test]
 fn rt_ag_09_a_session_that_writes_no_host_folder_is_killed_when_the_audit_filesystem_crosses_the_floor()
  {
@@ -474,10 +495,17 @@ fn rt_ag_09_a_session_that_writes_no_host_folder_is_killed_when_the_audit_filesy
             std::fs::metadata(&x.audit_dir).unwrap().dev(),
             "fill: on the audit directory's filesystem"
         );
+        let cg = cgroup(&x, &r).await;
+        let hold = x.events.held(&["session.resource_limit"]);
+        let (seen, gone) = tokio::join!(
+            while_its_entry_waits(&x, &cg, hold),
+            gone_while_held_below(r.container(), &fill, floor)
+        );
         assert!(
-            gone_while_held_below(r.container(), &fill, floor).await,
+            gone,
             "not killed in 20 s with the free space held below the floor"
         );
+        assert!(seen.contains("populated 1"), "killed first: {seen:?}");
         let a = x.events.args("session.resource_limit").expect("audited");
         assert_eq!(a["reason"], "disk-floor", "{a}");
         assert_eq!(a["filesystem"], "audit", "{a}");
@@ -487,21 +515,6 @@ fn rt_ag_09_a_session_that_writes_no_host_folder_is_killed_when_the_audit_filesy
         );
         x.stop(r).await;
     });
-}
-
-/// The cgroup folder of `r`'s container on the host.
-async fn cgroup(x: &Lx, r: &Running) -> PathBuf {
-    let path = x
-        .hermetic(&[
-            "inspect".into(),
-            "--format".into(),
-            "{{.State.CgroupPath}}".into(),
-            r.container().into(),
-        ])
-        .await;
-    let cg = std::path::Path::new("/sys/fs/cgroup").join(path.trim().trim_start_matches('/'));
-    assert!(cg.join("cgroup.events").exists(), "{}", cg.display());
-    cg
 }
 
 /// A log that hangs does not keep a container alive that the floor is to end: with its
@@ -800,14 +813,19 @@ fn rt_ag_09_a_floor_kill_during_a_harness_launch_starts_none() {
     });
 }
 
-/// A session that writes no host folder is refused at launch when the audit log's filesystem
-/// is below the floor. Control: return value, by the launch of the same manifest in
-/// `rt_ag_09_a_session_that_writes_no_host_folder_is_killed_when_the_audit_filesystem_crosses_the_floor`.
-/// 1 TiB away from admission, so no disk-free lock is needed.
+/// RT-AG-09: a session that writes no host folder is refused at launch when the audit log's
+/// filesystem is below the floor. Control: in-test, first, the same launch above its floor is
+/// accepted. The refusal is 1 TiB away from admission; the disk-free lock is for the control.
 #[test]
-fn a_launch_that_writes_no_host_folder_is_refused_below_the_floor_on_the_audit_filesystem() {
-    let _serial = serial();
+fn rt_ag_09_a_launch_that_writes_no_host_folder_is_refused_below_the_floor_on_the_audit_filesystem()
+{
+    let Some(_serial) = floor_serial(
+        "rt_ag_09_a_launch_that_writes_no_host_folder_is_refused_below_the_floor_on_the_audit_filesystem",
+    ) else {
+        return;
+    };
     rt().block_on(async {
+        launches_with_room(floor_below_free(START_ROOM), &writes_no_host_folder()).await;
         let x = Lx::with_floor(DiskFloor {
             min_bytes: free_now().saturating_add(1 << 40),
             percent: 0,

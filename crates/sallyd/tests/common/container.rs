@@ -1830,6 +1830,34 @@ pub async fn exec(r: &Running, script: &str) -> (i32, String) {
         .unwrap()
 }
 
+/// The cgroup folder of `r`'s container on the host.
+#[allow(dead_code)] // Only the tests of a kill's order and of a frozen container read it.
+pub async fn cgroup(x: &Lx, r: &Running) -> PathBuf {
+    let path = x
+        .hermetic(&[
+            "inspect".into(),
+            "--format".into(),
+            "{{.State.CgroupPath}}".into(),
+            r.container().into(),
+        ])
+        .await;
+    let cg = Path::new("/sys/fs/cgroup").join(path.trim().trim_start_matches('/'));
+    assert!(cg.join("cgroup.events").exists(), "{}", cg.display());
+    cg
+}
+
+/// The `cgroup.events` of the container's folder `cg` at the moment its `session.resource_limit`
+/// is seen waiting in `hold`: `populated 1` while the container runs or is frozen. One read of the
+/// host's, no podman call, and the entry is let go at once: a kill waits for its entry for at most
+/// a second. An unreadable file is told as text.
+#[allow(dead_code)] // Only the tests of a kill's order look at it.
+pub async fn while_its_entry_waits(x: &Lx, cg: &Path, hold: Unhold<'_>) -> String {
+    x.events.until_parked("session.resource_limit", 1).await;
+    let seen = std::fs::read_to_string(cg.join("cgroup.events"));
+    drop(hold);
+    seen.unwrap_or_else(|e| format!("unreadable: {e}"))
+}
+
 /// The pid of `parent`'s one child, by `/proc/<pid>/stat`'s parent field; panics after 10 s
 /// without exactly one.
 #[allow(dead_code)] // Only the relay's container legs look for it.
