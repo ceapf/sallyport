@@ -591,18 +591,25 @@ fn rt_ag_20_a_prompt_without_its_full_text_can_only_be_denied() {
 }
 
 /// RT-AG-20: a cut prompt can be approved only when its full text came and is clean: one marked
-/// unavailable stays deny-only even if a full text came with it, and a dirty full text makes
-/// it deny-only.
+/// unavailable stays deny-only even if a full text came with it, a dirty full text makes it
+/// deny-only, and so does one of which the daemon said nothing. Control: return value, by
+/// `rt_ag_20_a_cut_prompt_shows_its_full_text_first`.
 #[test]
 fn rt_ag_20_a_cut_prompt_with_an_unusable_full_text_is_deny_only() {
-    for (tag, unavailable, full) in [
-        ("cut-unav", true, "FULL"),
-        ("cut-dirty", false, "FULL\x1b[2J"),
+    for (tag, sent) in [
+        ("cut-unav", Some((true, "FULL"))),
+        ("cut-dirty", Some((false, "FULL\x1b[2J"))),
+        ("cut-unsaid", None),
     ] {
         let mut p = prompt("p1");
         p["truncated"] = json!(true);
-        p["full"] = json!(full);
-        p["full_unavailable"] = json!(unavailable);
+        for member in ["full", "full_unavailable"] {
+            p.as_object_mut().unwrap().remove(member);
+        }
+        if let Some((unavailable, full)) = sent {
+            p["full"] = json!(full);
+            p["full_unavailable"] = json!(unavailable);
+        }
         let f = daemon(tag, vec![p], 1);
         let r = run_with(&f, &["approve", "deny"], None);
         assert!(!r.shown.contains("approve, deny"), "{tag}: {}", r.shown);
