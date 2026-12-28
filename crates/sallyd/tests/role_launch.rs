@@ -915,9 +915,10 @@ fn rt_ag_08b_a_dropped_workspace_found_gone_only_by_the_probe_releases_its_folde
 }
 
 /// That stop's giving up waits for the session's operations as a confirmed stop does (RT-AG-08b):
-/// with one still in flight the folder stays refused, though the container is gone and the stop
-/// asks no more. Controls: before the drop an operation is admitted; once it has ended the
-/// session is released and the folder launches.
+/// with one still in flight the folder stays refused, for five seconds after the log has said what
+/// the stop waits for, though the container is gone and the stop asks no more. Controls: before
+/// the drop an operation is admitted; once it has ended the session is released and the folder
+/// launches.
 #[test]
 fn rt_ag_08b_a_dropped_workspace_found_gone_only_by_the_probe_waits_for_its_operations() {
     use std::time::{Duration, Instant};
@@ -942,8 +943,7 @@ fn rt_ag_08b_a_dropped_workspace_found_gone_only_by_the_probe_waits_for_its_oper
         std::fs::remove_file(dir.join("existsfail")).unwrap();
         assert!(!exists(&name));
         assert_gave_up(&x);
-        let e = x.launch(&v, "w-ops-held").await.unwrap_err();
-        assert_held_by(&e, &id_of(&name), "with an operation in flight");
+        x.assert_folder_held(&v, &id_of(&name), "w-ops-held").await;
         drop(running);
         let end = Instant::now() + Duration::from_secs(60);
         while x.sessions.is_live(&id_of(&name)) {

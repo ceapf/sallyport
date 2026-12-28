@@ -1244,6 +1244,22 @@ impl Lx {
         let _done = self.launcher.confirm(&gone).await.unwrap();
     }
 
+    /// Asserts that for five seconds each launch of `v` is refused as an overlap with session
+    /// `holder`, whose container is gone and which has an operation in flight: well past what a
+    /// stop with nothing in flight takes from there to the release. `tag` names the attempts.
+    #[allow(dead_code)] // Only the launch and role launch tests hold an operation.
+    pub async fn assert_folder_held(&self, v: &ValidatedManifest, holder: &str, tag: &str) {
+        let when = "the folder was released while an operation of its session ran";
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut n = 0;
+        while std::time::Instant::now() < end {
+            n += 1;
+            let refused = self.launch(v, &format!("{tag}-{n}")).await;
+            assert_held_by(&refused.expect_err(when), holder, when);
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+    }
+
     /// Drops `r` as a `sallyd` killed outright leaves it: on a thread with no runtime, so no
     /// stop can be spawned and its container keeps running (the product's no-runtime path).
     /// Asserts the one oplog line that leaves it to the next start's sweep.

@@ -1543,34 +1543,24 @@ fn rt_ag_08b_a_received_workspace_dropped_without_a_stop_is_stopped() {
     });
 }
 
-/// How long a folder must stay refused after its container is gone while an operation runs: well
-/// past what a stop with nothing in flight takes from there to the release.
-const STILL_HELD: Duration = Duration::from_secs(5);
-
-/// Asserts `v`'s folder is refused as `overlap` for [`STILL_HELD`], naming session `holder`;
-/// `tag` names the attempts.
-async fn assert_folder_held(
-    x: &Lx,
-    v: &sally_core::manifest::ValidatedManifest,
-    holder: &str,
-    tag: &str,
-) {
-    let when = "the folder was released while an operation of its session ran";
-    let end = std::time::Instant::now() + STILL_HELD;
-    let mut n = 0;
-    while std::time::Instant::now() < end {
-        n += 1;
-        let refused = x.launch(v, &format!("{tag}-{n}")).await;
-        assert_held_by(&refused.expect_err(when), holder, when);
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
+/// Waits for the log line of a stop whose five seconds for its operations have passed with one
+/// still in flight.
+async fn until_waited_for(x: &Lx) {
+    until("the log says what is waited for", STOP_BOUND, || {
+        x.oplog_text().lines().any(|l| {
+            l.contains("a stopped session's folders wait for its operations to end")
+                && l.contains("in_flight=\"1\"")
+        })
+    })
+    .await;
 }
 
 /// RT-AG-08b: a workspace handle dropped without a stop (its owner lost, a panicked supervisor)
 /// admits no operation of its session from that moment, tells the ones in flight to end, and
 /// keeps its folder refused to other sessions until the last one ended, though the container is
-/// gone: a write by the broker never lands in a folder another session holds. Control first:
-/// before the drop an operation is admitted; after the operation ends the folder launches.
+/// gone, also after the log has said what the stop waits for: a write by the broker never lands
+/// in a folder another session holds. Control first: before the drop an operation is admitted;
+/// after the operation ends the folder launches.
 #[test]
 fn rt_ag_08b_a_dropped_workspace_ends_its_operations_before_its_folder_is_released() {
     rt().block_on(async {
@@ -1594,7 +1584,9 @@ fn rt_ag_08b_a_dropped_workspace_ends_its_operations_before_its_folder_is_releas
         })
         .await;
         let id = name.trim_start_matches("sp-ws-");
-        assert_folder_held(&x, &v, id, "ops-dropped-held").await;
+        x.assert_folder_held(&v, id, "ops-dropped-held").await;
+        until_waited_for(&x).await;
+        x.assert_folder_held(&v, id, "ops-dropped-waited").await;
         drop(running);
         let again = relaunch(&x, &v, "ops-dropped-again").await;
         x.stop(again).await;
@@ -1602,8 +1594,9 @@ fn rt_ag_08b_a_dropped_workspace_ends_its_operations_before_its_folder_is_releas
 }
 
 /// RT-AG-08b: the launcher's stop itself admits no operation and keeps the folder refused until
-/// the last one ended, whatever its caller did before. Control first: before the stop an
-/// operation is admitted; after the operation ends the stop is confirmed and the folder launches.
+/// the last one ended, whatever its caller did before, also after the log has said what the stop
+/// waits for. Control first: before the stop an operation is admitted; after the operation ends
+/// the stop is confirmed and the folder launches.
 #[test]
 fn rt_ag_08b_a_stop_ends_the_operations_before_the_folder_is_released() {
     rt().block_on(async {
@@ -1622,14 +1615,9 @@ fn rt_ag_08b_a_stop_ends_the_operations_before_the_folder_is_released() {
             .await
             .expect("the operation in flight was not told to stop");
         let id = name.trim_start_matches("sp-ws-");
-        assert_folder_held(&x, &v, id, "ops-stopped-held").await;
-        until("the log says what is waited for", STOP_BOUND, || {
-            x.oplog_text().lines().any(|l| {
-                l.contains("a stopped session's folders wait for its operations to end")
-                    && l.contains("in_flight=\"1\"")
-            })
-        })
-        .await;
+        x.assert_folder_held(&v, id, "ops-stopped-held").await;
+        until_waited_for(&x).await;
+        x.assert_folder_held(&v, id, "ops-stopped-waited").await;
         assert!(!stop.is_finished(), "the stop ended before the operation");
         drop(running);
         let _done = stop.await.unwrap().expect("the stop is confirmed");
