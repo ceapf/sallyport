@@ -144,6 +144,10 @@ line per fact, with where it was found. Check a note again before relying on it 
   absent digest exits 125 with "image not known". (6c-2, SUP-02)
 - `/proc/kcore` is masked with `/dev/null` (reads succeed, empty); PID 1 is
   `/run/podman-init -- <entry>` (`--init`). (6c-2a, FS-09)
+- In a workspace `/proc/1/root/..` reads as the container's own `/`, by device and inode (podman
+  4.9.3). By the documentation, not probed: the read needs the uid and gid of PID 1, no
+  capabilities on PID 1 and a `catatonit` that the user can read, else it is `Permission denied`.
+  (FS-09)
 - Rootless podman's `:O` overlays use the kernel overlay: whiteouts are 0/0 character devices,
   `rm -rf dir && mkdir dir` gives an opaque dir (`user.overlay.opaque`), `mv` of a host dir is
   copy + whiteout (EXDEV, no redirect_dir). (6c-2, FS-15)
@@ -506,8 +510,8 @@ storage read first, state re-checked before and after each call), unless it says
 - `pids.peak` is not on every kernel; fall back to `pids.current`. (6c-2 review)
 - The removed system calls answered, unfiltered, with all arguments 0, on Linux 6.18.58: `bpf`
   EINVAL, `open_by_handle_at` EFAULT, `userfaultfd` 1 ok (`unprivileged_userfaultfd`), `mount`
-  EFAULT, `io_uring_setup` EFAULT, `keyctl` EINVAL, `ptrace` ok (request 0, `PTRACE_TRACEME`). An older kernel may answer EPERM for
-  `open_by_handle_at` and `bpf`. (RT-FS-24)
+  EFAULT, `io_uring_setup` EFAULT, `keyctl` EINVAL, `ptrace` ok (request 0, `PTRACE_TRACEME`).
+  An older kernel may answer EPERM for `open_by_handle_at` and `bpf`. (RT-FS-24)
 - WSL: `/proc/sys/fs/binfmt_misc/WSLInterop` (flags `PF`, interpreter `/init`) marks interop;
   the host's `cmd.exe` is `/mnt/c/Windows/System32/cmd.exe`. (6c-2a, FS-11)
 - WSL: a Windows drive is a 9p mount. `statfs` gives `f_type` `0x01021997` (`V9FS_MAGIC`, `stat

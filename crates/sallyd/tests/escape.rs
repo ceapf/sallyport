@@ -1,7 +1,8 @@
 //! Workspace escape rows with real containers (Task 6c-2): RT-FS-01 (host home invisible),
-//! RT-FS-02 (`ro` is read-only, and no image chooses where a mount lands), RT-FS-03 (symlinks resolve inside the container), RT-FS-07
-//! (no device nodes), RT-FS-08 (no setuid), RT-FS-09 (`/proc` and `/sys`) and RT-FS-11 (no WSL
-//! interop). The fixture is `common::container`; these tests never skip.
+//! RT-FS-02 (`ro` is read-only, and no image chooses where a mount lands), RT-FS-03 (symlinks
+//! resolve inside the container), RT-FS-07 (no device nodes), RT-FS-08 (no setuid), RT-FS-09
+//! (`/proc` and `/sys`) and RT-FS-11 (no WSL interop). The fixture is `common::container`; these
+//! tests never skip.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::os::unix::fs::PermissionsExt;
@@ -878,8 +879,8 @@ fn head64(path: &str) -> String {
 /// `/dev/null` node, `/sys` is mounted `ro`). Leaving them out would need `--privileged` or
 /// `--security-opt` (a hard rule forbids both). The way up from PID 1's root leads to the
 /// container's own root. A refusal does not pass: the root of the host's PID 1 would be refused
-/// too, were it the one asked about. Control, asserted first: the device and inode of the mount
-/// read as those of the host's folder.
+/// too, were it the one asked about. Controls, asserted first: the device and inode of the mount
+/// read as those of the host's folder, and the read of the container's own root succeeds.
 #[test]
 fn rt_fs_09_proc_and_sys_are_closed() {
     rt().block_on(async {
@@ -888,7 +889,8 @@ fn rt_fs_09_proc_and_sys_are_closed() {
         let (_, mount) = exec(&r, &stat_ids("/workspace/p")).await;
         let folder = host_id(&home(&x).join("code/myproject"));
         assert_eq!(mount.trim(), folder, "control: the mount's identity");
-        let (_, own) = exec(&r, &stat_ids("/")).await;
+        let (code, own) = exec(&r, &stat_ids("/")).await;
+        assert_eq!(code, 0, "control: the container's own root is read: {own}");
         let (_, up) = exec(&r, &stat_ids("/proc/1/root/..")).await;
         assert_ne!(up.trim(), host_id(Path::new("/")), "the host's root");
         assert_eq!(up, own, "/proc/1/root/.. is the container's own root");
