@@ -36,6 +36,8 @@ fn absent_image() -> ImageRef {
 /// while `<at>/rmfail` exists it fails every `rm` of the real container too, armed or not.
 /// While `<at>/existsfail` exists, every other `container exists` fails, the first one too.
 /// While `<at>/unsharefail` exists, a session's `git` folder cannot be removed (`unshare rm`).
+/// While `<at>/unsharehold` exists, that removal waits, at most about 60 s, and
+/// `<at>/unshareheld` says that it does.
 /// The verb is the first word after the global `--flag value` pairs.
 fn logging_podman(at: &Path, real: &Path) -> PathBuf {
     wrap_podman(at, real, |at, real| {
@@ -60,6 +62,10 @@ fn logging_podman(at: &Path, real: &Path) -> PathBuf {
              else : >'{at}/asked'; exit 125; fi; fi\n\
              if [ -e '{at}/unsharefail' ]; then case \"$*\" in *'unshare rm '*/git) \
              exit 125 ;; esac; fi\n\
+             if [ -e '{at}/unsharehold' ]; then case \"$*\" in *'unshare rm '*/git) \
+             : >'{at}/unshareheld'; n=0; \
+             while [ -e '{at}/unsharehold' ] && [ $n -lt 600 ]; do sleep 0.1; n=$((n+1)); done \
+             ;; esac; fi\n\
              '{real}' \"$@\"\nrc=$?\n\
              if [ $rc -eq 0 ] && [ \"$v\" = create ] && [ \"$when\" = create ]; then swap; fi\n\
              exit $rc\n"
@@ -826,14 +832,15 @@ fn rt_ag_08b_a_released_sessions_harness_is_swept_while_its_instance_is_held() {
 /// The model slot of a dropped instance's stop (RT-AG-08b): the removal works, but podman fails
 /// each time the stop asks whether the container is gone, and only the stop's own probe after
 /// it is answered (absent). The container is confirmed gone all the same, so the slot is freed
-/// and nothing is left unconfirmed. Control: before the drop the slot is held.
+/// after the stop's first try, two minutes before its second, and nothing is left unconfirmed.
+/// Control: before the drop the slot is held.
 #[test]
 fn rt_ag_08b_a_dropped_instance_found_gone_only_by_the_probe_frees_the_model_slot() {
     use std::time::{Duration, Instant};
-    let short = sallyd::sandbox::CleanupSchedule::with_pauses([Duration::from_millis(100); 9]);
+    let long = sallyd::sandbox::CleanupSchedule::with_pauses([Duration::from_secs(120); 9]);
     let (dir, _cleanup) = scratch("probe-gone");
     rt().block_on(async {
-        let x = Lx::with_podman_and_cleanup(|real| logging_podman(&dir, real), short);
+        let x = Lx::with_podman_and_cleanup(|real| logging_podman(&dir, real), long);
         x.live_session("i-gone");
         x.live_session("i-next");
         let i = x
@@ -857,6 +864,13 @@ fn rt_ag_08b_a_dropped_instance_found_gone_only_by_the_probe_frees_the_model_slo
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
+        let log = x.oplog_text();
+        let failed: Vec<&str> = log
+            .lines()
+            .filter(|l| l.contains("container stop failed"))
+            .collect();
+        assert_eq!(failed.len(), 1, "after the first try: {log}");
+        assert!(failed[0].contains("attempt=\"1\""), "{failed:?}");
         std::fs::remove_file(dir.join("existsfail")).unwrap();
         assert!(!exists(&name));
         let left = x.launcher.unconfirmed_containers();
@@ -871,8 +885,9 @@ fn rt_ag_08b_a_dropped_instance_found_gone_only_by_the_probe_frees_the_model_slo
 /// The same for a dropped workspace's stop (RT-AG-08b): found gone only by the stop's own
 /// probe, it still removes its scratch and releases its session once the stop gives up on the
 /// rest, so the folder it held `rw` launches again. Its `sandbox.stop` entry is refused on every
-/// try too, and the log says at the end that it is missing. Controls: before the drop the same
-/// folder is refused `overlap` and the scratch is there.
+/// try too, and the log says at the end that it is missing. The scratch goes first: while its
+/// removal is held the container is gone, the session is live and the folder is still refused.
+/// Controls: before the drop the same folder is refused `overlap` and the scratch is there.
 #[test]
 fn rt_ag_08b_a_dropped_workspace_found_gone_only_by_the_probe_releases_its_folders() {
     use std::time::{Duration, Instant};
@@ -889,9 +904,21 @@ fn rt_ag_08b_a_dropped_workspace_found_gone_only_by_the_probe_releases_its_folde
         assert_held_by(&e, &id_of(&name), "control: before the drop");
         let scratch = ["git", "profiles"].map(|d| ws.paths().data_root().join(d));
         assert!(scratch.iter().all(|d| d.exists()), "control: {scratch:?}");
-        std::fs::write(dir.join("existsfail"), b"").unwrap();
+        for marker in ["existsfail", "unsharehold"] {
+            std::fs::write(dir.join(marker), b"").unwrap();
+        }
         x.events.fail(&["sandbox.stop"]);
         drop(ws);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !dir.join("unshareheld").exists() {
+            assert!(Instant::now() < deadline, "no removal of the scratch");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(!exists(&name), "the container is gone by then");
+        assert!(x.sessions.is_live(&id_of(&name)), "released before that");
+        let e = x.launch(&v, "w-held").await.unwrap_err();
+        assert_held_by(&e, &id_of(&name), "while the scratch is removed");
+        std::fs::remove_file(dir.join("unsharehold")).unwrap();
         let deadline = Instant::now() + Duration::from_secs(60);
         while !x.launcher.unconfirmed_containers().is_empty() || x.sessions.is_live(&id_of(&name)) {
             assert!(Instant::now() < deadline, "the session was never released");
