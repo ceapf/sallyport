@@ -555,13 +555,15 @@ fn ag_11(images: Images) {
 ///    host path and under the climb from the workspace's socket directory are all absent, while
 ///    `/run/sallyport` itself is present;
 /// 2. a connect to `127.0.0.1:8080` fails `ECONNREFUSED`, and the busybox HTTP client fails on
-///    `/v1/models`.
+///    `/v1/models`: as the workspace has it, and with its proxy variable unset, where the client
+///    itself says that `127.0.0.1` refused the connection (with it set, the request goes to the
+///    proxy).
 ///
 /// Controls, asserted first: (1) the product workspace argv with the harness socket directory
 /// as the source of `/run/sallyport` finds both sockets there; with that directory bound at its
 /// host path and at the climb's landing path it finds them there; (2) (analogue) the same two
-/// probes succeed inside the harness, and the same connect reaches a listener on the
-/// workspace's own loopback.
+/// probes succeed inside the harness, and the same connect and the same client, its proxy
+/// variable unset, reach a listener on the workspace's own loopback.
 #[test]
 fn rt_ag_12_the_workspace_cannot_reach_the_harness_sockets() {
     ag_12(Images::test());
@@ -637,16 +639,33 @@ fn ag_12(images: Images) {
         // (2)
         let connect = format!("{PROBE} connect 2 1 0 127.0.0.1 {LLM_PORT}");
         let models = format!("wget -q -O - http://127.0.0.1:{LLM_PORT}/v1/models");
+        let direct = |port: u16| {
+            format!("unset http_proxy; wget -q -O - http://127.0.0.1:{port}/v1/models 2>&1")
+        };
         let (_, out) = sh(&hc, &connect).await;
         assert_eq!(out.trim(), "ok", "control: the harness connects");
         let (code, out) = sh(&hc, &models).await;
         assert_eq!(code, 0, "control: the harness lists models: {out}");
         let (_, out) = sh(&ws, &loopback_listener_reached(4002)).await;
         assert!(out.contains("probe => ok"), "control: own loopback: {out}");
+        let serve = "printf 'HTTP/1.0 200 OK\\r\\n\\r\\nown-loopback' | nc -l -p 4003 \
+                     >/dev/null 2>&1 & sleep 1";
+        let (code, out) = sh(&ws, &format!("{serve}; {}", direct(4003))).await;
+        assert_eq!(
+            (code, out.trim()),
+            (0, "own-loopback"),
+            "control: the client reaches a listener on the workspace's own loopback"
+        );
         let (_, out) = sh(&ws, &connect).await;
         assert_eq!(out.trim(), "errno=111", "ECONNREFUSED");
         let (code, out) = sh(&ws, &models).await;
         assert_ne!(code, 0, "{out}");
+        let (code, out) = sh(&ws, &direct(LLM_PORT)).await;
+        assert_ne!(code, 0, "{out}");
+        assert!(
+            out.contains("127.0.0.1") && out.contains("Connection refused"),
+            "{out}"
+        );
         llm.shutdown().await;
         h.stop(&x).await;
     });
