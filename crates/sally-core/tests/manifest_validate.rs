@@ -993,10 +993,49 @@ fn shipped_examples_validate() {
         .iter()
         .map(|s| (*s).to_owned())
         .collect();
-    for name in ["chat-only.yaml", "coding-agent.yaml", "web-research.yaml"] {
+    std::fs::create_dir(f.home().join("sallyport-demo")).unwrap();
+    for name in [
+        "chat-only.yaml",
+        "coding-agent.yaml",
+        "demo.yaml",
+        "web-research.yaml",
+    ] {
         let r = sally_core::manifest::load(&example(name), &f.env, &secrets);
         assert!(r.is_ok(), "{name}: {:#?}", r.err());
     }
+}
+
+/// The demonstration manifest grants one staged folder and shell commands that wait for approval,
+/// and nothing else: no warning, no acknowledged risk, no host and no secret. Without its folder
+/// it is refused.
+#[test]
+fn the_demonstration_manifest_grants_one_staged_folder() {
+    let f = Fixture::new();
+    let load = || {
+        let none = std::collections::BTreeSet::<String>::new();
+        sally_core::manifest::load(&example("demo.yaml"), &f.env, &none)
+    };
+    assert_rejects(&load(), "filesystem.mounts[0].host", Code::NotFound);
+    std::fs::create_dir(f.home().join("sallyport-demo")).unwrap();
+    let v = load().unwrap();
+    assert!(v.warnings.is_empty(), "{:#?}", v.warnings);
+    assert!(v.manifest.acknowledged_risks().is_empty());
+    let s = summary(&v.manifest);
+    for says in [
+        "home/sallyport-demo\" (at /workspace/demo) only inside the sandbox; your folder is not \
+         changed.",
+        "- has no network access.\n",
+        "- can run shell commands with your approval.\n",
+        "- may call: fs_read, fs_list.\n",
+    ] {
+        assert!(s.contains(says), "{says}: {s}");
+    }
+    assert!(!s.contains("secret"), "{s}");
+    assert_eq!(
+        sally_core::manifest::recap(&v.manifest, 7),
+        "Recap: 7 lines above; writable mounts 1, allowed host rules 0, credential grants 0, \
+         tools that run unasked 2."
+    );
 }
 
 #[test]
@@ -1081,7 +1120,12 @@ fn summary_discloses_unapproved_deletes_and_git_hooks() {
 
 #[test]
 fn examples_round_trip() {
-    for name in ["chat-only.yaml", "coding-agent.yaml", "web-research.yaml"] {
+    for name in [
+        "chat-only.yaml",
+        "coding-agent.yaml",
+        "demo.yaml",
+        "web-research.yaml",
+    ] {
         let m = parse(&example(name)).unwrap();
         let again = parse(&to_yaml(&m).unwrap()).unwrap();
         assert_eq!(m, again, "{name}");

@@ -37,8 +37,11 @@ There is no published sandbox image yet, so today that path is exercised by the 
 which builds its own image.
 
 `sally chat` asks a model imported into Sallyport's library one prompt, in a session of its own.
-There is an agent harness and an image for it, and `sallyd` runs it in a session that asks for one,
-but no command of `sally` asks yet. There is no installer and no UI.
+`sally run` gives a task to the agent harness with such a model, in a session of a manifest
+(`manifests/examples/demo.yaml` is made for a first one). Its approvals are answered in another
+terminal, with `sally approve`, which is started first. The images are built and installed on your
+machine: `make images`, then, once `sallyd` has been started for the first time,
+`make images-install`, and `sallyd` started again. There is no installer and no UI.
 
 ## How it has been checked
 

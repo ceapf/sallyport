@@ -4,21 +4,24 @@
 
 use std::ffi::OsString;
 use std::io::{BufReader, Write as _};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use sally_cli::approve::{Size, Tty, on_terminal, terminal_size};
-use sally_cli::client::{Client, socket_path};
+use sally_cli::client::{Client, Error, socket_path};
 use sally_cli::commands::{self, Out, failed};
+use sally_cli::marked::SizeOf;
+use sally_cli::streams::Sizes;
 use sally_cli::{
-    EXIT_FAILED, EXIT_OK, EXIT_REFUSED, chat, clean, consent, doctor, drive, local, models, run,
-    secrets, usage,
+    EXIT_FAILED, EXIT_OK, EXIT_REFUSED, agent, chat, clean, consent, doctor, drive, local, models,
+    run, secrets, usage,
 };
 use sally_core::paths::Paths;
 
 /// Talk to `sallyd`: start, list and stop sessions, see what they staged, answer approvals.
-/// Doctor, manifest, audit and secrets commands run here, without `sallyd`.
+/// Doctor, manifest, audit and secrets commands run here, without `sallyd` (`manifest summary
+/// --model` asks it for the model).
 #[derive(Parser)]
 #[command(name = "sally", version)]
 struct Cli {
@@ -65,10 +68,37 @@ enum Cmd {
         #[command(subcommand)]
         cmd: ModelsCmd,
     },
+    /// Give a task to a harness with a model of the library, in a new session of a manifest.
+    /// Approvals are answered in another terminal, never here: start `sally approve` there first,
+    /// since while none runs each request is denied at once. The harness's output is shown as it
+    /// comes. On a terminal each row is printed with a mark before it, and sally's own lines have
+    /// none; pressing Enter here while a row is open can leave the text after it without one. Off
+    /// a terminal nothing is marked: trust the exit status and `sally session changes`, not the
+    /// text. The run ends with how the harness ended and what it staged. Exit 0 means that the
+    /// harness reported it finished, not that the task was done well. Interrupting this command
+    /// stops the session. A paused reader of its output stops it too once the output has backed up
+    /// for over 10 s.
+    Run {
+        /// The manifest.
+        #[arg(long)]
+        manifest: PathBuf,
+        /// The model, for a manifest whose model is `any`: its name as `sally models list` shows
+        /// it, or its SHA-256.
+        #[arg(long)]
+        model: Option<String>,
+        /// The value `sally manifest summary --model` prints last, over the manifest's text, the
+        /// model and its chat templates: the run's consent in place of a typed yes. Off a
+        /// terminal, a run needs it. The value says you have read this exact manifest. Never use a
+        /// value that came with the manifest, and never compute it in the line that launches.
+        #[arg(long = "accept-manifest", value_name = "SHA256")]
+        accept_manifest: Option<String>,
+        /// The task.
+        task: String,
+    },
     /// Ask a model of the library one prompt, in a session of its own with nothing in it: no
     /// folder, no network, no tool. It asks for consent on this terminal first. Every row of the
-    /// reply starts with a mark; a line without it is sally's own. The session stops when the
-    /// reply ends or this command is interrupted.
+    /// reply is printed with a mark before it, and sally's own lines have none. The session stops
+    /// when the reply ends or this command is interrupted.
     Chat {
         /// The model: its name as `sally models list` shows it, or its SHA-256.
         #[arg(long)]
@@ -122,10 +152,16 @@ enum ManifestCmd {
         /// The manifest.
         file: PathBuf,
     },
-    /// Summarize a valid manifest in plain English.
+    /// Summarize a valid manifest in plain English. The last line is what the `--accept-manifest`
+    /// of `sally session start` and `sally sandbox run` takes; for `sally run`, give `--model`.
     Summary {
         /// The manifest.
         file: PathBuf,
+        /// The model of a `sally run`, by its name or its SHA-256: sallyd is asked for it, and the
+        /// last line is the value that `sally run` takes, over the text, the model and its chat
+        /// templates.
+        #[arg(long)]
+        model: Option<String>,
     },
 }
 
@@ -182,7 +218,8 @@ enum SessionCmd {
         script: Option<PathBuf>,
         /// The SHA-256 of the manifest's text, as `sally manifest summary` prints it last: the
         /// start's consent in place of a typed yes. Off a terminal, a start needs it. The hash
-        /// says you have read this exact manifest. Never use a hash that came with the manifest.
+        /// says you have read this exact manifest. Never use a hash that came with the manifest,
+        /// and never compute the hash in the line that launches.
         #[arg(long = "accept-manifest", value_name = "SHA256")]
         accept_manifest: Option<String>,
     },
@@ -211,16 +248,18 @@ enum SandboxCmd {
     /// printable ASCII and newlines, its stdin is empty unless `--stdin` is given, and the
     /// session stops when the command ends or this command is interrupted. Exits with the
     /// command's code (137 if it was killed). Approvals are answered in another terminal
-    /// (`sally approve`); anything
-    /// prompt-like here is the command's output, and the exit status and `sally audit tail`
-    /// are what to trust. A reader paused over 10 s gets the command killed.
+    /// (`sally approve`); anything prompt-like here is the command's output. On a terminal its rows
+    /// are printed with a mark, off one they are not: the exit status and `sally audit tail` are
+    /// what to trust. A paused reader gets the command killed once its output has backed up for
+    /// over 10 s.
     Run {
         /// The manifest.
         #[arg(long)]
         manifest: PathBuf,
         /// The SHA-256 of the manifest's text, as `sally manifest summary` prints it last: the
         /// run's consent in place of a typed yes. Off a terminal, a run needs it. The hash says
-        /// you have read this exact manifest. Never use a hash that came with the manifest.
+        /// you have read this exact manifest. Never use a hash that came with the manifest, and
+        /// never compute the hash in the line that launches.
         #[arg(long = "accept-manifest", value_name = "SHA256")]
         accept_manifest: Option<String>,
         /// Send this terminal's stdin to the command, as UTF-8 text. Without it the command's
@@ -282,7 +321,8 @@ fn run(cmd: Cmd) -> u8 {
     }
 }
 
-/// The commands that need no daemon; the others come back as `Err`.
+/// The commands that need no daemon, or first check what they were given and then connect
+/// themselves (`sally run`, `sally manifest summary --model`); the others come back as `Err`.
 fn local(cmd: Cmd, paths: &Paths) -> Result<u8, Remote> {
     let (mut stdout, mut stderr) = (std::io::stdout(), std::io::stderr());
     let mut o = Out {
@@ -294,9 +334,8 @@ fn local(cmd: Cmd, paths: &Paths) -> Result<u8, Remote> {
         Cmd::Manifest { cmd } => {
             // A manifest that names a secret has the store read for its names (its values are
             // dropped at once): core dumps go off first, as for `sally secrets`.
-            if let Err(e) = secrets::harden() {
-                let _ = writeln!(o.err, "sally: core dumps could not be turned off: {e}");
-                return Ok(EXIT_FAILED);
+            if let Err(code) = hardened(o.err) {
+                return Ok(code);
             }
             let (store, config) = (paths.secrets_file(), paths.config_file());
             let files = local::Files {
@@ -305,8 +344,23 @@ fn local(cmd: Cmd, paths: &Paths) -> Result<u8, Remote> {
             };
             match cmd {
                 ManifestCmd::Validate { file } => local::manifest_validate(&file, files, &mut o),
-                ManifestCmd::Summary { file } => local::manifest_summary(&file, files, &mut o),
+                ManifestCmd::Summary { file, model: None } => {
+                    local::manifest_summary(&file, files, &mut o)
+                }
+                ManifestCmd::Summary {
+                    file,
+                    model: Some(model),
+                } => agent::summary(|| connect(paths), &file, &model, files, &mut o),
             }
+        }
+        Cmd::Run {
+            manifest,
+            model,
+            accept_manifest,
+            task,
+        } => {
+            let (model, accept) = (model.as_deref(), accept_manifest.as_deref());
+            run_agent(&manifest, model, accept, &task, paths, &mut o)
         }
         Cmd::Audit { cmd } => match cmd {
             AuditCmd::Verify { allow_empty } => {
@@ -324,12 +378,78 @@ fn local(cmd: Cmd, paths: &Paths) -> Result<u8, Remote> {
     })
 }
 
+fn connect(paths: &Paths) -> Result<Client, Error> {
+    socket_path(paths).and_then(|p| Client::connect(&p))
+}
+
+/// Core dumps off, before a secrets store is read; `Err` with the exit code, its reason on `err`.
+fn hardened(err: &mut dyn std::io::Write) -> Result<(), u8> {
+    secrets::harden().map_err(|e| {
+        let _ = writeln!(err, "sally: core dumps could not be turned off: {e}");
+        EXIT_FAILED
+    })
+}
+
+/// `sally run`, given the terminals this process has: the ones it draws on, and the one it asks on
+/// when stdin is one too and no value is given in `accept`.
+fn run_agent(
+    manifest: &Path,
+    model: Option<&str>,
+    accept: Option<&str>,
+    task: &str,
+    paths: &Paths,
+    o: &mut Out<'_>,
+) -> u8 {
+    // Its launch validates a manifest, as `gated` does for the others.
+    if let Err(code) = hardened(o.err) {
+        return code;
+    }
+    let (store, config) = (paths.secrets_file(), paths.config_file());
+    let run = |terminal: Option<&mut Tty<'_>>, o: &mut Out<'_>| {
+        let ask = agent::Ask {
+            manifest,
+            model,
+            accept,
+            task,
+            files: local::Files {
+                store: &store,
+                config: &config,
+            },
+            terminal,
+            sizes: sizes(),
+        };
+        agent::run(|| connect(paths), ask, o)
+    };
+    let asks = accept.is_none() && rustix::termios::isatty(std::io::stdin());
+    match asks.then(open_tty).and_then(Result::ok) {
+        None => run(None, o),
+        Some(tty) => asking(&tty, |terminal| run(Some(terminal), &mut *o))
+            .unwrap_or_else(|| no_question(o.err)),
+    }
+}
+
+fn stdout_size() -> Size {
+    terminal_size(std::io::stdout())
+}
+
+fn stderr_size() -> Size {
+    terminal_size(std::io::stderr())
+}
+
+/// The sizes of stdout and stderr, each when it is a terminal.
+fn sizes() -> Sizes<'static> {
+    let (out, err): (SizeOf<'static>, SizeOf<'static>) = (&stdout_size, &stderr_size);
+    Sizes {
+        out: rustix::termios::isatty(std::io::stdout()).then_some(out),
+        err: rustix::termios::isatty(std::io::stderr()).then_some(err),
+    }
+}
+
 fn run_secrets(cmd: SecretsCmd, paths: &Paths, o: &mut Out<'_>) -> u8 {
     // Every subcommand holds plaintext (set: the value; list and rm: the whole store), so core
     // dumps go off before any of it is read.
-    if let Err(e) = secrets::harden() {
-        let _ = writeln!(o.err, "sally: core dumps could not be turned off: {e}");
-        return EXIT_FAILED;
+    if let Err(code) = hardened(o.err) {
+        return code;
     }
     let store = paths.secrets_file();
     match cmd {
@@ -363,9 +483,8 @@ fn run_remote(cmd: Remote, paths: &Paths) -> u8 {
                 return code;
             }
             // Its launch validates a manifest, as `gated` does for the others.
-            if let Err(e) = secrets::harden() {
-                let _ = writeln!(stderr, "sally: core dumps could not be turned off: {e}");
-                return EXIT_FAILED;
+            if let Err(code) = hardened(&mut stderr) {
+                return code;
             }
             let asks = rustix::termios::isatty(std::io::stdin());
             match asks.then(open_tty).and_then(Result::ok) {
@@ -398,7 +517,7 @@ fn run_remote(cmd: Remote, paths: &Paths) -> u8 {
         },
         _ => None,
     };
-    let mut client = match socket_path(paths).and_then(|p| Client::connect(&p)) {
+    let mut client = match connect(paths) {
         Ok(c) => c,
         Err(e) => return failed(&e, &mut stderr),
     };
@@ -429,7 +548,7 @@ fn run_remote(cmd: Remote, paths: &Paths) -> u8 {
                 } else {
                     Box::new(std::io::empty())
                 };
-                run::sandbox_run(&mut client, &text, &argv, input, &mut o)
+                run::sandbox_run(&mut client, &text, &argv, input, sizes(), &mut o)
             }
             None => {
                 let _ = writeln!(o.err, "sally: internal: the launch has no checked text");
@@ -457,9 +576,6 @@ fn run_remote(cmd: Remote, paths: &Paths) -> u8 {
         (Remote::Approve, Some(tty)) => on_terminal(&tty, &mut client, o.err),
         (Remote::Chat { model, prompt }, Some(tty)) => {
             let (store, config) = (paths.secrets_file(), paths.config_file());
-            let mut size = || terminal_size(std::io::stdout());
-            let on_tty = rustix::termios::isatty(std::io::stdout());
-            let size: Option<&mut dyn FnMut() -> Size> = on_tty.then_some(&mut size);
             let asked = asking(&tty, |terminal| {
                 let ask = chat::Ask {
                     model: &model,
@@ -469,7 +585,7 @@ fn run_remote(cmd: Remote, paths: &Paths) -> u8 {
                         config: &config,
                     },
                     terminal,
-                    size,
+                    size: sizes().out,
                 };
                 chat::chat(&mut client, ask, &mut o)
             });
@@ -518,10 +634,7 @@ fn gated(
     paths: &Paths,
     err: &mut dyn std::io::Write,
 ) -> Result<String, u8> {
-    if let Err(e) = secrets::harden() {
-        let _ = writeln!(err, "sally: core dumps could not be turned off: {e}");
-        return Err(EXIT_FAILED);
-    }
+    hardened(err)?;
     let (store, config) = (paths.secrets_file(), paths.config_file());
     let files = local::Files {
         store: &store,

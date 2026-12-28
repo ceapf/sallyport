@@ -948,10 +948,11 @@ peer to be its own uid, and it reads replies under the same 1 MiB cap
 
 In M1 the CLI runs `doctor` (host facts only; container checks are #119), `manifest
 validate|summary` (an advisory verdict: `sallyd` validates again at `sessions.create`; at
-launch, `sally session start` and `sally sandbox run` run the same validation as a refusing
-gate, check where the manifest file is kept, show what it grants and need consent for every
-launch, a typed `yes` or the hash of the exact text read, before they send it, MANIFEST_SPEC
-§1.2),
+launch, `sally session start`, `sally sandbox run` and `sally run` run the same validation as a
+refusing gate, check where the manifest file is kept, show what it grants and need consent for
+every launch, a typed `yes` or the hash of the exact text read (for `sally run` a value over the
+text and the model, which `summary --model` asks `sallyd` for), before they send it,
+MANIFEST_SPEC §1.2),
 `audit verify|tail` (read-only, no `audit.lock`) and `secrets set|list|rm` itself, without
 `sallyd`. Paths come from `sally_core::paths`, as `sallyd`'s do.
 `secrets set|rm` write the store directly under its writers' lock: an exclusive `flock` on a
@@ -1182,7 +1183,36 @@ request is `-32000` with `data`
     run (a command may exit 1, 2 or 137 itself); for a clean run, the `sally:` line on stderr
     tells them apart.
     Anything prompt-like in that terminal is sandbox output: the exit status and `sally audit
-    tail` are authoritative.
+    tail` are authoritative. On a terminal each row of the output is printed with `  | ` before
+    it, broken before the terminal would break it, on standard output and on standard error
+    alike. A row belongs to one of the two: text of the other ends it first. The mark does not
+    hold against what the terminal does by itself: Enter typed while a row is open lets the next
+    text start without it (#581), the ordinary case with `--stdin`, and a terminal made narrower
+    breaks rows that are there already. A stream that is no terminal is written as it came, with
+    no mark.
+  - `sally run --manifest <file> [--model <name|sha256>] "<task>"` is the CLI's use of a session
+    with a harness: the manifest checked, the model looked up, the consent of a launch over both
+    (MANIFEST_SPEC §1.2), a bound create with the two digests shown and the task, then
+    `session.output` drawn as `sally sandbox run` draws it, until `session.ended`. Off a terminal
+    nothing is marked, so a line that reads as `sally`'s own may be the harness's: the exit status
+    and `sally session changes` are what to trust.
+    It asks nothing, reads no standard input after the consent and never watches the approvals:
+    another notification than its own session's output or end stops the run as out of turn. A
+    terminal narrower than 40 columns is refused, the one asked on too. A paused reader of its
+    output ends the run and stops the session once a write of `sallyd`'s blocks for 10 s, which
+    takes output enough to back up that far. The user starts `sally approve` first: while none
+    runs, each request is denied `no-approver` at once.
+    Then, on standard error, one line says how the harness ended, by its `harness.exit`, and the
+    list of `sessions.changes` follows, drawn on marked rows on a terminal. For any word but
+    `done` that line says that the run did not finish and its changes may be partial. An empty list
+    is `no staged changes`: what an `rw` or `brokered` mount was given is in the folder already.
+    It exits 0 only when `harness` is `done`, `reason` is `harness-exit`, `closed` is true,
+    `output_cut` is false, all of the output was clean and written, and the list came whole. That
+    says that the harness reported it finished, not that the task was done well: the word is the
+    sandbox's own. A session that ended in any other way, and a refusal, is 1. A failed call,
+    a frame out of turn, output or a list that cannot be written and a connection that ends
+    without `session.ended` are 2. Whatever ended the run before `session.ended`, no list is asked
+    for. Output that was not clean is 1 whatever else happened, its line last.
 - **A chat from the host** (`sessions.chat {id, prompt}`): one prompt to the model of a session
   that was created with one of the library. `prompt` is 1 byte to 64 KiB with no NUL
   (`MAX_PROMPT_BYTES`), else `-32602`.
@@ -2001,7 +2031,7 @@ sallyport/
 │   └── seccomp-inference.json
 ├── manifests/
 │   ├── schema/manifest.v1.schema.json   # generated
-│   └── examples/{chat-only,coding-agent,web-research}.yaml
+│   └── examples/{chat-only,coding-agent,demo,web-research}.yaml
 ├── app/                             # Tauri v2 + React/TS (M5)
 │   ├── src/                         # React
 │   └── src-tauri/                   # thin bridge: spawn sallyd sidecar, forward allowlisted RPC

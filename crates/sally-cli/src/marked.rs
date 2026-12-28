@@ -1,12 +1,13 @@
-//! Text of a model or a sandbox on the user's terminal, drawn so that no row of it can be taken
-//! for one of `sally`'s own: every row starts with [`GUTTER`], which none of `sally`'s lines
-//! starts with, and is broken here before the terminal would break it, so a long line cannot
-//! put a row without the mark on the screen.
+//! Text of a model or a sandbox on the user's terminal, drawn to be told from `sally`'s own: each
+//! row is printed with [`GUTTER`] before it, which none of `sally`'s lines starts with, and is
+//! broken here before the terminal would break it, so a long line cannot put a row without the mark
+//! on the screen. What the terminal does by itself is not covered ([`crate::streams`]).
 
 use std::io::{self, Write};
 
 use sally_core::text::escaped_rows;
 
+use crate::EXIT_REFUSED;
 use crate::approve::{GUTTER, MIN_COLUMNS, Size};
 
 /// `escaped`, printable ASCII that a third party chose, as whole rows behind the mark, each
@@ -21,19 +22,41 @@ pub fn rows_of(escaped: &str) -> Vec<String> {
     rows.iter().map(|r| format!("{GUTTER}{r}")).collect()
 }
 
+/// Whether a terminal of `size` holds marked rows, those of a model's name above a question or
+/// those of a third party's text; if not, says so on `err`. One narrower than a question may be
+/// asked on is refused, as it would break them itself, and what it put on the next row had no mark.
+/// One whose size is not known is taken for the narrowest that is allowed.
+///
+/// # Errors
+/// [`EXIT_REFUSED`].
+pub(crate) fn check_width(size: Size, err: &mut dyn Write) -> Result<(), u8> {
+    let columns = usize::from(size.columns);
+    if columns == 0 || columns >= MIN_COLUMNS {
+        return Ok(());
+    }
+    let _ = writeln!(
+        err,
+        "sally: the terminal is narrower than {MIN_COLUMNS} columns; not started"
+    );
+    Err(EXIT_REFUSED)
+}
+
+/// How the size of a terminal is read, each time anew.
+pub type SizeOf<'s> = &'s dyn Fn() -> Size;
+
 /// Rows of marked text on one stream, written as the text comes.
 pub struct Rows<'w, 's> {
     w: &'w mut dyn Write,
     /// The terminal's size, read again for each piece of text; `None`: not a terminal, and rows
     /// are left whole.
-    size: Option<&'s mut dyn FnMut() -> Size>,
+    size: Option<SizeOf<'s>>,
     /// The characters after the mark on the row being written; `None`: no row is open.
     open: Option<usize>,
 }
 
 impl<'w, 's> Rows<'w, 's> {
     /// Rows on `w`, broken to the terminal's `size`, or left whole without one.
-    pub fn on(w: &'w mut dyn Write, size: Option<&'s mut dyn FnMut() -> Size>) -> Self {
+    pub fn on(w: &'w mut dyn Write, size: Option<SizeOf<'s>>) -> Self {
         Self {
             w,
             size,
@@ -44,8 +67,8 @@ impl<'w, 's> Rows<'w, 's> {
     /// The most characters a row holds after its mark: with it one fewer than the terminal's
     /// columns, as a terminal that wraps eagerly moves to the next row on the last one. A terminal
     /// whose size is not known is taken for a narrow one.
-    fn width(&mut self) -> usize {
-        let Some(size) = self.size.as_mut() else {
+    fn width(&self) -> usize {
+        let Some(size) = self.size else {
             return usize::MAX;
         };
         let columns = match usize::from(size().columns) {
@@ -99,18 +122,17 @@ impl<'w, 's> Rows<'w, 's> {
 mod tests {
     use super::*;
 
+    use crate::testkit::Full;
+
     /// What `pieces` look like on a terminal of `columns` (`None`: not a terminal).
     fn drawn(columns: Option<u16>, pieces: &[&str]) -> String {
         let mut out = Vec::new();
-        let mut size = || Size {
+        let size = || Size {
             columns: columns.unwrap_or_default(),
             rows: 24,
         };
-        let size: Option<&mut dyn FnMut() -> Size> = match columns {
-            Some(_) => Some(&mut size),
-            None => None,
-        };
-        let mut rows = Rows::on(&mut out, size);
+        let size: SizeOf<'_> = &size;
+        let mut rows = Rows::on(&mut out, columns.map(|_| size));
         for p in pieces {
             rows.text(p).unwrap();
         }
@@ -140,29 +162,10 @@ mod tests {
         assert!(rows.end().is_err());
     }
 
-    /// A stream that takes `left` bytes and then none.
-    struct Full {
-        left: usize,
-    }
-
-    impl Write for Full {
-        fn write(&mut self, b: &[u8]) -> io::Result<usize> {
-            let taken = b.len().min(self.left);
-            self.left -= taken;
-            if taken == 0 {
-                return Err(io::ErrorKind::StorageFull.into());
-            }
-            Ok(taken)
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-
     /// A stream that takes no more is an error, for the text and for the end of its row.
     #[test]
     fn a_stream_that_takes_no_more_is_an_error() {
-        let mut full = Full { left: 6 };
+        let mut full = Full(6);
         let mut rows = Rows::on(&mut full, None);
         rows.text("a").unwrap();
         rows.text("b").unwrap();
@@ -222,13 +225,14 @@ mod tests {
     #[test]
     fn a_resized_terminal_changes_the_width() {
         let mut out = Vec::new();
-        let mut columns = [80, 10].into_iter();
-        let mut size = || Size {
-            columns: columns.next().unwrap(),
+        let columns = std::cell::Cell::new(80);
+        let size = || Size {
+            columns: columns.get(),
             rows: 24,
         };
-        let mut rows = Rows::on(&mut out, Some(&mut size));
+        let mut rows = Rows::on(&mut out, Some(&size));
         rows.text("12345678").unwrap();
+        columns.set(10);
         rows.text("abcdef").unwrap();
         rows.end().unwrap();
         assert_eq!(out, b"  | 12345678\n  | abcde\n  | f\n");

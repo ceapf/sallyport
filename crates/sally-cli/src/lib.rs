@@ -2,7 +2,8 @@
 //! approval commands talk to `control.sock` only, and print nothing from the daemon that has
 //! not passed the clean-check ([`clean`]). `doctor`, `manifest`, `audit` and `secrets` run here
 //! without `sallyd` ([`doctor`], [`local`], [`secrets`]), reading and
-//! writing only the user's own files.
+//! writing only the user's own files; `manifest summary --model` alone asks `sallyd` for the model
+//! ([`agent`]).
 //!
 //! The binary (`main.rs`) parses arguments and calls one command here; every command takes the
 //! client (if any) and the writers it prints to, so each is tested without a terminal. A
@@ -16,8 +17,15 @@
 //! output that failed the clean-check makes the exit `EXIT_REFUSED`, whatever the command's
 //! code and however the run ended. The exit status, not anything the command printed, is
 //! authoritative.
+//!
+//! `sally run` ([`agent`]) is [`EXIT_OK`] only when the harness reported that it finished and all
+//! of it was shown: that is the harness's word, not that the task was done well. A run that ended
+//! in any other way is [`EXIT_REFUSED`], as is one that was refused or whose output was not clean. A failed call, a
+//! frame out of turn, output that could not be written and a connection that ended before the run
+//! are [`EXIT_FAILED`].
 #![forbid(unsafe_code)]
 
+pub mod agent;
 pub mod approve;
 pub mod chat;
 pub mod clean;
@@ -29,8 +37,10 @@ pub mod drive;
 pub mod local;
 pub mod marked;
 pub mod models;
+mod pick;
 pub mod run;
 pub mod secrets;
+pub mod streams;
 #[cfg(test)]
 pub(crate) mod testkit;
 pub mod usage;

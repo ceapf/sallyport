@@ -232,7 +232,8 @@ fn rt_cli_01_sally_sandbox_run_prints_the_escaped_text() {
             err: &mut err,
         };
         let text = std::fs::read_to_string(&manifest).unwrap();
-        sally_cli::run::sandbox_run(&mut client, &text, &argv, std::io::empty(), &mut o)
+        let (stdin, sizes) = (std::io::empty(), sally_cli::streams::Sizes::default());
+        sally_cli::run::sandbox_run(&mut client, &text, &argv, stdin, sizes, &mut o)
     };
     raw_bytes_fail_the_probe(&c.x.f.root.join("home/code/cli01b"));
     assert!(printable(&out), "{out:?}");
@@ -692,7 +693,8 @@ fn m1_acceptance_line_1_through_sally_sandbox_run() {
                     err: &mut o_err,
                 };
                 let text = std::fs::read_to_string(&manifest).unwrap();
-                sally_cli::run::sandbox_run(&mut client, &text, &argv, stdin, &mut o)
+                let sizes = sally_cli::streams::Sizes::default();
+                sally_cli::run::sandbox_run(&mut client, &text, &argv, stdin, sizes, &mut o)
             })
         };
         let end = std::time::Instant::now() + Duration::from_secs(120);

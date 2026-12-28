@@ -15,12 +15,14 @@
 //! its connection's end kills the command and stops the session.
 //!
 //! Nothing here asks for a decision: approvals are answered in another terminal (`sally
-//! approve`). Anything prompt-like in the run terminal is the command's output; the exit status
-//! and `sally audit tail` are what to trust. `sally` prints nothing of its own between the
+//! approve`). Anything prompt-like in the run terminal is the command's output. On a terminal each
+//! row of it is printed with a mark that no line of `sally`'s has; an Enter typed there can leave
+//! the next text without it, and off a terminal nothing is marked ([`crate::streams`]). The exit
+//! status and `sally audit tail` are what to trust. `sally` prints nothing of its own between the
 //! attach and its reply; its own lines go to stderr, prefixed `sally: `.
 //!
-//! A reader that stops reading for over 10 s (output piped into a paused pager) gets the
-//! command killed: `sallyd` drops a connection whose write blocks that long.
+//! A reader that stops reading (output piped into a paused pager) gets the command killed once the
+//! output has backed up to `sallyd`: it drops a connection whose write blocks for 10 s.
 //! TODO(#139): binary stdin; invalid UTF-8 on stdin ends the run (`disconnect`), never with an
 //! end of input. TODO(#138): `--tty`, raw terminal passthrough, after a threat-model row and a
 //! design.
@@ -30,12 +32,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 
-use sally_proto::{Attached, KillReason, MAX_INPUT_BYTES, Output, Session, Source, Stream, method};
+use sally_proto::{Attached, KillReason, MAX_INPUT_BYTES, Session, Source, method};
 use serde_json::{Value, json};
 
 use crate::client::{Client, Decoded, Error, Writer};
 use crate::commands::{Out, call, failed};
-use crate::{EXIT_FAILED, EXIT_REFUSED, clean};
+use crate::streams::{NOT_CLEAN, OwnLines, Sizes, Streams};
+use crate::{EXIT_FAILED, EXIT_REFUSED};
 
 /// The exit code of a command `sallyd` killed (as a shell reports a `SIGKILL`).
 pub const EXIT_KILLED: u8 = 137;
@@ -124,6 +127,7 @@ pub fn sandbox_run(
     text: &str,
     argv: &[String],
     stdin: impl Read + Send + 'static,
+    sizes: Sizes<'_>,
     o: &mut Out<'_>,
 ) -> u8 {
     let params = json!({"manifest": text, "lifetime": "connection"});
@@ -131,15 +135,16 @@ pub fn sandbox_run(
         Ok(s) => s,
         Err(e) => return failed(&e, o.err),
     };
-    let (end, shown) = match attach(c, &session.id, argv, stdin, o) {
-        Ok(relayed) => relayed,
-        Err(code) => return code,
+    let mut streams = Streams::on(o, sizes);
+    let end = attach(c, &session.id, argv, stdin, &mut streams);
+    let shown = streams.end();
+    let end = match end {
+        Ok(end) => end,
+        Err(e) => return failed(&e, o.err),
     };
     // `sally`'s own lines start a line of their own, never the end of the command's.
-    let mut err = OwnLines {
-        w: &mut *o.err,
-        open: shown.open_out || shown.open_err,
-    };
+    // TODO(#143): a closed stdout (EPIPE, `shown.unwritten`) should end the run.
+    let mut err = OwnLines::after(&shown, &mut *o.err);
     let code = match outcome(end, &mut err) {
         Ok(code) if stop(c, &session.id, &mut err) => code,
         Ok(code) => code.max(EXIT_REFUSED),
@@ -151,32 +156,10 @@ pub fn sandbox_run(
         // Dirty is EXIT_REFUSED, whatever the command's code and however the run
         // ended: a run that showed something escaped is refused, never mistaken for the
         // command's own result. Its own line, if any, came first.
-        let _ = writeln!(err, "sally: some output was not clean; it is shown escaped");
+        let _ = writeln!(err, "{NOT_CLEAN}");
         return EXIT_REFUSED;
     }
     code
-}
-
-/// `sally`'s own stderr after the command's output: when that output left a line open on
-/// either stream (the two may share one terminal), a newline goes first, written only once a
-/// line of `sally`'s follows.
-struct OwnLines<'a> {
-    w: &'a mut dyn Write,
-    open: bool,
-}
-
-impl Write for OwnLines<'_> {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        if self.open {
-            self.w.write_all(b"\n")?;
-            self.open = false;
-        }
-        self.w.write(buf)
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.w.flush()
-    }
 }
 
 /// How the relay ended, as the exit code of the command (`Ok`) or of a failed run (`Err`, its
@@ -192,24 +175,17 @@ fn outcome(end: Relayed, err: &mut dyn Write) -> Result<u8, u8> {
     }
 }
 
-/// Attaches `argv` and relays until its reply: how the relay ended, and what the command's
-/// output did to the terminal; `Err` with the exit code of an attach that failed before any
-/// output (its line printed).
+/// Attaches `argv` and relays until its reply: how the relay ended; `Err` for an attach that
+/// failed before any output.
 fn attach(
     c: &mut Client,
     id: &str,
     argv: &[String],
     stdin: impl Read + Send + 'static,
-    o: &mut Out<'_>,
-) -> Result<(Relayed, Shown), u8> {
-    let attach = match c.send(method::SESSIONS_ATTACH, json!({"id": id, "argv": argv})) {
-        Ok(a) => a,
-        Err(e) => return Err(failed(&e, o.err)),
-    };
-    let writer = match c.writer(INPUT_IDS) {
-        Ok(w) => w,
-        Err(e) => return Err(failed(&e, o.err)),
-    };
+    streams: &mut Streams<'_, '_>,
+) -> Result<Relayed, Error> {
+    let attach = c.send(method::SESSIONS_ATTACH, json!({"id": id, "argv": argv}))?;
+    let writer = c.writer(INPUT_IDS)?;
     let (permits, granted) = mpsc::sync_channel(1);
     let _ = permits.try_send(());
     let invalid = Arc::new(AtomicBool::new(false));
@@ -220,20 +196,7 @@ fn attach(
         invalid: Arc::clone(&invalid),
     };
     std::thread::spawn(move || pump.run(stdin));
-    let mut shown = Shown::default();
-    let end = relay(c, attach, &invalid, permits, &mut shown, o);
-    Ok((end, shown))
-}
-
-/// What the command's output did to the terminal so far.
-#[derive(Debug, Default)]
-struct Shown {
-    /// Some output failed the clean-check.
-    dirty: bool,
-    /// The last stdout output did not end its line.
-    open_out: bool,
-    /// The last stderr output did not end its line.
-    open_err: bool,
+    Ok(relay(c, id, attach, &invalid, permits, streams))
 }
 
 /// How a relay ended; nothing of `sally`'s own is printed until then.
@@ -246,14 +209,15 @@ enum Relayed {
     NotUtf8,
 }
 
-/// Prints the command's output and passes its stdin on, until the attach's reply.
+/// Prints the output of the command attached to session `id` and passes its stdin on, until the
+/// attach's reply.
 fn relay(
     c: &mut Client,
+    id: &str,
     attach: i64,
     invalid: &AtomicBool,
     permits: SyncSender<()>,
-    shown: &mut Shown,
-    o: &mut Out<'_>,
+    streams: &mut Streams<'_, '_>,
 ) -> Relayed {
     let mut permits = Some(permits);
     loop {
@@ -264,7 +228,8 @@ fn relay(
         };
         match frame {
             Decoded::Note(n) => {
-                if let Err(e) = show(&n, shown, o) {
+                // This session has no harness: all there is to show is the command's (RT-CLI-01).
+                if let Err(e) = streams.output(&n, id, Source::Command) {
                     return Relayed::Failed(e);
                 }
             }
@@ -306,39 +271,6 @@ fn ended(result: Result<Value, Error>, err: &mut dyn Write) -> Result<u8, u8> {
             Err(EXIT_FAILED)
         }
     }
-}
-
-/// Prints one `session.output`, noting in `shown` whether it was clean and ended its line.
-fn show(note: &Value, shown: &mut Shown, o: &mut Out<'_>) -> Result<(), Error> {
-    if note.get("method") != Some(&json!(sally_proto::notification::SESSION_OUTPUT)) {
-        return Err(Error::Unexpected);
-    }
-    let out: Output = note
-        .get("params")
-        .cloned()
-        .and_then(|p| serde_json::from_value(p).ok())
-        .ok_or(Error::Unexpected)?;
-    // This session has no harness, so nothing else has an output to show here (RT-CLI-01).
-    if out.source != Source::Command {
-        return Err(Error::Unexpected);
-    }
-    let checked = clean::text(&out.text);
-    let w = match out.stream {
-        Stream::Stdout => &mut *o.out,
-        Stream::Stderr => &mut *o.err,
-    };
-    // TODO(#143): a closed stdout (EPIPE) should end the run.
-    let _ = write!(w, "{}", checked.text);
-    let _ = w.flush();
-    shown.dirty |= !checked.clean;
-    if let Some(last) = checked.text.chars().last() {
-        let open = last != '\n';
-        match out.stream {
-            Stream::Stdout => shown.open_out = open,
-            Stream::Stderr => shown.open_err = open,
-        }
-    }
-    Ok(())
 }
 
 /// Stops session `id`; whether it stopped. Replies to the stdin thread's late inputs are passed

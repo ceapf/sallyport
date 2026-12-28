@@ -245,7 +245,7 @@ fn run_with(d: &Daemon, _tag: &str, stdin: impl Read + Send + 'static) -> (u8, S
         err: &mut err,
     };
     let argv = vec!["sh".to_owned()];
-    let code = sandbox_run(&mut c, MANIFEST, &argv, stdin, &mut o);
+    let code = sandbox_run(&mut c, MANIFEST, &argv, stdin, Sizes::default(), &mut o);
     drop(c);
     (
         code,
@@ -393,10 +393,12 @@ fn own_lines_write_the_newline_once_and_pass_a_flush_on() {
         text: Vec::new(),
         flushes: 0,
     };
-    let mut own = OwnLines {
-        w: &mut err,
+    let shown = crate::streams::Shown {
+        dirty: false,
         open: true,
+        unwritten: None,
     };
+    let mut own = OwnLines::after(&shown, &mut err);
     writeln!(own, "sally: a").unwrap();
     writeln!(own, "sally: b").unwrap();
     own.flush().unwrap();
@@ -836,6 +838,7 @@ fn dirty_output_then_stdin_not_utf8_exits_refused() {
             MANIFEST,
             &["sh".to_owned()],
             AfterShown(wait),
+            Sizes::default(),
             &mut Out {
                 out: &mut out,
                 err: &mut err,

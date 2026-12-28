@@ -180,7 +180,8 @@ fn the_examples_validate_and_summarize_in_ascii() {
         .map(|s| (*s).to_owned())
         .collect();
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../manifests/examples");
-    for name in ["chat-only", "coding-agent", "web-research"] {
+    std::fs::create_dir(f.home().join("sallyport-demo")).unwrap();
+    for name in ["chat-only", "coding-agent", "demo", "web-research"] {
         let text = std::fs::read_to_string(dir.join(format!("{name}.yaml"))).unwrap();
         let v = sally_core::manifest::load(&text, &f.env, &catalog).unwrap();
         for w in &v.warnings {
