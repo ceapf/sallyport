@@ -342,7 +342,7 @@ RT-SEC-12 and RT-SEC-07 over every form (`intercept.rs`), and RT-SEC-01 and 02
 
 ---
 
-### Count: 129 rows (RT-FS 26, NET 13, SEC 17, MDL 12, INF 9, AG 21, DRV 8, CLI 1, AUD 5, MAN 5, SUP 9, UI 3) — 106 of them land in M1 (in part or in full).
+### Count: 132 rows (RT-FS 26, NET 14, SEC 17, MDL 12, INF 9, AG 21, DRV 8, CLI 1, AUD 7, MAN 5, SUP 9, UI 3) — 108 of them land in M1 (in part or in full).
 
 Counted mechanically: every row of the category tables (not the old → new tables), by its
 milestone column. A lettered row counts as its own row: SEC 17 is RT-SEC-01..16 and RT-SEC-06b.
