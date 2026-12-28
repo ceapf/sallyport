@@ -79,7 +79,9 @@ fn outside(seen: &[Seen], own: &Path) -> Vec<u32> {
 /// environment. That last clause is what was seen after this launch, with a pause process there
 /// before it: that one podman call alone has the task is held by `rt_sup_04_the_harness_launch_…`
 /// in `tests/oci.rs`. Control: in-test, the same search finds the task in the container's own
-/// processes and in one outside it that was given it, and it read podman's pause process.
+/// processes and in one outside it that was given it, and it read podman's pause process; the
+/// launch's and the stop's entries are there when the entries are searched, and a line of the
+/// same oplog that holds the task is found by the same search.
 #[test]
 fn rt_sup_01_a_harnesss_task_is_kept_by_its_container_alone() {
     rt().block_on(async {
@@ -138,9 +140,20 @@ fn rt_sup_01_a_harnesss_task_is_kept_by_its_container_alone() {
         other.wait().unwrap();
         assert_eq!(with_other, [other.id()], "control: one outside with it");
 
+        let told = |event: &str| x.events.args(event).is_some();
+        assert!(told("sandbox.launch"), "control: the launch's entry");
         assert_unsaid(&x);
         x.launcher.stop_role(h).await.unwrap();
+        assert!(told("sandbox.stop"), "control: the stop's entry");
         assert_unsaid(&x);
+        // A launch and stop that go well log nothing, so the log searched above can be empty: the
+        // same search finds the task once a line of the same log holds it.
+        x.oplog.info("test", "control", &[("task", text.as_str())]);
+        let log = x.oplog_text();
+        assert!(
+            log.contains(WORD),
+            "control: the oplog is what is searched: {log}"
+        );
     });
 }
 

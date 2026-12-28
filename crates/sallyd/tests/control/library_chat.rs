@@ -202,8 +202,9 @@ fn a_session_with_a_harness_is_refused_the_hosts_chat() {
 /// The longest task there may be, each of its characters six bytes in JSON, starts its harness,
 /// whose container's first process has all of it: no bound on the way (the request's frame,
 /// podman's environment, its `inspect`, the config's check) is below it. The create's two entries
-/// have its size, and `session.start` its value under the session's key; no entry and no oplog line
-/// has a character of it or its plain hash (RT-SEC-07).
+/// have its size, and `session.start` its value under the session's key; no entry and no line of
+/// the launcher's or the registry's oplog has a character of it or its plain hash (RT-SEC-07).
+/// Control: in-test, the text searched holds the lines of the session's start and of its stop.
 #[test]
 fn a_create_with_the_longest_task_starts_its_harness() {
     rt().block_on(async {
@@ -232,7 +233,12 @@ fn a_create_with_the_longest_task_starts_its_harness() {
             let said = args.to_string();
             assert!(!said.contains("\\u0001") && !said.contains(&sha), "{event}");
         }
-        let log = c.x.oplog_text();
+        // The launcher's log, then the registry's, which holds the session's own lines. The last
+        // of them is written after the stop is answered.
+        let stopped = || c.log.text().contains("session stopped");
+        until_done(&c.x, "control: the stop's line", stopped).await;
+        let log = c.x.oplog_text() + &c.log.text();
+        assert!(log.contains("session started"), "control: {log}");
         for told in ["\u{1}", "\\u0001", "\\u{1}", "\\x01", &sha] {
             assert!(!log.contains(told), "{told:?}: {log}");
         }
