@@ -38,6 +38,13 @@ const GROWN: usize = 256;
 /// In a request, it makes the `spin` mode work for ever.
 const MARKER: &str = "spin-on-this";
 
+/// The key of the model file whose string holds the turns of the `turns` mode, one a line: a text
+/// that the request must hold for the turn to be said (none when empty), a tab, and the reply's
+/// body. The tests write it (`common::model::saying`).
+const TURNS: &str = "stand-in.turns";
+/// GGUF's number for a value that is a string.
+const STRING: u32 = 8;
+
 const DONE: &str = "data: [DONE]\n\n";
 
 /// What it does with a chat.
@@ -68,6 +75,8 @@ enum Mode {
     Planted,
     /// Never listens: a link stands at the socket's name for as long as it runs.
     Linked,
+    /// Says the turns its model file holds under [`TURNS`], one a chat.
+    Turns,
     /// Answers a chat with this status.
     Status(u16),
 }
@@ -85,6 +94,7 @@ fn mode(word: &str) -> io::Result<Mode> {
         "thinks" => Mode::Thinks,
         "planted" => Mode::Planted,
         "linked" => Mode::Linked,
+        "turns" => Mode::Turns,
         "400" => Mode::Status(400),
         "500" => Mode::Status(500),
         other => return Err(io::Error::other(format!("no such mode: {other:?}"))),
@@ -93,8 +103,16 @@ fn mode(word: &str) -> io::Result<Mode> {
 
 fn main() -> io::Result<()> {
     let mode = mode(std::fs::read_to_string(MODE)?.trim())?;
-    let socket = std::env::args().skip_while(|a| a != "--host").nth(1);
-    let socket = socket.ok_or_else(|| io::Error::other("no --host"))?;
+    let after = |flag: &str| {
+        let value = std::env::args().skip_while(|a| a != flag).nth(1);
+        value.ok_or_else(|| io::Error::other(format!("no {flag}")))
+    };
+    let socket = after("--host")?;
+    let turns = match mode {
+        Mode::Turns => turns(&std::fs::read(after("-m")?)?)?,
+        _ => String::new(),
+    };
+    let mut turns = turns.lines();
     match mode {
         Mode::Planted => plant(&socket)?,
         Mode::Linked => {
@@ -118,7 +136,7 @@ fn main() -> io::Result<()> {
             std::fs::write(ASKED, b"")?;
             request(&mut conn).and_then(|_| status(&mut conn, 503))
         } else {
-            serve(&mut conn, mode)
+            serve(&mut conn, mode, &mut turns)
         };
         // A client that leaves is no reason to end.
         if let Err(e) = served {
@@ -156,7 +174,37 @@ fn request(conn: &mut UnixStream) -> io::Result<(String, String)> {
     Ok((head, String::from_utf8_lossy(&body).into_owned()))
 }
 
-fn serve(conn: &mut UnixStream, mode: Mode) -> io::Result<()> {
+/// The text under [`TURNS`] in the GGUF file `model`. The file is one of the test's own, which the
+/// library has checked, so the key is looked for and not parsed up to.
+fn turns(model: &[u8]) -> io::Result<String> {
+    let none = || io::Error::other(format!("no {TURNS} in the model file"));
+    let at = model
+        .windows(TURNS.len())
+        .position(|w| w == TURNS.as_bytes());
+    let rest = at.and_then(|at| model.get(at + TURNS.len()..));
+    let (kind, rest) = rest.and_then(<[u8]>::split_first_chunk).ok_or_else(none)?;
+    let (length, rest) = rest.split_first_chunk().ok_or_else(none)?;
+    let length = usize::try_from(u64::from_le_bytes(*length)).map_err(io::Error::other)?;
+    let text = rest.get(..length).ok_or_else(none)?;
+    if u32::from_le_bytes(*kind) != STRING {
+        return Err(none());
+    }
+    String::from_utf8(text.to_vec()).map_err(io::Error::other)
+}
+
+/// Says the next of `turns` to the chat `body`. A chat that streams, that comes after the last
+/// turn, or that lacks the text its turn asks for is refused, and that turn is gone.
+fn say(conn: &mut UnixStream, body: &str, turns: &mut std::str::Lines<'_>) -> io::Result<()> {
+    let turn = turns.next().and_then(|t| t.split_once('\t'));
+    match turn {
+        Some((asks, reply)) if body.contains(asks) && !body.contains(r#""stream":true"#) => {
+            whole(conn, reply)
+        }
+        _ => status(conn, 500),
+    }
+}
+
+fn serve(conn: &mut UnixStream, mode: Mode, turns: &mut std::str::Lines<'_>) -> io::Result<()> {
     let (head, body) = request(conn)?;
     if head.starts_with("get /health ") {
         return whole(conn, r#"{"status":"ok"}"#);
@@ -174,6 +222,9 @@ fn serve(conn: &mut UnixStream, mode: Mode) -> io::Result<()> {
     }
     if mode == Mode::Thinks {
         return think(conn, &body);
+    }
+    if mode == Mode::Turns {
+        return say(conn, &body, turns);
     }
     if !body.contains(r#""stream":true"#) {
         let one = [r#""max_tokens":1,"#, r#""max_tokens":1}"#];

@@ -394,6 +394,12 @@ fn a_prompt_of_a_live_session_is_answered_over_control() {
     });
 }
 
+#[path = "control/agent_rows.rs"]
+mod agent_rows;
+
+#[path = "control/at_work.rs"]
+mod at_work;
+
 #[path = "control/harness_run.rs"]
 mod harness_run;
 

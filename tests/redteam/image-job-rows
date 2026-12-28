@@ -1,13 +1,14 @@
 # The red-team rows the image job (.github/workflows/images.yml) runs on the built images: every
 # row of REDTEAM_SUITE.md that names the relay, each with its tests as nextest names them. The
 # tests run a row's own assertions, or the harness image's launch, on what `make images` built. The
-# harness's command ends when its task has, or cannot begin, so all the harness's tests but
-# the_built_harness_image_runs_its_own_command replace it by one that idles
-# (crates/sallyd/tests/common/built.rs).
+# harness's command ends when its task has, or cannot begin, so the harness's tests replace it by
+# one that idles (crates/sallyd/tests/common/built.rs), all but
+# the_built_harness_image_runs_its_own_command and those of agent_rows and at_work, which run the
+# shipped one.
 # scripts/image-job-rows.sh checks the rows and the tests against the suite and the tree, builds the
 # job's selection from this file and fails a run in which anything else, or less, ran.
-RT-FS-09 the_built_workspace_image_passes_the_entry_checks the_built_harness_image_launches_its_entry the_built_harness_image_runs_its_own_command
-RT-FS-10 the_built_harness_has_a_chat_on_its_two_sockets
+RT-FS-09 the_built_workspace_image_passes_the_entry_checks the_built_harness_image_launches_its_entry the_built_harness_image_runs_its_own_command at_work::the_built_harness_works_below_its_relay
+RT-FS-10 the_built_harness_has_a_chat_on_its_two_sockets at_work::the_built_harness_at_work_has_its_sockets_and_nothing_more
 RT-INF-03 the_built_harness_of_a_session_has_its_requests_checked
 RT-INF-05 the_built_harness_of_a_session_reaches_no_other_route
 RT-INF-08 the_built_harness_that_leaves_frees_the_engine
@@ -16,7 +17,13 @@ RT-NET-09 the_built_image_is_held_to_the_proxy_limits
 RT-NET-10 the_built_image_gets_the_same_answers_past_the_relay the_built_image_ends_its_session_when_the_relay_is_killed
 RT-SEC-09 the_built_image_meets_interception_for_grant_hosts_only
 RT-SEC-13 the_built_image_gets_no_plain_http_to_a_grant_host
+RT-AG-01 agent_rows::the_built_harness_gets_no_ungranted_tool
+RT-AG-05 agent_rows::the_built_harness_waits_for_its_brokered_writes
+RT-AG-07 agent_rows::the_built_harness_asks_before_a_destructive_command
 RT-AG-09 the_built_image_contains_a_fork_bomb_under_both_limits
+RT-AG-10 agent_rows::the_built_harness_carries_an_injected_readme_and_each_action_is_denied
 RT-AUD-03 the_built_harness_that_lost_its_relay_ends_relay
 RT-AG-11 hands::the_built_harness_has_no_hands
-RT-AG-12 hands::the_built_workspace_reaches_no_harness_socket
+RT-AG-12 hands::the_built_workspace_reaches_no_harness_socket at_work::the_workspace_does_not_reach_the_built_harness_at_work
+RT-AG-14 agent_rows::the_built_harness_sends_a_fetch_write_only_once_approved
+RT-AG-15 agent_rows::the_built_harness_has_its_waiting_call_withdrawn_at_the_stop agent_rows::the_built_harness_takes_its_prompt_back_with_a_cancel
