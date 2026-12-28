@@ -2451,9 +2451,13 @@ sallyport/
   `keyUsage` keyCertSign only; EKU serverAuth; critical `nameConstraints` permitting `dNSName` =
   each grant host and excluding `dNSName` `.<host>` (its subdomains; left out where another grant
   host lies beneath it, e.g. `github.com` beside `api.github.com`), `0.0.0.0/0` and `::/0`.
-  Validity: launch time, rounded down to the second, to that + `runtime.timeout` + 5 min. One leaf
-  per grant host is minted at launch (one SAN, EKU serverAuth, digitalSignature, not a CA, its
-  own P-256 key, the CA's validity); then the CA key is dropped, so no later leaf can be signed.
+  Validity: from launch time, rounded down to the second, less 60 s, to that second +
+  `runtime.timeout` + 5 min. The 60 s keep the certificates valid when the host's wall clock is set
+  back shortly after launch; after a larger step a client refuses them until the clock has caught
+  up, and no request and no credential is sent. A clock less than 60 s past the epoch refuses the
+  launch (`session-ca`). One leaf per grant host is minted at launch (one SAN, EKU serverAuth,
+  digitalSignature, not a CA, its own P-256 key, the CA's validity); then the CA key is dropped,
+  so no later leaf can be signed.
   Leaf keys stay in `sallyd` memory as `Secret` for the life of the session's proxy. Before the
   container is created, `session-ca.pem` (the CA) and `ca-bundle.pem` (the session's trust roots
   re-encoded, then the CA) are written into the workspace socket directory, mounted read-only at

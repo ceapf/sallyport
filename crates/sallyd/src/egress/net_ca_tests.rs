@@ -309,13 +309,14 @@ fn a_session_with_a_ca_gets_its_files_leaves_and_roots() {
     assert_eq!(i.roots.store.len(), 1);
     assert_eq!(i.roots.pem, root_pem);
     let v = i.tls.validity;
-    let start = u64::try_from(v.not_before).unwrap();
+    // The certificates begin a minute before the session does.
+    let start = u64::try_from(v.not_before).unwrap() + 60;
     assert!(
         start >= before && start <= before + 5,
         "{start} vs {before}"
     );
     let span = u64::try_from(v.not_after - v.not_before).unwrap();
-    assert_eq!(span, 3600 + GRACE.as_secs());
+    assert_eq!(span, 3600 + GRACE.as_secs() + 60);
     assert_eq!(entries(&ws), [BUNDLE_FILE, CA_FILE]);
     let bundle = std::fs::read_to_string(ws.join(BUNDLE_FILE)).unwrap();
     assert_eq!(bundle, format!("{root_pem}{}", i.tls.ca_pem));
