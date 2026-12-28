@@ -839,8 +839,11 @@ fn a_stop_is_not_answered_while_the_workspaces_removal_hangs() {
 }
 
 /// RT-AG-08b: a session that has an instance refuses a second one, whose handle comes back with
-/// its container running, and keeps the first. The slot admits a second launch only when the
-/// first one's container is gone and its handle is not ended: here, its stop's entry was refused.
+/// its container running, and keeps the first: until the test drops the refused handle, the
+/// operational log says of no handle that it was dropped, then of that one alone, and one
+/// `sandbox.stop` follows. The slot admits a second launch only when the first one's container is
+/// gone and its handle is not ended: here, its stop's entry was refused. Control: in-test, the
+/// same attach is accepted while the session has no instance.
 #[test]
 fn rt_ag_08b_a_session_that_has_an_instance_refuses_a_second() {
     rt().block_on(async {
@@ -851,15 +854,28 @@ fn rt_ag_08b_a_session_that_has_an_instance_refuses_a_second() {
         x.events.fail(&["sandbox.stop"]);
         let first = x.launcher.stop_role(first).await.unwrap_err().running;
         x.events.fail(&[]);
-        reg.attach_instance(first).await.unwrap();
+        let taken = reg.attach_instance(first).await;
+        taken.expect("control: a session without an instance takes one");
         let second = launch(&x, &s).await;
         let name = second.name().to_owned();
         let e = reg.attach_instance(second).await.unwrap_err();
         assert_eq!(e.reason, AttachRefusal::Attached);
         assert!(exists(&name), "the refused one runs on");
         assert_eq!(count(&x, "sandbox.stop"), 0, "the first was dropped");
+        let dropped = || {
+            let log = x.oplog_text();
+            let line = "a container's handle was dropped without a stop";
+            log.lines().filter(|l| l.contains(line)).count()
+        };
+        assert_eq!(dropped(), 0, "a handle was dropped by the refusal");
         drop(e.instance.expect("the handle comes back"));
+        assert_eq!(dropped(), 1, "control: the log shows a drop");
         until(&x, "the drop's stop", BOUND, || !exists(&name)).await;
+        until(&x, "the drop's entry", BOUND, || {
+            count(&x, "sandbox.stop") >= 1
+        })
+        .await;
+        assert_eq!(count(&x, "sandbox.stop"), 1, "the refused one's alone");
         let stopped = reg.stop(&s.id, StopReason::Request).await;
         assert_eq!(stopped, Some(StopOutcome::Stopped));
         // The refused one's, the first one's, the workspace's.
@@ -867,10 +883,10 @@ fn rt_ag_08b_a_session_that_has_an_instance_refuses_a_second() {
     });
 }
 
-/// RT-AG-08b: a session that is gone, one that is closing, and a harness's handle: each attach
-/// is refused with its reason and gives the handle back with its container running; dropping it
-/// removes the container. An attach to the closing session is no stop request: it starts no round
-/// of the stop.
+/// RT-AG-08b: a session the registry does not know, one that is closing, and a harness's handle:
+/// each attach is refused with its reason and gives the handle back with its container running;
+/// dropping it removes the container. An attach to the closing session is no stop request: it
+/// starts no round of the stop.
 #[test]
 fn rt_ag_08b_a_refused_attach_gives_back_a_handle_whose_drop_stops_the_container() {
     let (dir, _cleanup) = scratch("refused");
