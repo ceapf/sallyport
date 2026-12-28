@@ -99,6 +99,8 @@ pub(crate) struct Fx {
     queue: queue::Gate,
     pub(crate) desk: Desk,
     pub(crate) sink: Arc<Sink>,
+    /// The session's recorder, for its last entry.
+    rec: Recorder,
     shown: Arc<Shown>,
     /// Host directory of each mount, by guest root.
     dirs: Vec<(String, PathBuf)>,
@@ -175,10 +177,29 @@ impl Fx {
 
     /// Waits until a `tool.run` entry was written.
     async fn until_run(&self) {
+        self.until_runs(1).await;
+    }
+
+    /// Waits until `n` `tool.run` entries were written.
+    async fn until_runs(&self, n: usize) {
         until("tool.run", || {
-            self.sink.events().iter().any(|e| e == "tool.run")
+            let events = self.sink.events();
+            events.iter().filter(|e| *e == "tool.run").count() >= n
         })
         .await;
+    }
+
+    /// Writes the session's last entry through its seal, as the session's stop does, and checks
+    /// that the call's `tool.run` and `tool.result` stand right before it (RT-AG-15).
+    async fn sealed_after_the_call(&self) {
+        let last = self.rec.entry(Actor::Sallyd, "session.stop", None);
+        self.rec.seal(last, Duration::from_secs(5)).await;
+        let events = self.sink.events();
+        assert_eq!(
+            events[events.len().saturating_sub(3)..],
+            ["tool.run", "tool.result", "session.stop"],
+            "{events:?}"
+        );
     }
 }
 
@@ -341,7 +362,7 @@ pub(crate) fn fx(name: &str, o: Opts) -> Fx {
     let tools = Arc::new(Tools::new(Parts {
         builtin: o.builtin,
         mounts,
-        record: rec,
+        record: rec.clone(),
         exec_gate: Arc::clone(&exec_gate),
         ops: ops.clone(),
         crash,
@@ -363,6 +384,7 @@ pub(crate) fn fx(name: &str, o: Opts) -> Fx {
         queue: gate,
         desk,
         sink,
+        rec,
         shown,
         dirs,
         outside,
@@ -1602,12 +1624,19 @@ async fn an_mcp_tool_name_denied_at_the_stop_is_masked_whole() {
     );
 }
 
-/// A write parked at the exec gate when the stop comes never begins: `tool.result`
-/// `aborted` (`session-stop`), and the file is not touched, even once the gate is free.
+/// RT-AG-15: a write parked at the exec gate when the stop comes never begins: `tool.result`
+/// `aborted` (`session-stop`), written before the session's last entry, and the file is not
+/// touched, even once the gate is free. Control: in-test, first, the same write with the gate
+/// free lands in the same host folder.
 #[tokio::test]
-async fn a_write_parked_at_the_exec_gate_aborts_at_the_stop() {
+async fn rt_ag_15_a_write_parked_at_the_exec_gate_aborts_at_the_stop() {
     let f = Arc::new(fx("parked-stop", opts(all_modes())));
     let rw = f.dir("/workspace/rw").to_owned();
+    let free = json!({"path": "/workspace/rw/control", "content_b64": "aGk="});
+    let out = f.call("fs_write", free).await.unwrap();
+    assert!(!out.is_error, "control: {}", out.text);
+    let landed = std::fs::read(rw.join("control")).ok();
+    assert_eq!(landed.as_deref(), Some(&b"hi"[..]), "control: the file");
     let held = Arc::clone(&f.gate).lock_owned().await;
     let f2 = Arc::clone(&f);
     let h = tokio::spawn(async move {
@@ -1617,12 +1646,14 @@ async fn a_write_parked_at_the_exec_gate_aborts_at_the_stop() {
         )
         .await
     });
-    f.until_run().await;
+    // The second: the first is the control's.
+    f.until_runs(2).await;
     assert_eq!(f.ops.in_flight(), 1);
     // Its entry is written: it waits for the gate now, which is more than waiting for an entry.
     until("the wait at the gate", || f.ops.in_effect() == 1).await;
     f.ops.stop();
     assert_eq!(f.ops.drained(Duration::from_secs(5)).await, 0);
+    f.sealed_after_the_call().await;
     let out = h.await.unwrap().unwrap();
     assert_eq!(
         (out.is_error, out.text.as_str()),
@@ -1804,9 +1835,10 @@ impl crate::egress::local::Connector for Stall {
     }
 }
 
-/// A stop during a fetch (from a security re-review, #75 part 2): a fetch in flight when the
-/// stop comes ends at once, inside the drain: `tool.result` `killed: session-stop`, the reply
-/// `session-stopping`, and its connection is dropped (the proxy's side reads its end).
+/// RT-AG-15, a stop during a fetch (from a security re-review, #75 part 2): a fetch in flight
+/// when the stop comes ends at once, inside the drain: `tool.result` `killed: session-stop`,
+/// written before the session's last entry, the reply `session-stopping`, and its connection is
+/// dropped (the proxy's side reads its end).
 #[tokio::test]
 async fn a_fetch_in_flight_at_the_stop_ends_killed_inside_the_drain() {
     let stall = Arc::new(Stall::default());
@@ -1833,6 +1865,7 @@ async fn a_fetch_in_flight_at_the_stop_ends_killed_inside_the_drain() {
     assert_eq!(opened(), 1, "the fetch never opened its connection");
     f.ops.stop();
     assert_eq!(f.ops.drained(Duration::from_secs(5)).await, 0);
+    f.sealed_after_the_call().await;
     let out = h.await.unwrap().unwrap();
     assert_eq!(
         (out.is_error, out.text.as_str()),
