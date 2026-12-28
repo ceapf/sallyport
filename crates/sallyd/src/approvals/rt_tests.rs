@@ -327,16 +327,13 @@ async fn a_cancel_for_a_call_that_has_ended_leaves_nothing_behind() {
     assert_eq!(f.gate.kept(), (0, 0), "control: its end");
     let mut c = open(&f);
     let cancel = |id| json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": id}});
-    for id in 1..20 {
+    // Each call's reply is read before its cancel is sent, so that call has ended. It also keeps one
+    // call in flight at a time: one past the session's limit is refused before it takes a number.
+    for id in 1..=20 {
         c.send(&call(id, "nope", json!({}))).await;
-        c.send(&cancel(id)).await;
-    }
-    c.send(&call(99, "nope", json!({}))).await;
-    loop {
         let r = c.recv().await;
-        if r["id"] == 99 {
-            break;
-        }
+        assert_eq!((&r["id"], text(&r)), (&json!(id), "denied: unknown-tool"));
+        c.send(&cancel(id)).await;
     }
     until("all ended", || f.gate.kept() == (0, 0)).await;
     // The gate itself: the control's call, the twenty above and one more, each ended.
@@ -350,14 +347,10 @@ async fn a_cancel_for_a_call_that_has_ended_leaves_nothing_behind() {
     c.send(&touch(100)).await;
     let p = shown(&f, 1).await;
     decide(&f.desk, &p.id, Decision::Approve, ME).await.unwrap();
-    // Replies of the calls above can still come first.
-    let reply = loop {
-        let r = c.recv().await;
-        if r["id"] == 100 {
-            break r;
-        }
-    };
-    assert_eq!(text(&reply), "ran");
+    let reply = c.recv().await;
+    assert_eq!((&reply["id"], text(&reply)), (&json!(100), "ran"));
+    // The twenty cancels are read by now, and none of them found its call in flight.
+    assert!(!f.sink.events().iter().any(|e| e == "rpc.cancel"));
     assert_eq!(ran(&f).len(), 1);
     assert_eq!(f.shown.prompts.lock().unwrap().len(), 1);
 }
