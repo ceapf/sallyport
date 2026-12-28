@@ -524,13 +524,20 @@ fn the_built_harness_has_its_waiting_call_withdrawn_at_the_stop() {
             run.arrived(1);
             assert_withdrawn(&run, &prompt, "session-stop");
             assert!(!at.join("ran").exists());
-            let events = run.c.x.events.list();
-            let place = |event: &str| events.iter().position(|e| e == event).unwrap();
+            let events = run.c.x.events.all();
+            let place = |event: &str| events.iter().position(|(e, _)| e == event).unwrap();
             let stopped = place("session.stop");
             assert!(place("approval.withdraw") < stopped, "{events:?}");
-            let late = events[stopped..]
-                .iter()
-                .find(|e| e.starts_with("tool.") || e.starts_with("approval."));
+            // The requests on `control.sock` go on; the agent socket's have a lifecycle.
+            let of_harness = |(e, a): &&(String, Value)| {
+                e.starts_with("tool.")
+                    || e.starts_with("approval.")
+                    || (e.starts_with("rpc.") && a.get("lifecycle").is_some())
+            };
+            let mut before = events[..stopped].iter().filter(of_harness);
+            let request = before.any(|(e, _)| e == "rpc.request");
+            assert!(request, "control: the search: {events:?}");
+            let late = events[stopped..].iter().find(of_harness);
             assert_eq!(late, None, "{events:?}");
             run.c.x.assert_no_crash();
         }

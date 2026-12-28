@@ -4,7 +4,8 @@
 # holds (RT-INF-03), on what `make images` built. The harness's command ends when its task has, or
 # cannot begin, so the harness's tests replace it by one that idles
 # (crates/sallyd/tests/common/built.rs), all but the_built_harness_image_runs_its_own_command and
-# those of agent_rows and at_work, which run the shipped one.
+# those of agent_rows and at_work, which run the shipped one, for
+# the_built_harness_takes_its_prompt_back_with_a_cancel with a time limit on its calls.
 # scripts/image-job-rows.sh checks the rows and the tests against the suite and the tree, builds the
 # job's selection from this file and fails a run in which anything else, or less, ran.
 RT-FS-09 the_built_workspace_image_passes_the_entry_checks the_built_harness_image_launches_its_entry the_built_harness_image_runs_its_own_command at_work::the_built_harness_works_below_its_relay
