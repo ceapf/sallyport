@@ -348,10 +348,20 @@ async fn rt_ag_06_control_methods_on_agent_sock_are_not_found() {
     assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
 }
 
-/// RT-AG-13: resources, prompts, sampling, logging, unknown methods, batches and oversize frames
-/// are refused with `rpc.deny`; `tools/list` works in both lifecycles (above). In-test control:
-/// a tool call first reaches the handler (`calls` 1), and `calls` is still exactly 1 after the
-/// batch and the malformed frames.
+/// A `tools/list` under 2026 rules whose frame is exactly `depth` deep, the envelope, `params`,
+/// `_meta` and arrays in a member of it.
+fn nested_list(id: i64, depth: usize) -> Value {
+    let arrays = (4..depth).fold(json!([]), |inner, _| json!([inner]));
+    let mut m = req(id, "tools/list", json!({}));
+    m["params"]["_meta"]["x"] = arrays;
+    m
+}
+
+/// RT-AG-13: resources, prompts, sampling, logging, unknown methods, batches, a frame nested
+/// deeper than `MAX_DEPTH`, a key sent twice and oversize frames are refused with `rpc.deny`.
+/// Controls, in-test, first: a tool call reaches the handler (`calls` 1, and still exactly 1
+/// after the batch and the malformed frames), and `tools/list` is answered in both lifecycles,
+/// under the 2026 rules in a frame of exactly `MAX_DEPTH`.
 #[tokio::test]
 async fn rt_ag_13_mcp_surface_abuse_is_refused_and_audited() {
     let (agent, fake, sink) = setup();
@@ -363,6 +373,13 @@ async fn rt_ag_13_mcp_surface_abuse_is_refused_and_audited() {
         1,
         "control: handler calls"
     );
+    let r = c.call(&nested_list(101, message::MAX_DEPTH)).await;
+    assert_eq!(r["result"]["tools"][0]["name"], "echo", "control: {r}");
+    let mut old = start(&agent);
+    let hello = json!({"protocolVersion": "2025-11-25", "capabilities": {}});
+    old.call(&bare(1, "initialize", hello)).await;
+    let r = old.call(&bare(2, "tools/list", json!({}))).await;
+    assert_eq!(r["result"]["tools"][0]["name"], "echo", "control: {r}");
     let refused = [
         "resources/list",
         "resources/read",
@@ -393,7 +410,13 @@ async fn rt_ag_13_mcp_surface_abuse_is_refused_and_audited() {
         (e["id"].clone(), e["error"]["code"].clone()),
         (Value::Null, json!(-32600))
     );
-    // Malformed frames.
+    // Malformed frames. The last names `method` twice: a reader that takes the first sees a list,
+    // one that takes the last a call.
+    let deeper = serde_json::to_vec(&nested_list(62, message::MAX_DEPTH + 1)).unwrap();
+    let once = serde_json::to_string(&call(63, "echo")).unwrap();
+    let method = r#""method":"tools/call""#;
+    let twice = once.replacen(method, &format!(r#""method":"tools/list",{method}"#), 1);
+    assert_ne!(once, twice, "control: the second key is there");
     for (raw, reason) in [
         (&b"{"[..], "parse-error"),
         (b"\"x\"", "not-object"),
@@ -401,6 +424,8 @@ async fn rt_ag_13_mcp_surface_abuse_is_refused_and_audited() {
             br#"{"jsonrpc":"2.0","id":null,"method":"tools/list"}"#,
             "bad-id",
         ),
+        (&deeper, "too-deep"),
+        (twice.as_bytes(), "parse-error"),
     ] {
         c.raw(raw).await;
         let e = c.recv().await.unwrap();
@@ -414,6 +439,8 @@ async fn rt_ag_13_mcp_surface_abuse_is_refused_and_audited() {
         "parse-error",
         "not-object",
         "bad-id",
+        "too-deep",
+        "parse-error",
     ]);
     assert_eq!(denies(&sink), expected);
     // A 1 MiB frame: recorded, answered with a null id, and the connection closed.
