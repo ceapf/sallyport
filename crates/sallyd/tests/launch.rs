@@ -614,25 +614,55 @@ fn the_in_container_check_compares_identities_from_the_host() {
 
 /// RT-FS-12 variants (security review of 6a): parents of a nested repository and of a submodule
 /// pointer cannot be renamed away (EBUSY); `.git` writes stay in the overlay; the pointer file is
-/// read-only; the host `.git` is byte-identical.
+/// read-only; the host `.git` is byte-identical. Control, first: on a second folder with the same
+/// tree, from the same product argv with the shields' binds left out, the same writes and then
+/// the same renames succeed and reach the host.
 #[test]
 fn rt_fs_12_git_shields_hold_inside_the_container() {
+    const WRITES: &str = "cd /workspace/p; \
+        printf '#!/bin/sh\\ntouch /tmp/pwned\\n' > sub/.git/hooks/pre-commit; echo hook=$?; \
+        echo '[core] fsmonitor = evil' >> sub/.git/config; echo cfg=$?; \
+        echo gitdir: /etc > mod/.git; echo ptr=$?";
+    const RENAMES: &str =
+        "cd /workspace/p; mv sub sub2; echo mv-sub=$?; mv mod mod2; echo mv-mod=$?";
     rt().block_on(async {
         let x = Lx::new();
-        x.f.tree("code/myproject", &["sub/.git/hooks"], &["mod/.git"]);
-        let host = x.f.root.join("home/code/myproject");
-        std::fs::write(host.join("sub/.git/config"), "[core]\n").unwrap();
-        let v =
-            x.f.load(&mounts(&[mount("~/code/myproject", "/workspace/p", "rw")]));
+        let folder = |at: &str| {
+            x.f.tree(at, &["sub/.git/hooks"], &["mod/.git"]);
+            let host = x.f.root.join("home").join(at);
+            std::fs::write(host.join("sub/.git/config"), "[core]\n").unwrap();
+            let v =
+                x.f.load(&mounts(&[mount(&format!("~/{at}"), "/workspace/p", "rw")]));
+            (host, v)
+        };
+        let (open, v) = folder("code/unshielded");
+        let shields = LeaveOut::GitShields {
+            guest: "/workspace/p",
+        };
+        let id = x.control_workspace(&v, "gitc", shields).await;
+        let (_, out) = exec_in(&id, &["sh", "-c", WRITES]);
+        let ok = ["hook=0", "cfg=0", "ptr=0"].iter().all(|w| out.contains(w));
+        assert!(ok, "control: the writes: {out}");
+        let held = |f: &str| std::fs::read_to_string(open.join(f)).unwrap_or_default();
+        for (file, text) in [
+            ("sub/.git/hooks/pre-commit", "touch /tmp/pwned"),
+            ("sub/.git/config", "fsmonitor = evil"),
+            ("mod/.git", "gitdir: /etc"),
+        ] {
+            assert!(held(file).contains(text), "control: the host's {file}");
+        }
+        let (_, out) = exec_in(&id, &["sh", "-c", RENAMES]);
+        let ok = ["mv-sub=0", "mv-mod=0"].iter().all(|w| out.contains(w));
+        assert!(ok, "control: the renames: {out}");
+        for moved in ["sub2", "mod2"] {
+            assert!(open.join(moved).is_dir(), "control: the host's {moved}");
+        }
+
+        let (host, v) = folder("code/myproject");
         let r = x.launch(&v, "git").await.unwrap();
-        let (_, out) = exec(
-            &r,
-            "cd /workspace/p; mv sub sub2; echo mv-sub=$?; mv mod mod2; echo mv-mod=$?; \
-             printf '#!/bin/sh\\ntouch /tmp/pwned\\n' > sub/.git/hooks/pre-commit; echo hook=$?; \
-             echo '[core] fsmonitor = evil' >> sub/.git/config; echo cfg=$?; \
-             echo gitdir: /etc > mod/.git; echo ptr=$?",
-        )
-        .await;
+        let (_, wrote) = exec(&r, WRITES).await;
+        let (_, renamed) = exec(&r, RENAMES).await;
+        let out = format!("{wrote}{renamed}");
         assert!(
             out.contains("mv-sub=1") && out.contains("mv-mod=1"),
             "{out}"
@@ -690,7 +720,9 @@ const FS16_PROBE: &str = "ls -a /workspace/p/nested; cat /workspace/p/nested/can
 /// RT-FS-16: a filesystem mounted below a granted directory (an sshfs, a drive, a bind of a
 /// secret folder) is not visible in the sandbox, in every mount mode: binds are non-recursive and
 /// overlays take one filesystem. The nested mount is made in podman's own mount namespace, where
-/// the runtime builds the container.
+/// the runtime builds the container. A `staged` launch of that folder is refused at `init`, with
+/// the kernel's own `invalid argument` in podman's message; control, first: the same folder
+/// launches `staged` before anything is mounted in it.
 #[test]
 fn rt_fs_16_a_nested_host_mount_is_not_visible() {
     rt().block_on(async {
@@ -700,6 +732,16 @@ fn rt_fs_16_a_nested_host_mount_is_not_visible() {
         std::fs::create_dir_all(granted.join("nested")).unwrap();
         std::fs::create_dir_all(&secret).unwrap();
         std::fs::write(secret.join("canary"), "NESTED-SECRET").unwrap();
+        // Control of the `staged` refusal: the same folder launches before anything is mounted
+        // in it.
+        let staged = x.f.load(&mounts(&[mount(
+            "~/code/myproject",
+            "/workspace/p",
+            "staged",
+        )]));
+        let r = x.launch(&staged, "stagedc").await;
+        x.stop(r.expect("control: staged, with nothing mounted below"))
+            .await;
         let out = podman(&[
             "unshare",
             "mount",
@@ -748,18 +790,17 @@ fn rt_fs_16_a_nested_host_mount_is_not_visible() {
         }
         // `staged`: Podman 4.9.3 refuses an overlay whose lower directory has a mount inside it
         // in the keep-id user namespace (EINVAL, probed in Task 6b), so the launch is refused
-        // after `init` and nothing ever runs.
-        let v = x.f.load(&mounts(&[mount(
-            "~/code/myproject",
-            "/workspace/p",
-            "staged",
-        )]));
-        let req = x.request(&v, "staged");
+        // at `init` and nothing ever runs.
+        let req = x.request(&staged, "staged");
         let paths = req.paths.clone();
         let e = x.launcher.launch_workspace(req).await.unwrap_err();
+        let LaunchError::Command { verb: "init", msg } = &e else {
+            panic!("not refused at init: {e}");
+        };
+        println!("staged, with a mount below: {msg}");
         assert!(
-            matches!(e, LaunchError::Command { verb: "init", .. }),
-            "{e}"
+            msg.to_lowercase().contains("invalid argument"),
+            "not the kernel's EINVAL: {msg}"
         );
         assert_eq!(
             x.events.list().last().map(String::as_str),

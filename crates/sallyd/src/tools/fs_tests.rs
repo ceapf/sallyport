@@ -249,33 +249,67 @@ fn the_read_and_list_checks_resolve_as_the_effects_do() {
     assert_eq!(check_list(&root, "dlink"), Err(FsError::Escapes));
 }
 
+/// An `IN_OPEN` watch on one object. The kernel sends no open event for an `O_PATH` fd, so it
+/// sees only a real open.
+struct Opens(OwnedFd);
+
+impl Opens {
+    #[track_caller]
+    fn of(p: &Path) -> Self {
+        use rustix::fs::inotify::{CreateFlags, WatchFlags, add_watch, init};
+        #[allow(clippy::disallowed_methods)] // CLOEXEC is passed: the lint's reason does not apply
+        let watch = init(CreateFlags::NONBLOCK | CreateFlags::CLOEXEC).unwrap();
+        add_watch(&watch, p, WatchFlags::OPEN)
+            .unwrap_or_else(|e| panic!("watch {}: {e}", p.display()));
+        Self(watch)
+    }
+
+    /// Whether it was opened since the last look.
+    #[track_caller]
+    fn seen(&self) -> bool {
+        let mut buf = [0u8; 4096];
+        match rustix::io::read(&self.0, &mut buf) {
+            Ok(n) => n > 0,
+            Err(Errno::AGAIN) => false,
+            Err(e) => panic!("{e}"),
+        }
+    }
+}
+
+/// RT-FS-21, reads: a directory and a FIFO are refused and never opened. Control, first: an
+/// allowed read, and the test's own open of each of the two, are seen by the same watch.
 #[test]
 fn rt_fs_21_only_regular_files_are_read() {
     let (m, _) = mount("read-kind");
     std::fs::create_dir(m.join("d")).unwrap();
     mkfifo(&m.join("fifo"));
-    let root = host(&m).open(me()).unwrap();
-    assert_eq!(read(&root, "d", 0, 1), Err(FsError::NotAFile));
-    // Opened non-blocking: a FIFO with no writer never hangs the broker.
-    assert_eq!(read(&root, "fifo", 0, 1), Err(FsError::NotAFile));
-    assert_eq!(read(&root, "missing", 0, 1), Err(FsError::NotFound));
     std::fs::write(m.join("file"), b"x").unwrap();
+    let root = host(&m).open(me()).unwrap();
+    let file = Opens::of(&m.join("file"));
+    read(&root, "file", 0, 1).unwrap();
+    assert!(file.seen(), "control: an allowed read opens its file");
+    let (dir, fifo) = (Opens::of(&m.join("d")), Opens::of(&m.join("fifo")));
+    let flags = OFlags::RDONLY | OFlags::NONBLOCK;
+    for (name, watch) in [("d", &dir), ("fifo", &fifo)] {
+        drop(fd::open(m.join(name).as_path(), flags, Mode::empty()).unwrap());
+        assert!(watch.seen(), "control: the test's own open of {name}");
+    }
+    assert_eq!(read(&root, "d", 0, 1), Err(FsError::NotAFile));
+    // Typed on the `O_PATH` fd and never opened: a FIFO with no writer never hangs the broker.
+    assert_eq!(read(&root, "fifo", 0, 1), Err(FsError::NotAFile));
+    assert!(!dir.seen(), "a refused directory was opened");
+    assert!(!fifo.seen(), "a refused FIFO was opened");
+    assert_eq!(read(&root, "missing", 0, 1), Err(FsError::NotFound));
     assert_eq!(read(&root, "file/x", 0, 1), Err(FsError::NotADir));
 }
 
+/// RT-FS-16, a file system mounted below a granted folder after the launch: `/proc` is its own
+/// mount under `/`, and a host-side root (an `ro` or `brokered` mount's) at `/` refuses the
+/// crossing. Control, first: a container-side root, where the sandbox's own mounts are what it
+/// sees, follows it to the same file.
 #[test]
-fn the_host_side_never_crosses_into_another_file_system() {
-    // `/proc` is its own mount under `/`: the host side refuses the crossing, while the
-    // container side (where the sandbox's own mounts are what it sees) follows it.
+fn rt_fs_16_the_host_side_never_crosses_into_another_file_system() {
     let (dev, ino) = pin(Path::new("/"));
-    let on_host = RootSource::Host {
-        path: "/".into(),
-        dev,
-        ino,
-    }
-    .open(me())
-    .unwrap();
-    assert_eq!(read(&on_host, "proc/version", 0, 16), Err(FsError::Escapes));
     let in_container = RootSource::Bind {
         proc_dir: proc_dir(std::process::id()),
         guest: "/".into(),
@@ -285,7 +319,16 @@ fn the_host_side_never_crosses_into_another_file_system() {
     .open(me())
     .unwrap();
     // procfs reports size 0, so the read is empty, but it is allowed.
-    assert!(read(&in_container, "proc/version", 0, 16).is_ok());
+    let seen = read(&in_container, "proc/version", 0, 16);
+    assert!(seen.is_ok(), "control: {seen:?}");
+    let on_host = RootSource::Host {
+        path: "/".into(),
+        dev,
+        ino,
+    }
+    .open(me())
+    .unwrap();
+    assert_eq!(read(&on_host, "proc/version", 0, 16), Err(FsError::Escapes));
 }
 
 /// RT-FS-25, `rw` roots: at a tool call the guest root, reached through the init's
@@ -308,6 +351,8 @@ fn rt_fs_25_a_container_root_needs_the_live_init_and_the_pinned_guest_root() {
         ino,
     };
     assert_eq!(other.open(me()).err(), Some(FsError::MountChanged));
+    // With the mount's own pin, so that only the missing path can refuse it.
+    let (dev, ino) = pin(&m);
     let missing = RootSource::Bind {
         proc_dir: proc_dir(std::process::id()),
         guest: m.join("nope").display().to_string(),
@@ -318,7 +363,6 @@ fn rt_fs_25_a_container_root_needs_the_live_init_and_the_pinned_guest_root() {
     // A guest root reached through a symlink is refused.
     let link = m.parent().unwrap().join("bind-link");
     std::os::unix::fs::symlink(&m, &link).unwrap();
-    let (dev, ino) = pin(&m);
     let via_link = RootSource::Bind {
         proc_dir: proc_dir(std::process::id()),
         guest: link.display().to_string(),
@@ -482,6 +526,10 @@ fn a_write_below_the_free_space_floor_is_refused_before_any_effect() {
     assert_eq!(std::fs::read(m.join("new")).unwrap(), b"x");
 }
 
+/// RT-FS-21, the write: it makes or replaces a regular file, and a directory or a FIFO as its
+/// target is `not-a-file` and never opened, by an [`Opens`] watch; the FIFO has a reader, which
+/// gets no byte. Controls: the watches see an allowed write, the test's own open of the
+/// directory and the reader's own open of the FIFO.
 #[test]
 fn rt_fs_21_a_write_creates_or_replaces_a_regular_file_only() {
     let (m, _) = mount("write");
@@ -495,16 +543,30 @@ fn rt_fs_21_a_write_creates_or_replaces_a_regular_file_only() {
         .mode()
         & 0o777;
     assert_eq!(mode & !0o644, 0, "{mode:o}");
+    let new = Opens::of(&m.join("new"));
     write(&root, "new", b"hi", true).unwrap();
+    assert!(new.seen(), "control: an allowed write opens its file");
     assert_eq!(std::fs::read(m.join("new")).unwrap(), b"hi");
     write(&root, "new", b"", true).unwrap();
     assert_eq!(std::fs::read(m.join("new")).unwrap(), b"");
     std::fs::create_dir(m.join("d")).unwrap();
+    let dir = Opens::of(&m.join("d"));
+    let flags = OFlags::RDONLY | OFlags::NONBLOCK;
+    drop(fd::open(m.join("d").as_path(), flags, Mode::empty()).unwrap());
+    assert!(dir.seen(), "control: the test's own open of d");
     assert_eq!(check_write(&root, "d", true), Err(FsError::NotAFile));
     assert_eq!(write(&root, "d", b"x", true), Err(FsError::NotAFile));
+    assert!(!dir.seen(), "a refused directory was opened");
     mkfifo(&m.join("fifo"));
+    // With a reader there, an open for writing would succeed.
+    let fifo = Opens::of(&m.join("fifo"));
+    let reader = fd::open(m.join("fifo").as_path(), flags, Mode::empty()).unwrap();
+    assert!(fifo.seen(), "control: the reader's own open");
     assert_eq!(check_write(&root, "fifo", true), Err(FsError::NotAFile));
     assert_eq!(write(&root, "fifo", b"x", true), Err(FsError::NotAFile));
+    assert!(!fifo.seen(), "a refused FIFO was opened");
+    let mut got = [0u8; 8];
+    assert_eq!(rustix::io::read(&reader, &mut got), Ok(0), "it was written");
     assert_eq!(check_write(&root, "nodir/f", true), Err(FsError::NotFound));
     assert_eq!(write(&root, "nodir/f", b"x", true), Err(FsError::NotFound));
     write(&root, "d/f", b"x", false).unwrap();
@@ -535,14 +597,27 @@ fn a_write_never_follows_a_symlink_out() {
     assert!(!out.join("new").exists());
 }
 
-/// The two guards no resolution can reach today, tested where they decide: a symlink met as the
+/// Two guards that no resolution can reach today, tested where they decide: a symlink met as the
 /// target escapes, and a name created by someone else between the probe and the create is
-/// refused rather than judged as the wrong case.
+/// refused rather than judged as the wrong case. The create itself runs too, on names that are
+/// there already.
 #[test]
 fn rt_fs_22_a_symlink_target_escapes_and_a_lost_create_race_is_refused() {
     let (m, _) = mount("guards");
     std::os::unix::fs::symlink("x", m.join("l")).unwrap();
-    std::fs::write(m.join("f"), b"").unwrap();
+    std::fs::write(m.join("f"), b"old").unwrap();
+    // The create itself, on a name that is there already.
+    let root = host(&m).open(me()).unwrap();
+    let dir = root.dir("").unwrap();
+    let mode = Mode::from_raw_mode(NEW_FILE_MODE);
+    let create = |name: &str| root.step(&dir, name, write_new(), mode).map(drop);
+    assert_eq!(create("absent"), Ok(()), "control: an absent name is made");
+    assert!(m.join("absent").exists(), "control: an absent name is made");
+    assert_eq!(create("f"), Err(FsError::Io(Errno::EXIST)));
+    assert_eq!(std::fs::read(m.join("f")).unwrap(), b"old");
+    assert_eq!(create("l"), Err(FsError::Io(Errno::EXIST)));
+    assert_eq!(std::fs::read_link(m.join("l")).unwrap(), Path::new("x"));
+    assert!(!m.join("x").exists(), "the link's target was made");
     let st = |p: &str| rustix::fs::lstat(m.join(p).as_path()).unwrap();
     assert_eq!(kind_ok(&st("l"), false), Err(FsError::Escapes));
     assert_eq!(kind_ok(&st("."), false), Err(FsError::NotAFile));
@@ -575,7 +650,9 @@ fn rt_fs_20_a_brokered_write_refuses_a_hard_link_and_leaves_its_other_name_untou
     );
 }
 
-/// The target is re-resolved from the pinned root at run time.
+/// RT-FS-22: the target is re-resolved from the pinned root at run time, so a directory swapped
+/// for a symlink after the checks passed is refused, and the file outside is untouched. Control,
+/// before the swap: the same write, and a delete of a file beside it, run.
 #[test]
 fn rt_fs_22_a_directory_swapped_for_a_symlink_after_prepare_is_refused_at_run() {
     let (m, out) = mount("swap");
@@ -584,6 +661,13 @@ fn rt_fs_22_a_directory_swapped_for_a_symlink_after_prepare_is_refused_at_run() 
     let src = host(&m);
     check_write(&src.open(me()).unwrap(), "d/f", true).unwrap();
     check_delete(&src.open(me()).unwrap(), "d/f").unwrap();
+    // Control: before the swap the same write, and a delete of a file beside it, run.
+    std::fs::write(m.join("d/beside"), b"x").unwrap();
+    let root = src.open(me()).unwrap();
+    write(&root, "d/f", b"new", true).expect("control: the write before the swap");
+    delete(&root, "d/beside").expect("control: the delete before the swap");
+    assert_eq!(std::fs::read(m.join("d/f")).unwrap(), b"new", "control");
+    assert!(!m.join("d/beside").exists(), "control");
     std::fs::rename(m.join("d"), m.join("d-moved")).unwrap();
     std::fs::write(out.join("f"), b"outside f").unwrap();
     std::os::unix::fs::symlink(&out, m.join("d")).unwrap();
@@ -702,6 +786,10 @@ fn rt_fs_18_reads_follow_the_sandbox_identity_not_sallyds() {
     }
 }
 
+/// RT-FS-18: without the search bit of its class on a folder, an identity is refused
+/// `permission` for every name in it, one that is not there included; a listing needs the read
+/// bit too, and the mount root is judged like every folder. Control, first: on the same objects
+/// the owner reads, lists, and is told `not-found` for the missing name.
 #[test]
 fn rt_fs_18_a_directory_must_be_searchable_before_anything_deeper_is_looked_at() {
     let (m, _) = mount("dac-search");
@@ -709,6 +797,12 @@ fn rt_fs_18_a_directory_must_be_searchable_before_anything_deeper_is_looked_at()
     std::fs::write(m.join("x/f"), b"x").unwrap();
     chmod(&m.join("x/f"), 0o644);
     chmod(&m.join("x"), 0o710);
+    // Control: the owner, on the same objects.
+    let as_owner = host(&m).open(me()).unwrap();
+    assert!(read(&as_owner, "x/f", 0, 1).is_ok(), "control: the owner");
+    assert!(list(&as_owner, "x").is_ok(), "control: the owner lists x");
+    let missing = read(&as_owner, "x/missing", 0, 1);
+    assert_eq!(missing, Err(FsError::NotFound), "control: the owner");
     let as_group = host(&m).open(group()).unwrap();
     let as_other = host(&m).open(other()).unwrap();
     assert!(read(&as_group, "x/f", 0, 1).is_ok());
@@ -743,6 +837,10 @@ fn rt_fs_18_a_directory_must_be_searchable_before_anything_deeper_is_looked_at()
     chmod(&m, 0o755);
 }
 
+/// RT-FS-18: a write needs the file's write bit for the identity's class, a create and a delete
+/// the folder's. In a folder that others may search and not write to (0771) both are refused,
+/// though a read there shows that the search passes. Controls: first, the owner creates and
+/// deletes where the group is refused; last, under 0773 others do.
 #[test]
 fn rt_fs_18_writes_creates_and_deletes_need_the_sandboxs_write_bits() {
     let (m, _) = mount("dac-write");
@@ -754,6 +852,11 @@ fn rt_fs_18_writes_creates_and_deletes_need_the_sandboxs_write_bits() {
     }
     chmod(&m.join("ro"), 0o755);
     chmod(&m.join("rw"), 0o775);
+    // Control: the owner creates and deletes where the group is refused below.
+    let as_owner = host(&m).open(me()).unwrap();
+    write(&as_owner, "ro/n", b"x", true).expect("control: the owner creates");
+    delete(&as_owner, "ro/n").expect("control: the owner deletes");
+    assert!(!m.join("ro/n").exists(), "control: the owner deletes");
     let as_group = host(&m).open(group()).unwrap();
     // An existing file: its own write bit (0644 gives the group none).
     assert_eq!(
@@ -800,28 +903,35 @@ fn rt_fs_18_writes_creates_and_deletes_need_the_sandboxs_write_bits() {
         Err(FsError::Permission)
     );
     assert!(!m.join("rw/n").exists());
+    assert_eq!(delete(&as_other, "rw/f"), Err(FsError::Permission));
+    assert!(m.join("rw/f").exists());
+    // 0771: it may search the folder, which a read shows, and still not write to it.
+    chmod(&m.join("rw"), 0o771);
+    assert!(read(&as_other, "rw/f", 0, 1).is_ok(), "0771 is searchable");
+    for (what, got) in [
+        ("create", write(&as_other, "rw/n", b"x", true)),
+        ("delete", delete(&as_other, "rw/f")),
+    ] {
+        assert_eq!(got, Err(FsError::Permission), "0771: {what}");
+    }
+    assert!(!m.join("rw/n").exists() && m.join("rw/f").exists(), "0771");
+    // 0773: the permitted class, with the same create and a delete of what it made.
+    chmod(&m.join("rw"), 0o773);
+    write(&as_other, "rw/n", b"x", true).expect("control: 0773 creates");
+    assert_eq!(std::fs::read(m.join("rw/n")).unwrap(), b"x");
+    delete(&as_other, "rw/n").expect("control: 0773 deletes");
+    assert!(!m.join("rw/n").exists());
 }
 
 /// Security re-review MEDIUM-1: a refused file is never opened for I/O (opening a device with the
-/// broker's groups can already act). The kernel sends no open event for an `O_PATH` fd, so an
-/// `IN_OPEN` watch sees only a real open.
+/// broker's groups can already act), by an [`Opens`] watch.
 #[test]
 fn rt_fs_18_a_refused_file_is_never_opened() {
-    use rustix::fs::inotify::{CreateFlags, WatchFlags, add_watch, init};
     let (m, _) = mount("dac-open");
     std::fs::write(m.join("f"), b"x").unwrap();
     chmod(&m.join("f"), 0o600);
-    #[allow(clippy::disallowed_methods)] // CLOEXEC is passed: the lint's reason does not apply
-    let watch = init(CreateFlags::NONBLOCK | CreateFlags::CLOEXEC).unwrap();
-    add_watch(&watch, m.join("f").as_path(), WatchFlags::OPEN).unwrap();
-    let opened = || {
-        let mut buf = [0u8; 4096];
-        match rustix::io::read(&watch, &mut buf) {
-            Ok(n) => n > 0,
-            Err(Errno::AGAIN) => false,
-            Err(e) => panic!("{e}"),
-        }
-    };
+    let watch = Opens::of(&m.join("f"));
+    let opened = || watch.seen();
     for src in [host(&m), bind(&m)] {
         let as_other = src.open(other()).unwrap();
         assert_eq!(read(&as_other, "f", 0, 1), Err(FsError::Permission));
@@ -877,13 +987,18 @@ impl Drop for Lease {
     }
 }
 
-/// A file another process holds a lease on fails at once (`O_NONBLOCK`) instead of parking
-/// a broker thread, and with it the exec gate on a write, until the lease breaks.
+/// RT-FS-23: a file another process holds a lease on fails at once (`O_NONBLOCK`) instead of
+/// parking a broker thread, and with it the exec gate on a write, until the lease breaks.
+/// Control, before the first lease: a write of the same content and the read both run.
 #[test]
 fn rt_fs_23_a_leased_file_fails_at_once_instead_of_stalling_the_broker() {
     let (m, _) = mount("lease");
     std::fs::write(m.join("f"), b"x").unwrap();
     let root = host(&m).open(me()).unwrap();
+    // Control: with no lease yet, a write of the same content and the read both run.
+    write(&root, "f", b"x", false).expect("control: the write with no lease");
+    let read_back = read(&root, "f", 0, 1).expect("control: the read with no lease");
+    assert_eq!(read_back.bytes, b"x", "control");
     {
         let _held = Lease::take(&m.join("f"));
         assert_eq!(read(&root, "f", 0, 1), Err(FsError::Io(Errno::AGAIN)));
@@ -900,7 +1015,7 @@ fn rt_fs_23_a_leased_file_fails_at_once_instead_of_stalling_the_broker() {
         b"x",
         "truncated anyway"
     );
-    // The control: with no lease the same read runs.
+    // And again once the lease is gone.
     assert_eq!(read(&root, "f", 0, 1).unwrap().bytes, b"x");
 }
 

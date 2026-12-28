@@ -3,7 +3,7 @@
 //! a sandbox may call. `scripts/gen_seccomp.py` derives them from containers-common's default
 //! profile; the tests here check the properties independently of the generator. The container
 //! red-team tests are RT-NET-12 (socket families), RT-NET-14 (socket options), RT-FS-17
-//! (namespaces) and RT-FS-24 (one call per removed class, in every role).
+//! (namespaces) and RT-FS-24 (seven of the removed calls, in every role).
 
 use std::io::Write as _;
 use std::os::fd::AsFd;

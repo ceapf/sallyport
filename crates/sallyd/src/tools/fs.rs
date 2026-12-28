@@ -7,7 +7,7 @@
 //!   compared with the launch pin (`dev:ino`), on every call; a mismatch is `mount-changed`
 //!   (RT-FS-25). Resolution adds `RESOLVE_NO_XDEV`: a file system mounted inside the folder on
 //!   the host refuses the launch (`mount-beneath`, RT-FS-16), and one mounted there after the
-//!   launch is not reached by the tools either.
+//!   launch is not reached by the tools either (RT-FS-16 too).
 //! - `rw` and `staged`: the workspace's own view, through `/proc/<init>/root` of the container's
 //!   init (a `/proc/<pid>` directory fd taken at launch, so a dead or reused pid fails the open
 //!   and nothing resolves on the host root). The guest root of an `rw` mount must show the pin;
@@ -51,10 +51,10 @@ use crate::sandbox::{DiskFloor, UserIds, disk};
 
 /// `OVERLAYFS_SUPER_MAGIC` (`linux/magic.h`).
 const OVERLAYFS_MAGIC: i64 = 0x794c_7630;
-/// Most entries one `fs_list` returns.
+/// Most entries one `fs_list` returns (RT-FS-23).
 pub const MAX_ENTRIES: usize = 1000;
 /// Most directory entries one `fs_list` reads, listed or not (`.` and `..` included).
-/// Ten times [`MAX_ENTRIES`].
+/// Ten times [`MAX_ENTRIES`] (RT-FS-23).
 pub const MAX_SCANNED: usize = 10_000;
 /// Mode a new file is created with (the broker's umask may narrow it).
 pub const NEW_FILE_MODE: u32 = 0o644;
