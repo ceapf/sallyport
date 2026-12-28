@@ -57,18 +57,26 @@ fn dns(h: &str) -> ServerName<'static> {
 }
 
 #[test]
-fn validity_starts_at_the_second_and_ends_after_timeout_plus_five_minutes() {
+fn validity_starts_a_minute_before_the_second_and_ends_after_timeout_plus_five_minutes() {
     let v = Validity::for_session(at(T0, 999_999_999), Duration::from_secs(7200)).unwrap();
-    assert_eq!(v.not_before, 1_800_000_000);
+    assert_eq!(v.not_before, 1_799_999_940);
     assert_eq!(v.not_after, 1_800_000_000 + 7200 + 300);
     assert_eq!(GRACE, Duration::from_secs(300));
+    assert_eq!(BACKDATE, Duration::from_secs(60));
 }
 
 #[test]
-fn validity_refuses_a_clock_before_the_epoch_and_an_end_that_does_not_fit() {
+fn validity_refuses_a_clock_too_near_the_epoch_and_an_end_that_does_not_fit() {
     let before = UNIX_EPOCH - Duration::from_secs(1);
     assert_eq!(
         Validity::for_session(before, Duration::from_secs(60)),
+        Err(CaError::Validity)
+    );
+    // No start before the epoch: the first second a session may start at, and the last it may not.
+    let first = Validity::for_session(at(60, 0), Duration::from_secs(60)).unwrap();
+    assert_eq!((first.not_before, first.not_after), (0, 60 + 60 + 300));
+    assert_eq!(
+        Validity::for_session(at(59, 999_999_999), Duration::from_secs(60)),
         Err(CaError::Validity)
     );
     assert_eq!(
@@ -78,6 +86,12 @@ fn validity_refuses_a_clock_before_the_epoch_and_an_end_that_does_not_fit() {
     let huge = Duration::from_secs(u64::try_from(i64::MAX).unwrap());
     assert_eq!(
         Validity::for_session(at(T0, 0), huge),
+        Err(CaError::Validity)
+    );
+    // The span alone still fits here; its sum with the start does not.
+    let most = Duration::from_secs(u64::try_from(i64::MAX).unwrap() - 300);
+    assert_eq!(
+        Validity::for_session(at(T0, 0), most),
         Err(CaError::Validity)
     );
     let past_x509 = Validity {
@@ -185,7 +199,7 @@ fn the_ca_carries_exactly_the_documented_parameters() {
             format!("ip:{:?}", [0u8; 32]),
         ]
     );
-    assert_eq!(ca.validity().not_before.timestamp(), 1_800_000_000);
+    assert_eq!(ca.validity().not_before.timestamp(), 1_799_999_940);
     assert_eq!(ca.validity().not_after.timestamp(), 1_800_007_500);
     assert_eq!(tls.validity, validity());
     let pk = ca.public_key();
@@ -239,7 +253,7 @@ fn each_leaf_names_one_host_and_is_no_ca() {
             e.parsed_extension(),
             x509_parser::extensions::ParsedExtension::AuthorityKeyIdentifier(_)
         )));
-        assert_eq!(c.validity().not_before.timestamp(), 1_800_000_000);
+        assert_eq!(c.validity().not_before.timestamp(), 1_799_999_940);
         assert_eq!(c.validity().not_after.timestamp(), 1_800_007_500);
         let key = KeyPair::try_from(leaf.key.expose().as_slice()).unwrap();
         assert_eq!(
@@ -268,6 +282,29 @@ fn a_stock_verifier_accepts_each_leaf_for_its_own_host_only() {
         assert!(verifies(&v, chain, dns(&leaf.host)), "{}", leaf.host);
         assert!(!verifies(&v, chain, dns("evil.test")));
     }
+}
+
+/// A clock set back by up to a minute after the session's start leaves its leaves valid; one
+/// second more and they are not valid yet (#603). This says nothing of the CA's own dates: a
+/// webpki trust anchor keeps none. Clients that check a root's dates too depend on the CA's start,
+/// which only the parsed value in `the_ca_carries_exactly_the_documented_parameters` holds.
+#[test]
+fn a_leaf_is_valid_a_minute_before_the_sessions_start_and_no_earlier() {
+    let tls = SessionTls::mint(&hosts(&["mock.test"]), validity()).unwrap();
+    let v = verifier(&tls.ca);
+    let verify = |secs| {
+        let now = UnixTime::since_unix_epoch(Duration::from_secs(secs));
+        v.verify_server_cert(&tls.leaves[0].cert, &[], &dns("mock.test"), &[], now)
+    };
+    verify(1_799_999_940).unwrap();
+    let early = verify(1_799_999_939).unwrap_err();
+    assert!(
+        matches!(
+            early,
+            rustls::Error::InvalidCertificate(rustls::CertificateError::NotValidYetContext { .. })
+        ),
+        "{early:?}"
+    );
 }
 
 /// Rogue leaves signed by a CA built from the production parameters with a test key:

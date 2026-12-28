@@ -564,7 +564,7 @@ pub struct SessionEgress {
     pub crash: CrashReporter,
     /// Whether the session gets a session CA ([`ca::wanted`]).
     pub ca: bool,
-    /// `runtime.timeout`: the CA is valid this long plus [`ca::GRACE`].
+    /// `runtime.timeout`: the CA is valid until this long plus [`ca::GRACE`] after the launch.
     pub timeout: Duration,
     /// The secret grants: names, hosts, headers and formats, no value.
     pub grants: Vec<Spec>,

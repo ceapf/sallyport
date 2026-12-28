@@ -9,8 +9,8 @@
 //! CA: ECDSA P-256; `basicConstraints` CA:true, pathlen 0; `keyUsage` keyCertSign only; EKU
 //! serverAuth; critical `nameConstraints` permitting `dNSName` = each grant host, excluding
 //! `dNSName` `.<host>` (its subdomains; omitted where another grant host lies beneath it) and every
-//! IPv4 and IPv6 address. Validity: from now, rounded down to the second, to now +
-//! `runtime.timeout` + [`GRACE`]. Leaves: one SAN (the host), EKU serverAuth, `keyUsage`
+//! IPv4 and IPv6 address. Validity: from [`BACKDATE`] before now, rounded down to the second, to
+//! now + `runtime.timeout` + [`GRACE`]. Leaves: one SAN (the host), EKU serverAuth, `keyUsage`
 //! digitalSignature, not a CA, the CA's validity.
 
 use std::io::{self, Write};
@@ -31,6 +31,12 @@ use time::OffsetDateTime;
 
 /// Validity past the session's `runtime.timeout` (decision 3: "the session plus 5 minutes").
 pub const GRACE: Duration = Duration::from_secs(5 * 60);
+
+/// How long before the session's start its certificates begin, so that a host clock set back
+/// shortly after the start does not make them "not valid yet" (#603). A chosen margin, not a
+/// measured bound: how far a clock can step back is not known. After a larger step a client
+/// refuses them until the clock has caught up, and no request and no credential is sent.
+pub const BACKDATE: Duration = Duration::from_secs(60);
 
 /// Common name of the session CA.
 pub const CA_NAME: &str = "Sallyport session CA";
@@ -54,7 +60,8 @@ pub enum CaError {
     /// No grant host to constrain the CA to.
     #[error("session CA: no grant host")]
     NoHosts,
-    /// The clock is before 1970 or the validity end is out of range.
+    /// The clock is less than [`BACKDATE`] past the start of 1970, or the validity end is out of
+    /// range.
     #[error("session CA: validity out of range")]
     Validity,
     /// Certificate generation failed.
@@ -74,9 +81,9 @@ impl From<rcgen::Error> for CaError {
 /// The validity of the session CA and its leaves, in whole seconds since the epoch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Validity {
-    /// Start: `now`, rounded down to the second.
+    /// Start: `now`, rounded down to the second, less [`BACKDATE`].
     pub not_before: i64,
-    /// End: start + `timeout` + [`GRACE`].
+    /// End: `now`, rounded down to the second, + `timeout` + [`GRACE`].
     pub not_after: i64,
 }
 
@@ -84,15 +91,17 @@ impl Validity {
     /// The validity of a session that starts at `now` and may run for `timeout`.
     ///
     /// # Errors
-    /// [`CaError::Validity`] for a clock before the epoch or an end past what fits.
+    /// [`CaError::Validity`] for a clock less than [`BACKDATE`] past the epoch or an end past what
+    /// fits.
     pub fn for_session(now: SystemTime, timeout: Duration) -> Result<Self, CaError> {
+        let seconds = |d: Duration| i64::try_from(d.as_secs()).map_err(|_| CaError::Validity);
         let start = now
             .duration_since(UNIX_EPOCH)
             .map_err(|_| CaError::Validity)?;
-        let not_before = i64::try_from(start.as_secs()).map_err(|_| CaError::Validity)?;
-        let span = timeout.checked_add(GRACE).ok_or(CaError::Validity)?;
-        let span = i64::try_from(span.as_secs()).map_err(|_| CaError::Validity)?;
-        let not_after = not_before.checked_add(span).ok_or(CaError::Validity)?;
+        // Unsigned: a start before the epoch is refused, not a negative number of seconds.
+        let not_before = seconds(start.checked_sub(BACKDATE).ok_or(CaError::Validity)?)?;
+        let span = seconds(timeout.checked_add(GRACE).ok_or(CaError::Validity)?)?;
+        let not_after = seconds(start)?.checked_add(span).ok_or(CaError::Validity)?;
         Ok(Self {
             not_before,
             not_after,

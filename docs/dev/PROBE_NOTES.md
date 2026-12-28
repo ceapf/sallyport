@@ -712,6 +712,12 @@ storage read first, state re-checked before and after each call), unless it says
 - `openssl verify` loads the default store too unless given `-no-CApath -no-CAstore`; IP names
   need `-verify_ip`, not `-verify_hostname`. Python `ssl.create_default_context(cafile=…)` loads
   that file only (no system roots); `server_hostname` takes an IP address.
+- The host's wall clock can go back while a session runs. Seen on WSL2 under load (28 Dec 2026): a
+  client refused a leaf as not valid yet, its clock 1 s before the start of the certificate that
+  had just been made; that day a minute measured by the wall clock was about 4 s off the uptime,
+  and journald wrote "Time jumped backwards" several times. The largest step was not measured. So
+  the certificates start 60 s before the session (`egress::ca::BACKDATE`, #603), and a test that
+  measures a time reads the uptime or a monotonic clock, not the date.
 - Searching a container for key material: libcrypto and OpenSSL's `loader_attic.so` contain the
   bare string `PRIVATE KEY`; match the armor `PRIVATE KEY-----` instead.
 
