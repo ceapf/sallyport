@@ -1732,8 +1732,8 @@ ended or its stop has failed.
 A failed `session.start` append binds nothing, writes a best-effort `session.stop`
 (`start-failed`: the entry may have reached the log) and stops the workspace. Any failure after it
 ends the session with reason `start-failed`. Every `session.start` gets one `session.stop`, never
-two; one that the log refuses is an oplog line and is not tried again (not covered, #608). Every
-workspace the registry received gets exactly one `session.closed` once its stop is confirmed,
+two; one that the log refuses is not tried again (not covered, #608), and is an oplog line unless
+the start's own entry was refused before it, which is one. Every workspace the registry received gets exactly one `session.closed` once its stop is confirmed,
 including one whose session never started (`start-failed`, or what ended its start).
 
 **What ends a start.** A start looks for a reason to end (`session/cause.rs`) before anything is

@@ -727,8 +727,10 @@ impl Events {
     }
 }
 
-/// The events of `all` on the end of a session and its containers, a container's with its role.
-#[allow(dead_code)] // Only the tests of a harness's end and of its output read them.
+/// The `harness.exit`, `infer.unload`, `session.stop`, `sandbox.stop` and `session.closed` of
+/// `all`, a `sandbox.stop` with its container's role. Nothing else of an end, such as a failed
+/// stop's entry.
+#[allow(dead_code)] // Only the tests of a harness's and an instance's end read them.
 pub fn ends(all: &[(String, serde_json::Value)]) -> Vec<String> {
     let kept = [
         HARNESS_EXIT_EVENT,

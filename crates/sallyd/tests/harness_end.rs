@@ -73,15 +73,24 @@ fn entries(x: &Lx, from: usize, event: &str) -> Vec<Value> {
 }
 
 /// Polls `done` every 50 ms until it holds; fails the test naming `what` after [`BOUND`].
-async fn until(x: &Lx, what: &str, mut done: impl FnMut() -> bool) {
-    let end = Instant::now() + BOUND;
-    while !done() {
+async fn until(x: &Lx, what: &str, done: impl FnMut() -> bool) {
+    until_within(x, what, BOUND, done).await;
+}
+
+/// [`until`] with a bound of its own: a look that ends after it does not count.
+async fn until_within(x: &Lx, what: &str, bound: Duration, mut done: impl FnMut() -> bool) {
+    let end = Instant::now() + bound;
+    loop {
+        let found = done();
         x.assert_no_crash();
         assert!(
             Instant::now() < end,
-            "{what}: not within {BOUND:?}: {:#?}",
+            "{what}: not within {bound:?}: {:#?}",
             x.events.all()
         );
+        if found {
+            return;
+        }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
@@ -341,11 +350,10 @@ fn rt_aud_03_a_stop_ends_its_containers_while_the_log_holds_up_the_harness_exit(
             exists(&harness) && exists(&s.container),
             "control: both run"
         );
-        let gone = until(&x, "both containers' end", || {
+        until_within(&x, "both containers' end", Duration::from_secs(30), || {
             !exists(&harness) && !exists(&s.container)
-        });
-        let gone = tokio::time::timeout(Duration::from_secs(30), gone).await;
-        assert!(gone.is_ok(), "both containers' end: not within 30 s");
+        })
+        .await;
         assert_eq!(ends(&x.events.all()[from..]), Vec::<String>::new());
         assert!(!stopping.is_finished(), "answered before the last entry");
         drop(held);

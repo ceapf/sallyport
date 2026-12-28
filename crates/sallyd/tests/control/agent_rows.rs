@@ -500,8 +500,8 @@ fn assert_withdrawn(run: &Run, prompt: &Value, reason: &str) {
 
 /// RT-AG-15 through the shipped harness: its command waits for a person as the session is stopped.
 /// The prompt is withdrawn before `session.stop`, the command never runs, and no entry of a tool,
-/// of an approval or of the agent socket follows, none whose actor is the harness and none of its
-/// model. Controls: in-test, first, the same command approved: its file is there; and the same
+/// of an approval or of the agent socket follows, none whose actor is the harness and no `llm.`
+/// entry. Controls: in-test, first, the same command approved: its file is there; and the same
 /// search finds both kinds before `session.stop`.
 #[test]
 #[ignore = "image job only (make images first): runs on target/images/images.lock"]

@@ -1039,11 +1039,11 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// An asker is told that its entry is written only once the head is on the disk too: with the
-    /// line there and no head, the append is an error and the asker can still leave. Control:
+    /// An asker is not told that its entry is written while the head cannot be: with the line
+    /// there and no new head, the append is an error and the asker can still leave. Control:
     /// in-test, first, with nothing in the way the append succeeds and it is too late to leave.
     #[test]
-    fn an_entry_counts_as_written_only_once_its_head_is() {
+    fn an_entry_does_not_count_as_written_while_its_head_cannot_be() {
         for blocked in [false, true] {
             let tag = format!("sally-head-{blocked}-{}", std::process::id());
             let dir = std::env::temp_dir().join(tag);

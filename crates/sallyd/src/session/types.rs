@@ -8,7 +8,7 @@ use crate::sandbox::SessionId;
 pub(crate) const ID_BYTES: usize = 8;
 
 /// Why a session ended: the `reason` of its `session.stop` entry. Every `session.start` gets
-/// exactly one `session.stop`, with one of these.
+/// one `session.stop`, never two, with one of these.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StopReason {
     /// A client asked (`sessions.stop`).

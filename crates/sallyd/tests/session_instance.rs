@@ -13,8 +13,8 @@ use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use sallyd::sandbox::{
-    AuditSink, CLEANUP_TRIES, CleanupSchedule, ImageRef, LaunchError, RoleRunning, Sweep,
-    UNLOAD_EVENT,
+    AuditSink, CLEANUP_TRIES, CleanupSchedule, HARNESS_EXIT_EVENT, ImageRef, LaunchError,
+    RoleRunning, Sweep, UNLOAD_EVENT,
 };
 use sallyd::session::{
     AGENT_SOCK, AttachRefusal, Registry, SessionInfo, SessionState, StopOutcome, StopReason,
@@ -179,22 +179,11 @@ async fn with_instance(x: &Lx, reg: &Arc<Registry>, extra: &str) -> (SessionInfo
     (s, name)
 }
 
-/// The end of a session and its containers in `all`, each entry as its event, with a container
-/// entry's role.
-fn ends(all: &[(String, Value)]) -> Vec<String> {
-    let kept = [
-        UNLOAD_EVENT,
-        "session.stop",
-        "sandbox.stop",
-        "session.closed",
-    ];
-    all.iter()
-        .filter(|(e, _)| kept.contains(&e.as_str()))
-        .map(|(e, a)| match (e.as_str(), a["role"].as_str()) {
-            ("sandbox.stop", Some(role)) => format!("{e} {role}"),
-            _ => e.clone(),
-        })
-        .collect()
+/// [`ends`] without a harness's own end, which `harness_end.rs` tests.
+fn ends_but_the_harnesss(all: &[(String, Value)]) -> Vec<String> {
+    let mut found = ends(all);
+    found.retain(|e| e != HARNESS_EXIT_EVENT);
+    found
 }
 
 /// The order of a session's end: the engine's end, the seal, the instance, the workspace, the
@@ -212,7 +201,7 @@ const ORDER: [&str; 5] = [
 #[track_caller]
 fn assert_ended_in_order(x: &Lx, reason: &str) {
     let all = x.events.all();
-    assert_eq!(ends(&all), ORDER, "{all:#?}");
+    assert_eq!(ends_but_the_harnesss(&all), ORDER, "{all:#?}");
     assert_eq!(all.last().unwrap().0, "session.closed", "{all:#?}");
     assert_eq!(x.events.args("session.stop").unwrap()["reason"], reason);
     assert_eq!(x.events.args(UNLOAD_EVENT).unwrap()["reason"], "stopped");
@@ -530,7 +519,7 @@ fn rt_aud_03_an_engines_end_refused_before_the_seal_is_written_before_session_cl
         drop(held);
         assert_eq!(stopping.await.unwrap(), Some(StopOutcome::Stopped));
         let all = x.events.all();
-        let ends = ends(&all);
+        let ends = ends_but_the_harnesss(&all);
         assert_eq!(ends.first().unwrap(), "session.stop", "{all:#?}");
         assert_eq!(ends.last().unwrap(), "session.closed", "{all:#?}");
         assert_eq!(all.last().unwrap().0, "session.closed", "{all:#?}");
@@ -557,7 +546,7 @@ fn rt_aud_03_an_engines_end_that_cannot_be_written_never_follows_session_closed(
         // Past the first tries of a stop the launcher would make for a handle still owned.
         tokio::time::sleep(Duration::from_secs(5)).await;
         let all = x.events.all();
-        assert_eq!(ends(&all), ORDER[1..], "{all:#?}");
+        assert_eq!(ends_but_the_harnesss(&all), ORDER[1..], "{all:#?}");
         assert_eq!(all.last().unwrap().0, "session.closed", "{all:#?}");
         assert!(not_written(&x, UNLOAD_EVENT), "the oplog names it");
         let log = x.oplog_text();
@@ -590,7 +579,7 @@ fn rt_aud_03_an_instances_stop_entry_given_up_is_named_in_the_oplog() {
         .await;
         let all = x.events.all();
         let kept = [ORDER[0], ORDER[1], ORDER[3], ORDER[4]];
-        assert_eq!(ends(&all), kept, "{all:#?}");
+        assert_eq!(ends_but_the_harnesss(&all), kept, "{all:#?}");
     });
 }
 
@@ -641,7 +630,7 @@ fn rt_ag_08b_an_instance_that_cannot_be_removed_does_not_hold_the_workspaces_sto
         .await;
         assert!(!exists(&name));
         let all = x.events.all();
-        assert_eq!(ends(&all), ORDER, "{all:#?}");
+        assert_eq!(ends_but_the_harnesss(&all), ORDER, "{all:#?}");
         assert_eq!(count(&x, "sandbox.stop_failed"), 1, "{all:#?}");
         let stopped = reg.stop(&other.id, StopReason::Request).await;
         assert_eq!(stopped, Some(StopOutcome::Stopped));
@@ -697,7 +686,7 @@ fn rt_aud_03_an_instances_refused_stop_failed_is_written_at_a_later_round() {
         })
         .await;
         let all = x.events.all();
-        assert_eq!(ends(&all), ORDER, "{all:#?}");
+        assert_eq!(ends_but_the_harnesss(&all), ORDER, "{all:#?}");
         assert_eq!(count(&x, "sandbox.stop_failed"), 1, "{all:#?}");
     });
 }
@@ -1417,7 +1406,7 @@ fn rt_ag_08b_a_session_stops_its_harness_then_its_instance_then_its_workspace() 
         let stopped = reg.stop(&s.id, StopReason::Request).await;
         assert_eq!(stopped, Some(StopOutcome::Stopped));
         let all = x.events.all();
-        assert_eq!(ends(&all), ORDER_OF_THREE, "{all:#?}");
+        assert_eq!(ends_but_the_harnesss(&all), ORDER_OF_THREE, "{all:#?}");
         assert_eq!(all.last().unwrap().0, "session.closed", "{all:#?}");
         for name in [&harness, &instance, &s.container] {
             assert!(!exists(name), "{name} is left");
@@ -1469,7 +1458,7 @@ fn rt_ag_08b_a_harness_whose_removal_hangs_holds_back_neither_of_the_others() {
         std::fs::remove_file(dir.join("hang")).unwrap();
         assert_eq!(stopping.await.unwrap(), Some(StopOutcome::Stopped));
         let all = x.events.all();
-        assert_eq!(ends(&all), ORDER_OF_THREE, "{all:#?}");
+        assert_eq!(ends_but_the_harnesss(&all), ORDER_OF_THREE, "{all:#?}");
         assert_eq!(all.last().unwrap().0, "session.closed", "{all:#?}");
         assert!(!exists(&name));
     });
@@ -1525,7 +1514,7 @@ fn rt_aud_03_a_session_is_closed_only_once_its_harness_and_its_instance_are_gone
         })
         .await;
         let all = x.events.all();
-        assert_eq!(ends(&all), ORDER_OF_THREE, "{all:#?}");
+        assert_eq!(ends_but_the_harnesss(&all), ORDER_OF_THREE, "{all:#?}");
         assert_eq!(all.last().unwrap().0, "session.closed", "{all:#?}");
         let failed = all.iter().filter(|(e, _)| e == "sandbox.stop_failed");
         let mut roles: Vec<_> = failed.map(|(_, a)| a["role"].clone()).collect();
@@ -1719,7 +1708,7 @@ fn an_engine_that_ends_by_itself_leaves_its_session_the_slot_until_the_stop() {
         let stopped = reg.stop(&s.id, StopReason::Request).await;
         assert_eq!(stopped, Some(StopOutcome::Stopped));
         let all = x.events.all();
-        assert_eq!(ends(&all), ORDER, "{all:#?}");
+        assert_eq!(ends_but_the_harnesss(&all), ORDER, "{all:#?}");
         let reason = x.events.args(UNLOAD_EVENT).unwrap()["reason"].clone();
         assert!(
             [json!("exited"), json!("killed")].contains(&reason),
