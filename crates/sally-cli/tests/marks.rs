@@ -79,10 +79,11 @@ fn rows_after_the_question(screen: &str) -> (Vec<&str>, Vec<&str>) {
     after.lines().partition(|l| l.starts_with("  | "))
 }
 
-/// On a terminal of 40 columns each row of the text has the mark, and what is typed after the
-/// `yes` goes nowhere.
+/// RT-CLI-01: on a terminal of 40 columns each row of the text has the mark, and what is typed
+/// after the `yes` goes nowhere. Control: `what_a_sandbox_prints_elsewhere_is_written_as_it_came`,
+/// where the same text has none.
 #[test]
-fn what_a_sandbox_prints_on_a_terminal_is_marked_on_every_row() {
+fn rt_cli_01_what_a_sandbox_prints_on_a_terminal_is_marked_on_every_row() {
     let h = Home::new("marks");
     let m = h.write("m.yaml", MANIFEST);
     for (tag, args) in ["marks-a", "marks-c"]
@@ -112,10 +113,10 @@ fn what_a_sandbox_prints_on_a_terminal_is_marked_on_every_row() {
     }
 }
 
-/// The same for standard error when it is the terminal too: beside `sally`'s own lines there, no
-/// row of the text is without the mark.
+/// RT-CLI-01, the same for standard error when it is the terminal too: beside `sally`'s own lines
+/// there, no row of the text is without the mark.
 #[test]
-fn what_a_sandbox_prints_on_standard_error_is_marked_on_a_terminal() {
+fn rt_cli_01_what_a_sandbox_prints_on_standard_error_is_marked_on_a_terminal() {
     let h = Home::new("marks-err");
     let m = h.write("m.yaml", MANIFEST);
     for (tag, args) in ["marks-ea", "marks-ec"]

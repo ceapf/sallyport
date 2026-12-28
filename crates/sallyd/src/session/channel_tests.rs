@@ -151,9 +151,10 @@ async fn a_failed_taking_is_the_starts_to_tell() {
     assert!(r.sink.0.lock().unwrap().is_empty());
 }
 
-/// Another uid's connection is refused with an entry, written before the start hears of it.
+/// RT-AG-19, a harness's `out.sock`: another uid's connection is refused with an entry, written
+/// before the start hears of it.
 #[tokio::test]
-async fn another_uid_is_audited() {
+async fn rt_ag_19_another_uid_is_audited() {
     let r = rig("uid", me().wrapping_add(1));
     let _c = says(&r.path, b"1").await;
     let e = r.taking.taken().await.unwrap().unwrap_err();
