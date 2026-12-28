@@ -712,12 +712,18 @@ const PREPARE_PANICS: &str = "prepare-panics";
 
 /// RT-AG-15 (a panic is a `session.crash`): a call whose preparation panics inside the production
 /// handler (`Gated`) is reported as a crash of `agent.call` within 5 s, which ends a real
-/// session, and gets no reply: it is never answered as an ordinary refusal.
+/// session, and gets no reply: it is never answered as an ordinary refusal. Control: in-test,
+/// first, a call with an unknown tool on the same connection gets its reply and its `tool.deny`.
 #[tokio::test]
 async fn a_call_whose_preparation_panics_is_a_crash_with_no_reply() {
     let mut f = fx(Duration::from_secs(30), 5);
     let mut c = open(&f);
-    c.send(&call(1, PREPARE_PANICS, json!({}))).await;
+    c.send(&call(1, "nope", json!({}))).await;
+    assert_eq!(text(&c.recv().await), "denied: unknown-tool", "control");
+    let before = f.sink.events();
+    let denied = before.iter().filter(|e| *e == "tool.deny").count();
+    assert_eq!(denied, 1, "control: {before:?}");
+    c.send(&call(2, PREPARE_PANICS, json!({}))).await;
     let crash = tokio::time::timeout(Duration::from_secs(5), f.crashes.recv())
         .await
         .expect("a crash report within 5 s")
@@ -732,7 +738,9 @@ async fn a_call_whose_preparation_panics_is_a_crash_with_no_reply() {
     let late = tokio::time::timeout(Duration::from_millis(500), c.r.read_line(&mut line)).await;
     assert!(late.is_err(), "the panicked call was answered: {line}");
     assert!(
-        !f.sink.events().iter().any(|e| e == "tool.deny"),
+        !f.sink.events()[before.len()..]
+            .iter()
+            .any(|e| e == "tool.deny"),
         "{:?}",
         f.sink.events()
     );
