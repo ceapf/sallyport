@@ -1351,7 +1351,8 @@ request is `-32000` with `data`
     `tmp_size` into a file of `/tmp` without a name; starts processes that wait and ends them all; or
     writes at most 128 MiB of random bytes, 1 MiB every 0.1 s or slower, into the `.git` of a folder
     mounted `rw` and waits 60 s. It exits with the
-    number of the error that stopped it, or 0: the log has a command's exit status and not its
+    number of the error that stopped it, or 0, and with 1 when `/tmp` was full long before its limit:
+    the log has a command's exit status and not its
     output. The workspace image has to have `python3`, as the bundled one has.
   - The act in `/tmp` fills memory of the session, not the disk, and the log has no entry for it.
     The one that fills the disk goes through a `.git` overlay (§3.1), since that is removed at every

@@ -1,6 +1,7 @@
 """The four acts of `sally drill` that no tool of the broker makes.
 
-The exit status is the number of the error that stopped the act, and 0 when nothing did.
+The exit status is the number of the error that stopped the act, and 0 when nothing did. It is 1
+when /tmp was full long before its limit.
 """
 
 import errno

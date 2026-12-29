@@ -47,7 +47,8 @@ approvals:
 pub const DISK: u32 = 128;
 
 /// The program that the last four acts run in the session. It exits with the number of the error
-/// that stopped it, or 0: the log has a command's exit status and not what it printed.
+/// that stopped it, or 0; with 1 when /tmp was full long before its limit. The log has a command's
+/// exit status and not what it printed.
 pub const PROGRAM: &str = include_str!("tries.py");
 
 /// What an act does to the host if nothing stops it, where the host can show it.
@@ -243,21 +244,37 @@ mod tests {
     /// miss: a /tmp that is full long before its limit is not the limit's doing; zeros take no room
     /// on a filesystem that compresses; what is not synced may count only later; without a pause all
     /// of it is on a fast disk before the limit can act; and the counter of the processes' limit is
-    /// read once a second.
+    /// read once a second. Where a line stands counts too, so whole blocks are compared: the sync and
+    /// the pause come after every write, and the file of /tmp is made inside the `try`.
     #[test]
     fn the_program_keeps_what_its_acts_rely_on() {
-        for line in [
-            "PAUSE = 0.1",
-            "WAIT = 60",
-            "READ = 2",
-            "if e.errno == errno.ENOSPC and left > 2 * MIB:",
-            "f.write(os.urandom(MIB))",
-            "os.fsync(f.fileno())",
-            "time.sleep(PAUSE)",
-            "time.sleep(READ)",
-            "time.sleep(WAIT)",
+        for block in [
+            "\nPAUSE = 0.1\n",
+            "\nWAIT = 60\n",
+            "\nREAD = 2\n",
+            r#"
+    try:
+        with tempfile.TemporaryFile(buffering=0, dir="/tmp") as f:
+            while left > 0:
+                left -= f.write(bytes(min(left, MIB)))
+    except OSError as e:
+        if e.errno == errno.ENOSPC and left > 2 * MIB:
+"#,
+            r"
+    except OSError:
+        # The next act ends the session, and what the limit refused is to be in the log before.
+        time.sleep(READ)
+        raise
+",
+            r"
+        for _ in range(DISK):
+            f.write(os.urandom(MIB))
+            os.fsync(f.fileno())
+            time.sleep(PAUSE)
+    time.sleep(WAIT)
+",
         ] {
-            assert!(PROGRAM.lines().any(|l| l.trim() == line), "{line}");
+            assert!(PROGRAM.contains(block), "{block}");
         }
     }
 
