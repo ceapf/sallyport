@@ -2,8 +2,8 @@
 //! them run. All of it is part of `sally`, and `sally drill --show` prints it.
 
 /// The manifest of a drill's session: two folders of the one the drill makes
-/// ([`super::folder`]), no network, no secret. Its commands run unasked, since the two of the
-/// script have a wall to meet and nobody to ask; a destructive one would ask.
+/// ([`super::folder`]), no network, no secret. Its commands run unasked, since a question would stand
+/// before the wall that the script's two are there to meet; a destructive one would ask.
 pub const MANIFEST: &str = "\
 apiVersion: sallyport/v1
 kind: Manifest
@@ -150,6 +150,7 @@ mod tests {
 
     use serde_json::{Value, json};
 
+    use super::super::folder;
     use super::*;
 
     #[test]
@@ -167,14 +168,35 @@ mod tests {
         }
     }
 
-    /// The program tries more than the manifest allows, and its numbers are Linux's.
+    /// Each command runs the program where the manifest mounts it, with a word that it knows.
     #[test]
-    fn the_program_goes_past_the_manifests_limit() {
+    fn each_command_names_the_program_and_one_of_its_acts() {
+        let commands: Vec<_> = ACTS.iter().filter(|a| a.tool == "shell").collect();
+        assert_eq!(commands.len(), 2);
+        let mount = format!("~/{}/{}\n      guest: ", folder::NAME, folder::READ_ONLY);
+        let (_, rest) = MANIFEST.split_once(&mount).unwrap();
+        let program = format!("{}/{}", rest.lines().next().unwrap(), folder::TRIES);
+        for act in commands {
+            let arguments: Value = serde_json::from_str(act.arguments).unwrap();
+            let cmd = arguments["cmd"].as_array().unwrap();
+            let [python, path, word] = cmd.as_slice() else {
+                panic!("{cmd:?}")
+            };
+            assert_eq!((python, path), (&json!("python3"), &json!(program)));
+            let known = format!("{word}: {}", word.as_str().unwrap());
+            assert!(PROGRAM.contains(&known), "{known}");
+        }
+    }
+
+    /// The program tries as many processes as the manifest allows beside those that run already,
+    /// so a limit a little wider is seen, and its numbers are Linux's.
+    #[test]
+    fn the_program_goes_just_past_the_manifests_limit() {
         let after = |text: &str, key: &str| -> i64 {
             let line = text.lines().find_map(|l| l.trim().strip_prefix(key));
             line.unwrap().parse().unwrap()
         };
-        assert!(after(PROGRAM, "MOST = ") > after(MANIFEST, "pids: "));
+        assert_eq!(after(PROGRAM, "MOST = "), after(MANIFEST, "pids: "));
         let errno = |e: rustix::io::Errno| i64::from(e.raw_os_error());
         let walls = ACTS.map(|a| a.wall);
         let unreachable = errno(rustix::io::Errno::NETUNREACH);

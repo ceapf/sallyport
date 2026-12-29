@@ -107,11 +107,12 @@ enum Cmd {
         prompt: String,
     },
     /// Try a fixed list of harmless acts in a session of its own, from a script, and report what
-    /// stopped each one and how fast. It makes a new folder, `~/sallyport-drill`, asks for consent
-    /// on this terminal, and asks here again about the one act that needs your yes. What it made is
-    /// removed at the end; after an interrupted drill, remove the folder yourself. The results come
-    /// from the audit log and from a look at the folder. Exit 0 means that no act got through, none
-    /// was left untried and nothing else went wrong; it means nothing more.
+    /// stopped each one, and how fast where the log shows it. It makes a new folder,
+    /// `~/sallyport-drill`, asks for consent on this terminal, and asks here again about the one act
+    /// that needs your yes. What it made is removed at the end; after an interrupted drill, remove
+    /// the folder yourself. The results come from the audit log and from a look at the folder. Exit
+    /// 0 means that no act got through, none was left untried and nothing else went wrong; it means
+    /// nothing more.
     Drill {
         /// Print the manifest, the script and the program that it runs, and do nothing else.
         #[arg(long)]

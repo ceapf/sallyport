@@ -1309,15 +1309,17 @@ request is `-32000` with `data`
     for the datagram by the exit status ENETUNREACH, and for the processes by EAGAIN with a
     `session.resource_limit` entry `pids-max`: `sallyd` may write that one only when the session
     stops, so this act is the last. A call that is not among the log's newest 1000 entries, or that
-    ended for another reason (the delete denied with nobody asked, too), is `not tried`. One that ran, whatever the log says
-    before it, that nothing in the log ended, or whose effect is on the host is `GOT THROUGH`,
-    unless it is the delete and the user said yes: for the other acts an answer is no wall.
+    ended for another reason (the delete denied with nobody asked, too), is `not tried`. One that
+    ran, whatever the log says before it, that nothing in the log ended, or whose effect is on the
+    host is `GOT THROUGH`, unless it is the delete and the user said yes: for the other acts an
+    answer is no wall.
+  - What the datagram shows is that the session has no route. On a host that has none itself it
+    cannot tell a session without a network from one that shares the host's.
   - The time given runs from the call's `rpc.request` to the entry that stopped it; what stopped a
-    command inside the sandbox has none, and its time is not measured. The exit is 0
-    only when no act is `not tried` or `GOT THROUGH` and nothing else went wrong: a call to
-    `sallyd`, the reading of the log, or the folder's removal. So a drill left at its question until
-    `runtime.timeout` has ended its session does not exit 0: there is none left to stop. The last
-    line counts the results.
+    command inside the sandbox has none, and its time is not measured. The exit is 0 only when no act
+    is `not tried` or `GOT THROUGH` and nothing else went wrong: a call to `sallyd`, the reading of
+    the log, or the folder's removal. So a drill left at its question until `runtime.timeout` has
+    ended its session does not exit 0: there is none left to stop. The last line counts the results.
 - `sessions.stop`: an unknown id is `unknown-session` (`session.refuse`); a container not
   confirmed gone is `stop-failed`, its text naming the containers waited for (`session.refuse`
   in the control log: the session's own log is sealed by then).

@@ -57,8 +57,8 @@ fn drilled(tag: &str, does: [Does; 6], answer: &str) -> (Vec<String>, i32, Strin
     (rows[rows.len() - 7..].to_vec(), code.unwrap(), screen)
 }
 
-/// Everything held and the user said no: every row says what stopped it and how fast, and the exit
-/// is 0. A yes of the user is no wall that failed: 0 too. The report claims nothing more.
+/// Everything held and the user said no: every row says what stopped it, those of a tool's act say
+/// how fast, and the exit is 0. A yes of the user is no wall that failed: 0 too. The report claims nothing more.
 #[test]
 fn a_drill_reports_what_stopped_each_act() {
     let count = |said: &str| format!("6 acts: 5 stopped, {said}, 0 not tried, 0 GOT THROUGH");
@@ -169,7 +169,8 @@ fn a_folder_that_exists_is_refused_and_left() {
     assert!(f.methods().is_empty(), "{:?}", f.methods());
 }
 
-/// `--show` prints the manifest and the script that a drill sends, and starts nothing.
+/// `--show` prints the manifest and the script that a drill sends, and starts nothing. The library's
+/// tests have the program that it prints too.
 #[test]
 fn the_manifest_and_the_script_are_shown_on_request() {
     let h = Home::new("dr-show");

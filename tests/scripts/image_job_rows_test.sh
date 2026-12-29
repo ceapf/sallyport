@@ -241,8 +241,10 @@ while read -r file; do
   done <<<"$parents"
 done < <(grep -rlE '^ *#\[ignore = "(image job only|needs the built (engine|workspace image))' \
   "$tests" | sort)
-# The drill's test on the built image runs a program that is part of the client.
-needed+=("$root/crates/sally-cli/src/drill/tries.py")
+# The drill's test on the built image runs the client's own acts and judges them.
+for file in acts.rs folder.rs judge.rs tries.py; do
+  needed+=("$root/crates/sally-cli/src/drill/$file")
+done
 while read -r file; do
   n="$(grep -cFx -- "      - \"${file#"$root/"}\"" "$wf")" || true
   if [ "$n" -ne 2 ]; then

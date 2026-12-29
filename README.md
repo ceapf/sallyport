@@ -40,8 +40,8 @@ which builds its own image.
 `sally run` gives a task to the agent harness with such a model, in a session of a manifest
 (`manifests/examples/demo.yaml` is made for a first one). Its approvals are answered in another
 terminal, with `sally approve`, which is started first. `sally drill` needs no model: a script tries
-six harmless acts in a session of its own, and the report says what stopped each one and how fast,
-as the audit log has it. The images are built and installed on your
+six harmless acts in a session of its own, and the report says what stopped each one, and
+how fast where the audit log shows it. The images are built and installed on your
 machine: `make images`, then, once `sallyd` has been started for the first time,
 `make images-install`, and `sallyd` started again. There is no installer and no UI.
 

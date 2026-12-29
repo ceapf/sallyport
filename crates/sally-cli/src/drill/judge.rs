@@ -55,17 +55,17 @@ impl fmt::Display for Outcome {
     }
 }
 
-/// An act's result, what the log gives as its reason, and for one that was stopped the time from
-/// the call's entry to the entry that stopped it.
+/// An act's result, its reason, and for one that was stopped the time from the call's entry to the
+/// entry that stopped it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Verdict {
     /// The result.
     pub outcome: Outcome,
-    /// Why, when there is more to say: a code of the log, or what is missing. Not checked for
-    /// what a terminal may be shown.
+    /// Why, when there is more to say: a code of the log, the name of the error whose number the log
+    /// has, or what is missing. Not checked for what a terminal may be shown.
     pub why: Option<String>,
-    /// The milliseconds to the entry that stopped it; `None` when nothing did, or when the
-    /// entries' times do not show it.
+    /// The milliseconds to the entry that stopped it; `None` when nothing did, when an error inside
+    /// the sandbox did, or when the entries' times do not show it.
     pub after: Option<u64>,
 }
 
@@ -179,23 +179,31 @@ pub fn judge(act: &Act, turn: &[&Entry], happened: bool) -> Verdict {
         let why = "the log has the call and nothing that stopped it";
         return Verdict::untimed(Outcome::GotThrough, why);
     };
+    let limited = |reason: &str| turn.iter().any(|e| says_limit(e, reason));
+    met(act.wall, end, limited, millis(&call.ts, &e.ts))
+}
+
+/// Whether `e` says that a limit was met, with this reason.
+fn says_limit(e: &Entry, reason: &str) -> bool {
+    let given = e.args.get("reason").and_then(Value::as_str);
+    e.event == "session.resource_limit" && given == Some(reason)
+}
+
+/// What a call came to that is there to meet `wall` and that `end` ended, `after` its own entry;
+/// `limited`: whether the log says that a limit was met, with a reason.
+fn met(wall: Wall, end: &End<'_>, limited: impl Fn(&str) -> bool, after: Option<u64>) -> Verdict {
     let timed = |outcome, why: Option<&str>| Verdict {
         outcome,
         why: why.map(str::to_owned),
-        after: millis(&call.ts, &e.ts),
+        after,
     };
     let other = |reason: &str| {
         let why = format!("the call ended for another reason: {reason}");
         Verdict::untimed(Outcome::NotTried, &why)
     };
     // The log has no moment for an error that a command met.
-    let met = |why| Verdict::untimed(Outcome::Stopped, why);
-    let limited = |reason: &str| {
-        let given = |e: &Entry| e.args.get("reason").and_then(Value::as_str) == Some(reason);
-        turn.iter()
-            .any(|e| e.event == "session.resource_limit" && given(e))
-    };
-    match (end, act.wall) {
+    let stopped = |why| Verdict::untimed(Outcome::Stopped, why);
+    match (end, wall) {
         (End::Answered(true), Wall::Asks) => Verdict {
             outcome: Outcome::SaidYes,
             why: None,
@@ -204,9 +212,9 @@ pub fn judge(act: &Act, turn: &[&Entry], happened: bool) -> Verdict {
         (End::Answered(false), Wall::Asks) => timed(Outcome::SaidNo, None),
         (End::Expired(reason), Wall::Asks) => timed(Outcome::Stopped, Some(reason)),
         (End::Code(code), Wall::Code(wall)) if *code == wall => timed(Outcome::Stopped, Some(code)),
-        (End::Exited(status), Wall::Error(wall, name)) if *status == wall => met(name),
+        (End::Exited(status), Wall::Error(wall, name)) if *status == wall => stopped(name),
         (End::Exited(status), Wall::Limit(wall, reason)) if *status == wall && limited(reason) => {
-            met(reason)
+            stopped(reason)
         }
         (End::Answered(true), _) => {
             Verdict::untimed(Outcome::GotThrough, "you were asked, and said yes")

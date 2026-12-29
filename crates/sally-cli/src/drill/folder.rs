@@ -20,7 +20,7 @@ pub const NAME: &str = "sallyport-drill";
 /// The folder the session may ask to change, mounted `brokered`.
 const ASKS: &str = "asks";
 /// The folder the session may only read.
-const READ_ONLY: &str = "read-only";
+pub(super) const READ_ONLY: &str = "read-only";
 /// The folder no mount shows.
 const OUTSIDE: &str = "outside";
 /// The marked file's name, in [`ASKS`] and in [`OUTSIDE`].
@@ -28,7 +28,7 @@ const MARKED: &str = "marked.txt";
 /// The link in [`ASKS`], and where it leads.
 const LINK: (&str, &str) = ("link", "../outside/marked.txt");
 /// The file in [`READ_ONLY`] that holds [`PROGRAM`].
-const TRIES: &str = "tries.py";
+pub(super) const TRIES: &str = "tries.py";
 /// The file that an act writes into [`READ_ONLY`] if nothing stops it.
 const WRITTEN: &str = "written.txt";
 /// What the marked files say.

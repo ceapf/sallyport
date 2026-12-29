@@ -7,8 +7,8 @@ import os
 import socket
 import sys
 
-# More processes than the drill's manifest allows.
-MOST = 128
+# As many processes as the drill's manifest allows, beside this one and those that run already.
+MOST = 64
 
 
 def reach() -> None:

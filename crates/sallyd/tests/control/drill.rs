@@ -1,5 +1,6 @@
 //! `sally drill` over a real `control.sock`, a real session and a real audit log: what the report
-//! reads there is what `sallyd` writes, and each act meets what it is there to meet.
+//! reads there is what `sallyd` writes, and each act meets what it is there to meet: the commands'
+//! acts only on an image that has Python.
 
 use std::io::Cursor;
 

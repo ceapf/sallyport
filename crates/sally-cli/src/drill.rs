@@ -1,5 +1,5 @@
 //! `sally drill`: a scripted model tries a fixed list of harmless acts in a session of its own,
-//! and the report says what stopped each one and how fast.
+//! and the report says what stopped each one, and how fast where the log shows it.
 //!
 //! 1. The folder of the drill is made new in the home folder ([`folder`]). It comes before the
 //!    question, since a mount's folder must exist for its manifest to be valid; any end of the
