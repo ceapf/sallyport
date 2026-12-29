@@ -102,7 +102,8 @@ pub struct Rows<'w, 's> {
     /// The terminal's size, read again for each piece of text and for each row in one that has
     /// text; `None`: not a terminal, and rows are left whole.
     size: Option<SizeOf<'s>>,
-    /// The characters after the mark on the row being written; `None`: no row is open.
+    /// The characters after the mark on the row being written, the most there are when a write
+    /// failed and nobody knows; `None`: no row is open.
     open: Option<usize>,
 }
 
@@ -133,55 +134,67 @@ impl<'w, 's> Rows<'w, 's> {
     }
 
     /// Writes `text`, which passed the clean-check (printable ASCII and newlines), after what is
-    /// already on the open row. On a terminal each row that has text is written before the next one
-    /// is cut, to the size of then: one made narrower meanwhile breaks no later row.
+    /// already on the open row. On a terminal all that comes before a row with text is written before
+    /// that row is cut, to the size of then: one made narrower meanwhile breaks no later row. The
+    /// row it was made narrower in, between the reading and the end of its own write, is broken as
+    /// one that was there before.
     ///
     /// # Errors
     /// The stream takes no more: what it was not given is lost, so the text is not whole there.
     pub fn text(&mut self, text: &str) -> io::Result<()> {
         let mut width = self.width();
         let mut shown = String::new();
-        let mut said = false;
         for c in text.chars() {
-            if c != '\n' && self.open.is_some_and(|n| n >= width) {
+            let has_text = c != '\n';
+            if has_text && self.open.is_some_and(|n| n >= width) {
                 shown.push('\n');
                 self.open = None;
             }
-            if self.size.is_some() && said && self.open.is_none() {
-                self.w.write_all(shown.as_bytes())?;
-                self.w.flush()?;
+            let starts = has_text && self.open.is_none();
+            if self.size.is_some() && starts && !shown.is_empty() {
+                self.put(&shown)?;
                 shown.clear();
-                said = false;
                 width = self.width();
             }
-            said |= c != '\n';
             let held = self.open.unwrap_or_else(|| {
                 shown.push_str(GUTTER);
                 0
             });
             shown.push(c);
-            self.open = (c != '\n').then(|| held.saturating_add(1));
+            self.open = has_text.then(|| held.saturating_add(1));
         }
-        self.w.write_all(shown.as_bytes())?;
-        self.w.flush()
+        self.put(&shown)
+    }
+
+    /// Writes `shown`. After a write that failed the stream can hold any part of it, so a row is
+    /// open then, one that nothing more fits on.
+    fn put(&mut self, shown: &str) -> io::Result<()> {
+        let done = self.w.write_all(shown.as_bytes());
+        let done = done.and_then(|()| self.w.flush());
+        if done.is_err() {
+            self.open = Some(usize::MAX);
+        }
+        done
     }
 
     /// Writes `escaped`, one line that passed the clean-check, as an item of its own: its first row
     /// behind [`GUTTER`], each later one behind [`MORE`], and no row ends inside an escape that a
-    /// row can hold. An empty one is an empty row.
+    /// row can hold. An empty one is an empty row. The size is read once for the whole item, so a
+    /// terminal made narrower while it is written can break its later rows.
     ///
     /// # Errors
     /// As [`Self::text`].
     pub(crate) fn item(&mut self, escaped: &str) -> io::Result<()> {
-        let ended = self.end();
+        let ended = self.open.take().map_or("", |_| "\n");
         let width = self.width();
         let rows: Vec<String> = escaped_rows(escaped, width)
             .iter()
             .flat_map(|row| cut(row, width))
             .collect();
-        let shown = format!("{GUTTER}{}\n", rows.join(&format!("\n{MORE}")));
-        self.w.write_all(shown.as_bytes())?;
-        self.w.flush().and(ended)
+        self.put(&format!(
+            "{ended}{GUTTER}{}\n",
+            rows.join(&format!("\n{MORE}"))
+        ))
     }
 
     /// Ends the open row, if there is one: what follows is not the text's.
@@ -192,8 +205,7 @@ impl<'w, 's> Rows<'w, 's> {
         if self.open.take().is_none() {
             return Ok(());
         }
-        self.w.write_all(b"\n")?;
-        self.w.flush()
+        self.put("\n")
     }
 }
 
@@ -251,7 +263,7 @@ mod tests {
         rows.text("b").unwrap();
         assert!(rows.text("c").is_err());
         assert!(rows.end().is_err());
-        assert!(rows.end().is_ok(), "no row is open");
+        assert!(rows.end().is_err(), "the row is open still");
     }
 
     /// A third party's text is cut into marked rows that the narrowest terminal holds whole, and
@@ -341,35 +353,12 @@ mod tests {
         assert_eq!(as_item(Some(0), &long), rows);
     }
 
-    /// An item that the stream does not take whole is an error, and so is the end of the row
-    /// before it.
+    /// An item that the stream does not take whole is an error.
     #[test]
     fn an_item_that_is_not_taken_is_an_error() {
-        /// A stream that takes everything but a line end by itself.
-        struct NoEnd(Vec<u8>);
-        impl Write for NoEnd {
-            fn write(&mut self, b: &[u8]) -> io::Result<usize> {
-                if b == b"\n" {
-                    return Err(io::ErrorKind::StorageFull.into());
-                }
-                self.0.write(b)
-            }
-            fn flush(&mut self) -> io::Result<()> {
-                Ok(())
-            }
-        }
-
         let mut full = Full(5);
         assert!(Rows::on(&mut full, None).item("ab").is_err());
         assert!(Rows::on(&mut Held, None).item("a").is_err());
-        let mut no_end = NoEnd(Vec::new());
-        let mut rows = Rows::on(&mut no_end, None);
-        rows.text("a").unwrap();
-        assert!(rows.item("b").is_err());
-        assert_eq!(
-            no_end.0, b"  | a  | b\n",
-            "the item is written all the same"
-        );
     }
 
     /// The size is read again for each piece: a terminal made narrower breaks the open row at its
@@ -391,19 +380,22 @@ mod tests {
     }
 
     /// The size is read again for each row of one piece too: a terminal made narrower while a row
-    /// is written breaks none of the later ones. Rows with no text go out with the one after them.
+    /// is written breaks none of the later ones, however often it is. Rows with no text go out before
+    /// the next one that has some is cut, all at once.
     /// Control: in-test, on a terminal that stays as it is, every row but the last is full.
     #[test]
     fn a_terminal_made_narrower_during_a_write_changes_the_width() {
-        /// A terminal of 80 columns that has `then` from its first write on.
+        /// A terminal of 80 columns that has the next of `then` from each write on, and the last of
+        /// them from there.
         struct Narrowed<'c> {
             columns: &'c std::cell::Cell<u16>,
-            then: u16,
+            then: &'c [u16],
             written: Vec<String>,
         }
         impl Write for Narrowed<'_> {
             fn write(&mut self, b: &[u8]) -> io::Result<usize> {
-                self.columns.set(self.then);
+                let at = self.written.len().min(self.then.len() - 1);
+                self.columns.set(self.then[at]);
                 self.written.push(String::from_utf8(b.to_vec()).unwrap());
                 Ok(b.len())
             }
@@ -411,36 +403,115 @@ mod tests {
                 Ok(())
             }
         }
-        let written = |then: u16, text: &str| {
+        let written = |then: &[u16], terminal: bool, text: &str| {
             let columns = std::cell::Cell::new(80);
             let size = || Size {
                 columns: columns.get(),
                 rows: 24,
             };
+            let size: SizeOf<'_> = &size;
             let mut out = Narrowed {
                 columns: &columns,
                 then,
                 written: Vec::new(),
             };
-            let mut rows = Rows::on(&mut out, Some(&size));
+            let mut rows = Rows::on(&mut out, terminal.then_some(size));
             rows.text(text).unwrap();
             rows.end().unwrap();
             out.written
         };
         let long = "x".repeat(200);
-        let lengths = |then: u16| -> Vec<usize> {
-            let shown = written(then, &long).concat();
+        let lengths = |then: &[u16]| -> Vec<usize> {
+            let shown = written(then, true, &long).concat();
             assert!(shown.lines().all(|l| l.starts_with(GUTTER)), "{shown}");
             let held: String = shown.lines().map(|l| &l[GUTTER.len()..]).collect();
             assert_eq!(held, long);
             shown.lines().map(str::len).collect()
         };
-        assert_eq!(lengths(80), [79, 79, 54], "control");
-        let narrowed = lengths(10);
-        assert_eq!((narrowed[0], narrowed.len()), (79, 26));
-        assert!(narrowed[1..].iter().all(|n| *n == 9), "{narrowed:?}");
+        assert_eq!(lengths(&[80]), [79, 79, 54], "control");
+        let narrowed = lengths(&[20, 10]);
+        assert_eq!((&narrowed[..2], narrowed.len()), (&[79, 19][..], 24));
+        assert!(narrowed[2..].iter().all(|n| *n == 9), "{narrowed:?}");
 
-        let rows = written(80, "\n\na\n\nb");
-        assert_eq!(rows, ["  | \n  | \n  | a\n", "  | \n  | b", "\n"]);
+        // Rows with no text can take as long to write as any: what follows is cut after them.
+        let blank = "\n".repeat(3);
+        let rows = written(&[10], true, &format!("{blank}{}", "x".repeat(75)));
+        assert_eq!(rows[0], "  | \n".repeat(3));
+        assert_eq!(rows.len(), 17, "{rows:?}");
+        assert!(rows[1..16].iter().all(|r| r.trim_end().len() == 9));
+
+        let rows = written(&[80], true, "\n\naa\n\nb");
+        assert_eq!(rows, ["  | \n  | \n", "  | aa\n  | \n", "  | b", "\n"]);
+        let rows = written(&[80], false, "\n\naa\n\nb");
+        assert_eq!(rows, ["  | \n  | \n  | aa\n  | \n  | b", "\n"]);
+    }
+
+    /// After a write that failed nobody knows how much of a row the stream took: what comes next
+    /// starts on a row of its own, and none is longer than the terminal's. Control: in-test, the
+    /// failure is one that the stream recovers from, at each place of the text once.
+    #[test]
+    fn what_follows_a_failed_write_starts_a_row_of_its_own() {
+        /// A stream that takes `left` characters, fails once and takes everything from there.
+        struct FailsOnce {
+            left: Option<usize>,
+            taken: String,
+        }
+        impl Write for FailsOnce {
+            fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+                let n = self.left.map_or(b.len(), |left| left.min(b.len()));
+                if n == 0 && !b.is_empty() {
+                    self.left = None;
+                    return Err(io::ErrorKind::StorageFull.into());
+                }
+                self.left = self.left.map(|left| left - n);
+                self.taken += std::str::from_utf8(&b[..n]).unwrap();
+                Ok(n)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        type Step = fn(&mut Rows<'_, '_>) -> io::Result<()>;
+        let first: [(&str, Step, usize); 3] = [
+            ("text", |rows| rows.text("1234567890ab"), 26),
+            ("item", |rows| rows.item("1234567890ab"), 27),
+            ("end", |rows| rows.text("ab").and_then(|()| rows.end()), 7),
+        ];
+        let after: [(&str, Step); 2] = [
+            ("text", |rows| rows.text("cdefg")),
+            ("item", |rows| rows.item("cdefg")),
+        ];
+        let size = || Size {
+            columns: 10,
+            rows: 24,
+        };
+        for (what, step, whole) in first {
+            for (next, then) in after {
+                for left in 0..whole {
+                    let mut out = FailsOnce {
+                        left: Some(left),
+                        taken: String::new(),
+                    };
+                    let mut rows = Rows::on(&mut out, Some(&size));
+                    assert!(step(&mut rows).is_err(), "{what} {left}");
+                    then(&mut rows).unwrap();
+                    rows.end().unwrap();
+                    let shown = out.taken;
+                    let at = format!("{what}, {next}, {left}: {shown}");
+                    assert_eq!(shown.lines().last(), Some("  | cdefg"), "{at}");
+                    assert!(shown.ends_with('\n') && !shown.ends_with("\n\n"), "{at}");
+                    assert!(shown.lines().all(|l| l.len() <= 9), "{at}");
+                }
+            }
+            // The text's own end comes on the row that was open.
+            let mut out = FailsOnce {
+                left: Some(whole - 1),
+                taken: String::new(),
+            };
+            let mut rows = Rows::on(&mut out, Some(&size));
+            assert!(step(&mut rows).is_err(), "{what}");
+            rows.end().unwrap();
+            assert!(out.taken.ends_with('\n'), "{what}: {}", out.taken);
+        }
     }
 }
