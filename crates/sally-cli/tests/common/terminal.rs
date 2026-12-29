@@ -154,6 +154,15 @@ impl OnTerminal {
         Self::run(f, h, &[program], args, "", Some(columns))
     }
 
+    /// The binary with `args` as `"$@"` of the shell script `script`, whose stdin, stdout and stderr
+    /// are the terminal.
+    #[allow(dead_code)] // Not every test binary that includes this module runs a shell.
+    pub fn spawn_in_shell(f: &Fake, h: &Home, script: &str, args: &[String]) -> Self {
+        let bin = env!("CARGO_BIN_EXE_sally");
+        let script = format!("exec 2>&1; {script}");
+        Self::run(f, h, &["sh", "-c", &script, "sh", bin], args, "", Some(80))
+    }
+
     /// `program`, whose last word is the binary, with `args`.
     fn run(
         f: &Fake,
@@ -227,7 +236,7 @@ impl OnTerminal {
     }
 
     /// The binary's process (`setsid` becomes the binary: the child leads no process group, so it
-    /// does not fork).
+    /// does not fork). After [`Self::spawn_in_shell`] it is the shell's.
     #[allow(dead_code)] // Not every test binary that includes this module asks.
     pub fn pid(&self) -> u32 {
         self.child.id()

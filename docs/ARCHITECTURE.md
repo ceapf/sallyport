@@ -1484,7 +1484,11 @@ request is `-32000` with `data`
     and `sally session changes` are what to trust.
     It asks nothing, reads no standard input after the consent and never watches the approvals:
     another notification than its own session's output or end stops the run as out of turn. What
-    is typed meanwhile stays in the terminal's input, and the shell reads it after the run (#606).
+    is typed meanwhile is read by nobody. When `sally run`, `sally chat`, `sally drill` or
+    `sally sandbox run` without `--stdin` returns, whatever its exit code, it discards the unread
+    input of its terminal (`/dev/tty`), so the shell after it does not take that for a command. It does so only when one
+    of its standard streams is a terminal and its process group is the one in the foreground there:
+    a run in the background leaves the input to whoever uses the terminal.
     A terminal narrower than 40 columns is refused, the one asked on too. A paused reader of its
     output ends the run and stops the session once a write of `sallyd`'s blocks for 10 s, which
     takes output enough to back up that far. The user starts `sally approve` first: while none

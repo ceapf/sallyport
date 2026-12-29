@@ -146,6 +146,34 @@ fn a_drill_needs_a_yes_on_a_terminal() {
     assert!(f.methods().is_empty(), "{:?}", f.methods());
 }
 
+/// A line typed during a drill is gone when it has ended, and the one typed after that is read by
+/// the shell. `--show` lasts no time and leaves what was typed ahead of it.
+#[test]
+fn what_is_typed_during_a_drill_is_not_left_for_the_shell() {
+    /// The shell reads a line from the terminal before the command and one after it.
+    const SHELL: &str = r#"read -r x; "$@"; echo "ENDED $?"; read -r x; echo "left:$x""#;
+
+    let h = Home::new("dr-unread");
+    let f = daemon("dr-unread", &h, [Does::Right; 8]);
+    let mut t = OnTerminal::spawn_in_shell(&f, &h, SHELL, &drill());
+    t.answer("go\n");
+    t.asked();
+    t.answer("yes\n");
+    t.shows(ASKED);
+    t.answer("deny\nfirst\n");
+    t.shows("ENDED 0");
+    t.answer("second\n");
+    let (_, _, screen) = t.end_seen();
+    assert!(screen.contains("left:second"), "{screen}");
+
+    let show = ["drill", "--show"].map(ToOwned::to_owned);
+    let mut t = OnTerminal::spawn_in_shell(&f, &h, SHELL, &show);
+    t.answer("go\nfirst\n");
+    let (_, _, screen) = t.end_seen();
+    assert!(screen.contains("ENDED 0"), "control: {screen}");
+    assert!(screen.contains("left:first"), "{screen}");
+}
+
 /// What the user puts into the folder meanwhile is left there, and the exit says that something is.
 #[test]
 fn a_file_of_the_users_own_is_left() {

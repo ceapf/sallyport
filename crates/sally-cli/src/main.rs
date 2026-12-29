@@ -346,10 +346,53 @@ fn main() -> ExitCode {
     }
     let args: Vec<OsString> = std::env::args_os().collect();
     let code = match Cli::try_parse_from(&args) {
-        Ok(cli) => run(cli.cmd),
+        Ok(cli) => {
+            let unread = leaves_input_unread(&cli.cmd);
+            let code = run(cli.cmd);
+            if unread {
+                discard_unread();
+            }
+            code
+        }
         Err(e) => parse_failed(&e, &args),
     };
     ExitCode::from(code)
+}
+
+/// Whether `cmd` lasts as long as a sandbox does and reads nothing typed meanwhile, but for the
+/// answer to its own question. A hidden question (`sally secrets`, `sally recording setup`)
+/// discards by itself what it left unread.
+fn leaves_input_unread(cmd: &Cmd) -> bool {
+    match cmd {
+        Cmd::Run { .. } | Cmd::Chat { .. } => true,
+        Cmd::Drill { show } => !show,
+        Cmd::Sandbox {
+            cmd: SandboxCmd::Run { stdin, .. },
+        } => !stdin,
+        Cmd::Session { .. }
+        | Cmd::Approvals
+        | Cmd::Approve
+        | Cmd::Doctor
+        | Cmd::Manifest { .. }
+        | Cmd::Audit { .. }
+        | Cmd::Secrets { .. }
+        | Cmd::Recording { .. }
+        | Cmd::Models { .. } => false,
+    }
+}
+
+/// Discards what waits in this terminal's input: typed during a run, the shell after it would take
+/// it for a command. Only for a command that has a terminal and is the one in use there. In another
+/// process group the input is somebody else's, and the kernel would stop this process for it.
+fn discard_unread() {
+    use rustix::termios::{QueueSelector, isatty, tcflush, tcgetpgrp};
+    if !(isatty(std::io::stdin()) || isatty(std::io::stdout()) || isatty(std::io::stderr())) {
+        return;
+    }
+    let Ok(tty) = open_tty() else { return };
+    if tcgetpgrp(&tty).is_ok_and(|group| group == rustix::process::getpgrp()) {
+        let _ = tcflush(&tty, QueueSelector::IFlush);
+    }
 }
 
 /// Help and version print as usual; any other parse error prints fixed text that repeats no
