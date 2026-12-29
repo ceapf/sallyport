@@ -559,6 +559,36 @@ mod tests {
         assert!(!o.coerce_quoted_scalars);
     }
 
+    /// RT-SEC-08, the control for what the parser itself says of a manifest it cannot read: with
+    /// the library's excerpt of the text on, its message holds the word that stands there, for
+    /// each of the six places of `rt_sec_08_what_the_parser_says_holds_no_manifest_text`. Under
+    /// [`options`], which turn the excerpt off, it does not.
+    #[test]
+    fn only_the_excerpt_would_put_manifest_text_into_the_parsers_own_message() {
+        let word = "x-0123456789-x";
+        for body in [
+            format!("description: *A/{word}\n"),
+            format!("description: &A/{word} x\n"),
+            format!("description: \"A/{word}\n"),
+            format!("tools:\n  builtin: [\"A/{word}\"\n"),
+            format!("runtime:\n    pids: 9\n  A/{word}: 1\n"),
+            format!("runtime:\n  <<: A/{word}\n"),
+        ] {
+            let text = format!(
+                "apiVersion: sallyport/v1\nkind: Manifest\nname: t\nmodel:\n  ref: any\n{body}"
+            );
+            let said = |excerpt: bool| {
+                let mut o = options();
+                o.with_snippet = excerpt;
+                let read = serde_saphyr::from_str_with_options::<super::Manifest>(&text, o);
+                read.expect_err(&body).to_string()
+            };
+            assert!(said(true).contains(word), "{body}: {}", said(true));
+            let ours = said(options().with_snippet);
+            assert!(!ours.contains(word), "{body}: {ours}");
+        }
+    }
+
     /// RT-SEC-08: a schema or syntax error names the field by its path and says the reason and
     /// what the schema expected, never the value, field or key the manifest gave (#195). A
     /// map key that is not a plain name is `<key>` in the path; a plain one is kept.
@@ -586,6 +616,16 @@ mod tests {
                 "runtime:\n  memory: \"x y\"\n".to_owned(),
                 "runtime.memory",
                 "invalid value, expected ",
+            ),
+            (
+                "network:\n  acknowledge_unrestricted_egress: \"x y\"\n".to_owned(),
+                "network.acknowledge_unrestricted_egress",
+                "invalid boolean at line ",
+            ),
+            (
+                "runtime:\n  pids: \"x y\"\n".to_owned(),
+                "runtime.pids",
+                "invalid u32 at line ",
             ),
             (
                 mode.to_owned(),
