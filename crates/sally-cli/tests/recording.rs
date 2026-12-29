@@ -79,7 +79,7 @@ fn a_setup_starts_the_program_beside_it_and_shows_no_passphrase() {
     let mut run = OnTerminal::spawn_copy(&f, &h, &[&copy(&bin)], &args(&h));
     let screen = run.shows(PROMPT);
     assert!(!screen.contains(AGAIN));
-    assert_eq!(run.core_limits(), ["0", "0"]);
+    assert_eq!(run.core_limits(), ["1", "1"]);
     run.answer(&format!("{PASS}\n"));
     run.shows(AGAIN);
     run.answer(&format!("{PASS}\n"));

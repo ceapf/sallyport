@@ -270,8 +270,8 @@ fn core_dumps_off(pid: u32) -> bool {
         let limits = std::fs::read_to_string(format!("/proc/{pid}/limits")).unwrap_or_default();
         if limits.lines().any(|l| {
             l.starts_with("Max core file size")
-                && l.split_whitespace().nth(4) == Some("0")
-                && l.split_whitespace().nth(5) == Some("0")
+                && l.split_whitespace().nth(4) == Some("1")
+                && l.split_whitespace().nth(5) == Some("1")
         }) {
             return true;
         }
@@ -291,8 +291,8 @@ fn secrets_commands_run_with_core_dumps_off() {
         .find(|l| l.starts_with("Max core file size"))
         .and_then(|l| l.split_whitespace().nth(5))
         .unwrap();
-    assert_ne!(
-        hard, "0",
+    assert!(
+        !["0", "1"].contains(&hard),
         "the test runs with core dumps already off: {own}"
     );
     let h = Home::new("harden");

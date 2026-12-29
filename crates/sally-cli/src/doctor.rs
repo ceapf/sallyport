@@ -46,6 +46,12 @@ pub struct Facts {
     /// Whether `containers/storage.conf` exists under the config home (`$XDG_CONFIG_HOME`, or
     /// `~/.config`), where Podman reads it.
     pub storage_conf: bool,
+    /// The hard limit on core dumps, in bytes (`None`: unlimited), as this process has it now:
+    /// `sally` has set its own by then, 1 at most, and 0 only where it was 0.
+    pub core_hard: Option<u64>,
+    /// `/proc/sys/kernel/core_pattern`; `None` on a kernel without the file, which makes no core
+    /// dumps.
+    pub core_pattern: Result<Option<String>, String>,
 }
 
 /// The cgroup version: v2 or FAIL (Podman drops limits silently on v1).
@@ -123,6 +129,38 @@ pub fn storage_conf(exists: bool) -> Verdict {
     }
 }
 
+/// The hard limit on core dumps: not 0, with which `sallyd` refuses to start (RT-FS-27). It is that
+/// of the shell which ran `sally`; a unit that starts `sallyd` has one of its own.
+#[must_use]
+pub fn core_limit(hard: Option<u64>) -> Verdict {
+    if hard == Some(0) {
+        Verdict::Fail(
+            "the hard limit on core dumps is 0 in this shell; sallyd needs 1, which keeps a crash \
+             in a sandbox from leaving a dump: raise `core` in /etc/security/limits.conf, or \
+             LimitCORE= in the unit that starts sallyd"
+                .into(),
+        )
+    } else {
+        Verdict::Pass("the hard limit on core dumps is not 0 in this shell".into())
+    }
+}
+
+/// Where the host's core dumps go: not to a socket (`@`), for which the kernel ignores the core
+/// limit, so that `sallyd` refuses to start and, where it runs already, every launch (RT-FS-27).
+#[must_use]
+pub fn core_pattern(pattern: &Result<Option<String>, String>) -> Verdict {
+    match pattern {
+        Ok(Some(p)) if p.starts_with('@') => Verdict::Fail(
+            "/proc/sys/kernel/core_pattern begins with @: a crash in a sandbox would give its \
+             memory to that socket, whatever the limit, so sallyd refuses to start and refuses \
+             every launch: set another core_pattern, and stop the sessions that run"
+                .into(),
+        ),
+        Ok(_) => Verdict::Pass("core dumps go to no socket".into()),
+        Err(e) => Verdict::Unknown(format!("/proc/sys/kernel/core_pattern: {e}")),
+    }
+}
+
 /// Every verdict, in order, and the exit code: 2 if a fact could not be read, else 1 if a
 /// check failed, else 0.
 #[must_use]
@@ -133,6 +171,8 @@ pub fn verdicts(f: &Facts) -> (Vec<Verdict>, u8) {
         runtime_dir(&f.runtime_dir, f.euid),
         not_root(f.euid),
         storage_conf(f.storage_conf),
+        core_limit(f.core_hard),
+        core_pattern(&f.core_pattern),
     ];
     let code = if all.iter().any(|v| matches!(v, Verdict::Unknown(_))) {
         EXIT_FAILED
@@ -175,19 +215,28 @@ pub fn facts(paths: &Paths) -> Facts {
     });
     Facts {
         cgroup_fs,
-        kernel: read_small(Path::new("/proc/sys/kernel/osrelease")),
+        kernel: read_small(Path::new("/proc/sys/kernel/osrelease")).map_err(|e| e.to_string()),
         runtime_dir,
         euid: rustix::process::geteuid().as_raw(),
         storage_conf: paths.config_home().join("containers/storage.conf").exists(),
+        core_hard: rustix::process::getrlimit(rustix::process::Resource::Core).maximum,
+        core_pattern: if_there(read_small(Path::new("/proc/sys/kernel/core_pattern"))),
     }
 }
 
-fn read_small(p: &Path) -> Result<String, String> {
+fn read_small(p: &Path) -> std::io::Result<String> {
     let mut s = String::new();
-    std::fs::File::open(p)
-        .and_then(|f| f.take(256).read_to_string(&mut s))
-        .map_err(|e| e.to_string())?;
+    std::fs::File::open(p)?.take(256).read_to_string(&mut s)?;
     Ok(s)
+}
+
+/// What was read; `None` when there is no such file.
+fn if_there(read: std::io::Result<String>) -> Result<Option<String>, String> {
+    match read {
+        Ok(s) => Ok(Some(s)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 #[cfg(test)]
