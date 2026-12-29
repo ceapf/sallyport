@@ -9,6 +9,7 @@ use std::thread::JoinHandle;
 use serde_json::{Value, json};
 
 use crate::approve::Size;
+use crate::commands::Out;
 use crate::marked::Sink;
 
 /// Text kept in memory, taken for a terminal of 50 columns.
@@ -31,6 +32,36 @@ impl Sink for Screen {
             rows: 24,
         })
     }
+}
+
+/// What a terminal `shown` says, each line that was broken there put together again.
+pub(crate) fn rejoined(shown: &str) -> String {
+    shown.replace("\n  : ", "")
+}
+
+/// What `print` writes on standard output and standard error is the same on two terminals of 50
+/// columns as elsewhere, but for its lines being broken: no row is one that the terminal would
+/// break, and those rows are put together again to compare. Returns what it writes elsewhere and
+/// the rows of the two terminals.
+pub(crate) fn same_on_terminals(print: impl Fn(&mut Out<'_>)) -> ([String; 2], [String; 2]) {
+    fn both(out: Vec<u8>, err: Vec<u8>) -> [String; 2] {
+        [out, err].map(|text| String::from_utf8(text).unwrap())
+    }
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    print(&mut Out {
+        out: &mut out,
+        err: &mut err,
+    });
+    let whole = both(out, err);
+    let (mut out, mut err) = (Screen::default(), Screen::default());
+    print(&mut Out {
+        out: &mut out,
+        err: &mut err,
+    });
+    let rows = both(out.0, err.0);
+    assert!(rows.iter().flat_map(|t| t.lines()).all(|r| r.len() < 50));
+    assert_eq!(rows.each_ref().map(|t| rejoined(t)), whole);
+    (whole, rows)
 }
 
 impl Sink for Full {

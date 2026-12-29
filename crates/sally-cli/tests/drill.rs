@@ -174,6 +174,23 @@ fn what_is_typed_during_a_drill_is_not_left_for_the_shell() {
     assert!(screen.contains("left:first"), "{screen}");
 }
 
+/// A terminal too narrow for the block above the question is not asked on, a yes in it or not: no
+/// session is started, and the folder is gone again.
+#[test]
+fn a_drill_does_not_ask_on_a_terminal_that_is_too_narrow() {
+    let h = Home::new("dr-thin");
+    let f = daemon("dr-thin", &h, [Does::Right; 8]);
+    let t = OnTerminal::spawn(&f, &h, &drill(), "yes\n", Some(39));
+    let (code, err, screen) = t.end_seen();
+    assert_eq!(code, Some(1), "{err}");
+    let says = "sally: the terminal is narrower than 40 columns; not started\n";
+    assert_eq!(err, says);
+    assert!(!screen.contains("Start a session"), "{screen}");
+    assert!(!screen.contains("Recap: "), "{screen}");
+    assert!(!h.join(TOP).exists());
+    assert!(f.methods().is_empty(), "{:?}", f.methods());
+}
+
 /// What the user puts into the folder meanwhile is left there, and the exit says that something is.
 #[test]
 fn a_file_of_the_users_own_is_left() {

@@ -10,7 +10,7 @@ use super::*;
 use crate::approve::{GUTTER, Size};
 use crate::consent::QUESTION;
 use crate::marked::Sink;
-use crate::testkit::{Fake, daemon, noting};
+use crate::testkit::{Fake, daemon, noting, rejoined};
 
 type Reply = (Vec<Value>, Result<Value, Value>);
 
@@ -260,6 +260,7 @@ fn a_chat_by_name_shows_what_it_sends() {
     assert_eq!(r.out, "  | Hello\n  | there\n");
     let (block, question) = r.tty.split_at(r.tty.len() - QUESTION.len());
     assert_eq!(question, QUESTION);
+    let block = rejoined(block);
     let lines: Vec<&str> = block.lines().collect();
     let [.., title, name, sha, tpl, last] = &lines[..] else {
         panic!("{block}")
@@ -330,9 +331,10 @@ fn a_models_name_never_reads_as_its_digest() {
     assert!(rows.iter().all(|r| r.len() < 40), "{rows:?}");
     let shown: String = rows.iter().map(|r| &r[GUTTER.len()..]).collect();
     assert_eq!(shown, format!("\"{}\"", name.replace('"', "\\x22")));
-    let digests = lines.iter().filter(|l| l.contains("its SHA-256 is"));
+    let whole = rejoined(&r.tty);
+    let digests = whole.lines().filter(|l| l.contains("its SHA-256 is"));
     let own = format!("  its SHA-256 is {}", digest());
-    assert_eq!(digests.copied().collect::<Vec<_>>(), [own.as_str()]);
+    assert_eq!(digests.collect::<Vec<_>>(), [own.as_str()]);
 }
 
 /// A name in any script is asked about, its escapes whole on their rows, and so is one with a `"`

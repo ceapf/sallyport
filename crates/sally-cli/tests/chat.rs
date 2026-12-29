@@ -6,7 +6,7 @@ mod common;
 
 use std::process::Stdio;
 
-use common::terminal::{Home, OnTerminal, QUESTION};
+use common::terminal::{Home, OnTerminal, QUESTION, rejoined};
 use common::{Fake, result, stderr};
 use serde_json::json;
 
@@ -74,7 +74,8 @@ fn a_reply_on_a_terminal_is_marked_on_every_row() {
         ],
     );
     let mut t = OnTerminal::spawn(&f, &h, &args(), "yes\n", Some(40));
-    let screen = t.asked();
+    // The digest's line is longer than a row, so it is put together again.
+    let screen = rejoined(&t.asked());
     assert!(screen.contains(&digest()), "{screen:?}");
     // It leaves no core dump, as every command.
     assert_eq!(t.core_limits(), ["1", "1"]);

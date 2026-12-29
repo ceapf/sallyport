@@ -14,6 +14,7 @@ use sally_core::manifest::{HostEnv, Rejected, Validated, load, summary};
 use sally_core::secrets::StoreNames;
 
 use crate::commands::{Out, Printer, read_manifest};
+use crate::marked::Sink;
 use crate::{EXIT_FAILED, EXIT_OK, EXIT_REFUSED, clean, consent, marked};
 
 /// The default and the most entries `audit tail` prints.
@@ -37,8 +38,7 @@ pub(crate) fn validated(
     o: &mut Out<'_>,
 ) -> Result<(String, Validated, HostEnv), u8> {
     let text = read_manifest(path).map_err(|e| {
-        let msg = clean::line(&format!("{}: {e}", path.display())).text;
-        let _ = writeln!(o.err, "sally: {msg}");
+        marked::tell(o.err, &format!("sally: {}: {e}", path.display()));
         EXIT_FAILED
     })?;
     let (v, env) = validated_text(&text, files, o.err)?;
@@ -51,10 +51,10 @@ pub(crate) fn validated(
 pub(crate) fn validated_text(
     text: &str,
     files: Files<'_>,
-    err: &mut dyn std::io::Write,
+    err: &mut dyn Sink,
 ) -> Result<(Validated, HostEnv), u8> {
-    let fail = |e: &dyn std::fmt::Display, err: &mut dyn std::io::Write| {
-        let _ = writeln!(err, "sally: {}", clean::line(&e.to_string()).text);
+    let fail = |e: &dyn std::fmt::Display, err: &mut dyn Sink| {
+        marked::tell(err, &format!("sally: {e}"));
         EXIT_FAILED
     };
     // The file sallyd reads at its start, through the same reader. TODO(#255): sallyd's copy
@@ -73,9 +73,9 @@ pub(crate) fn validated_text(
 
 /// Prints every error and warning of a rejected manifest (checked) to `err`. A missing secret's
 /// error names the `sally secrets set` line that stores it.
-fn rejected(r: &Rejected, err: &mut dyn std::io::Write) -> u8 {
+fn rejected(r: &Rejected, err: &mut dyn Sink) -> u8 {
     for d in r.errors.iter().chain(&r.warnings) {
-        let _ = writeln!(err, "{}", clean::line(&d.to_string()).text);
+        marked::tell(err, &d.to_string());
     }
     EXIT_REFUSED
 }
@@ -92,9 +92,9 @@ pub fn manifest_validate(path: &Path, files: Files<'_>, o: &mut Out<'_>) -> u8 {
     };
     let mut p = Printer::new(o);
     for w in &v.warnings {
-        p.line(&[&w.to_string()]);
+        p.own(&[&w.to_string()]);
     }
-    p.line(&["valid (sallyd checks again when a session starts)"]);
+    p.own(&["valid (sallyd checks again when a session starts)"]);
     match consent::block(&v) {
         Ok(_) => p.code(),
         Err(dirty) => unshowable(p.o.err, &dirty),
@@ -103,11 +103,9 @@ pub fn manifest_validate(path: &Path, files: Files<'_>, o: &mut Out<'_>) -> u8 {
 
 /// Says on `err` that a launch cannot show `dirty` (a line of its block, escaped, with the
 /// reason), so it starts nothing; 1.
-pub(crate) fn unshowable(err: &mut dyn std::io::Write, dirty: &str) -> u8 {
-    let _ = writeln!(
-        err,
-        "sally: a launch cannot show this line, so it starts nothing: {dirty}"
-    );
+pub(crate) fn unshowable(err: &mut dyn Sink, dirty: &str) -> u8 {
+    let why = format!("sally: a launch cannot show this line, so it starts nothing: {dirty}");
+    let _ = marked::own(err, &why);
     EXIT_REFUSED
 }
 
@@ -126,10 +124,10 @@ pub fn manifest_summary(path: &Path, files: Files<'_>, o: &mut Out<'_>) -> u8 {
     review(&v, &env, o.err);
     let shown = consent::block(&v);
     let mut p = Printer::new(o);
-    p.text(&summary(&v.manifest));
+    p.own_text(&summary(&v.manifest));
     match shown {
         Ok(_) => {
-            p.line(&["sha256 ", consent::digest(&text).as_hex()]);
+            p.own(&["sha256 ", consent::digest(&text).as_hex()]);
             p.code()
         }
         Err(dirty) => unshowable(p.o.err, &dirty),
@@ -138,12 +136,12 @@ pub fn manifest_summary(path: &Path, files: Files<'_>, o: &mut Out<'_>) -> u8 {
 
 /// What a review of `v` says on `err` besides its summary: each warning and acknowledged risk, and
 /// a mount host that is not written as the folder it is.
-pub(crate) fn review(v: &Validated, env: &HostEnv, err: &mut dyn std::io::Write) {
+pub(crate) fn review(v: &Validated, env: &HostEnv, err: &mut dyn Sink) {
     for l in consent::besides_summary(v) {
-        let _ = writeln!(err, "{}", clean::line(&l).text);
+        marked::tell(err, &l);
     }
     if let Err(e) = v.manifest.check_hosts_as_written(&env.home) {
-        let _ = writeln!(err, "{}", clean::line(&e.to_string()).text);
+        marked::tell(err, &e.to_string());
     }
 }
 

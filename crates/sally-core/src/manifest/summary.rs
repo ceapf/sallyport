@@ -94,7 +94,8 @@ pub fn summary(v: &ValidatedManifest) -> String {
 /// nouns never change form, so only its digits vary, the hosts, in two more fixed forms, when a
 /// rule is wide open, and the end, in one more when `model.gpu_layers` is `all`: the model runs on
 /// the graphics card. A genuine recap is the last line before the question; no manifest text can
-/// start a line of the block.
+/// start a line of the block, nor a row without a mark on a terminal, where the launch breaks long
+/// lines itself (what is left of that is in MANIFEST_SPEC 1.2).
 ///
 /// - writable mounts, of all mounts: each `rw` and `staged` mount, and each `brokered` mount when
 ///   `fs_write` or `fs_delete` is granted (approval asked or not), as the mount lines say;

@@ -9,13 +9,14 @@
 
 use std::borrow::Cow;
 use std::fs::File;
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::path::Path;
 
 use rustix::fs::{FileType, Mode, OFlags};
 use rustix::io::Errno;
 
-use crate::{EXIT_FAILED, clean};
+use crate::EXIT_FAILED;
+use crate::marked::{Sink, tell};
 
 /// A text as the command line gives it.
 #[derive(Debug, Clone, Copy)]
@@ -40,14 +41,13 @@ impl<'a> Given<'a> {
     ///
     /// # Errors
     /// [`EXIT_FAILED`] for a file that cannot be read, why printed on `err`.
-    pub fn text(self, max: usize, err: &mut dyn Write) -> Result<Option<Cow<'a, str>>, u8> {
+    pub fn text(self, max: usize, err: &mut dyn Sink) -> Result<Option<Cow<'a, str>>, u8> {
         let path = match self {
             Self::Typed(text) => return Ok(Some(Cow::Borrowed(text))),
             Self::File(path) => path,
         };
         let bytes = read(path, max).map_err(|why| {
-            let line = clean::line(&format!("{}: {why}", path.display())).text;
-            let _ = writeln!(err, "sally: {line}");
+            tell(err, &format!("sally: {}: {why}", path.display()));
             EXIT_FAILED
         })?;
         let text = String::from_utf8(bytes).ok().filter(|t| t.len() <= max);

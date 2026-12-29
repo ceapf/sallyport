@@ -1689,7 +1689,11 @@ so none starts a row as a line of `sally`'s: what a tool gave or the script says
 `sally session drive`, the paths of `sally session changes` and of the staged changes that
 `sally run` lists, what a refusal by `sallyd` quotes, a model's name, chat templates and their keys
 in `sally models`, and the entries of `sally audit tail`. The first row of an item has the mark
-`  | ` and each later one `  : `, which no text can print there, so one item is not read as two. A
+`  | ` and each later one `  : `, which no text can print there, so one item is not read as two.
+What `sally` says of a manifest, the block of a launch and a session's line included, is lines of its
+own that quote it: the first row of each has no mark and starts with words of `sally`'s or with the
+session's id, and each later one has `  : ` (`marked::own`); a model's name in the block stands on
+rows that begin with `  | `. A launch does not ask on a terminal of fewer than 40 columns. A
 terminal of less than 6 columns has no room for a mark and a character, and breaks the rows itself;
 one that does not tell its size is taken for 40 columns, and does so if it has fewer. An item's rows
 are all cut for one reading of the size, so a terminal made narrower while it is written breaks the

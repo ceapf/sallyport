@@ -54,6 +54,23 @@ impl<'a, 'b> Printer<'a, 'b> {
         let _ = writeln!(self.o.out, "{s}");
     }
 
+    /// [`Self::line`] for a line that can quote a manifest: broken into rows on a terminal
+    /// ([`marked::own`]).
+    pub(crate) fn own(&mut self, parts: &[&str]) {
+        let s = self.checked(parts);
+        let _ = marked::own(self.o.out, &s);
+    }
+
+    /// The lines of `t`, each as [`Self::own`] prints it, checked: elsewhere than on a terminal what
+    /// [`Self::text`] prints, but nothing for an empty text.
+    pub(crate) fn own_text(&mut self, t: &str) {
+        let c = clean::text(t);
+        self.dirty |= !c.clean;
+        let lines: Vec<&str> = c.text.lines().collect();
+        let size = self.o.out.terminal();
+        let _ = marked::own_lines(self.o.out, size, &lines);
+    }
+
     /// One line with a third party's `words` in it, each part of the three checked. On a terminal
     /// the line has what is `before` and `after` them, and they stand on marked rows below it.
     pub(crate) fn quoted(&mut self, before: &[&str], words: &[&str], after: &[&str]) {
@@ -172,13 +189,13 @@ fn session_line(p: &mut Printer<'_, '_>, s: &Session) {
         (ModelKind::Scripted, Some(sha)) => {
             let turns = s.model.turns.unwrap_or_default().to_string();
             let tail = ["  scripted, driven, ", &turns, " turns, sha256 ", sha];
-            p.line(&[base.as_slice(), tail.as_slice()].concat());
+            p.own(&[base.as_slice(), tail.as_slice()].concat());
         }
         // The digest its library stores it under.
         (ModelKind::Library, Some(sha)) => {
-            p.line(&[base.as_slice(), &["  model sha256 ", sha]].concat());
+            p.own(&[base.as_slice(), &["  model sha256 ", sha]].concat());
         }
-        (ModelKind::None | ModelKind::Scripted | ModelKind::Library, _) => p.line(&base),
+        (ModelKind::None | ModelKind::Scripted | ModelKind::Library, _) => p.own(&base),
     }
 }
 
@@ -187,8 +204,7 @@ fn session_line(p: &mut Printer<'_, '_>, s: &Session) {
 /// scripted model declared driven; prints the session.
 pub fn session_start(c: &mut Client, text: &str, script: Option<&Path>, o: &mut Out<'_>) -> u8 {
     let unreadable = |path: &Path, msg: &str, o: &mut Out<'_>| {
-        let shown = clean::line(&path.display().to_string()).text;
-        let _ = writeln!(o.err, "sally: {shown}: {msg}");
+        marked::tell(o.err, &format!("sally: {}: {msg}", path.display()));
         EXIT_FAILED
     };
     let mut params = json!({"manifest": text});

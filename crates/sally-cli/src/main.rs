@@ -12,7 +12,7 @@ use sally_cli::approve::{Size, Tty, on_terminal, terminal_size};
 use sally_cli::client::{Client, Error, socket_path};
 use sally_cli::commands::{self, Out, failed};
 use sally_cli::given::Given;
-use sally_cli::marked::SizeOf;
+use sally_cli::marked::{Sink, SizeOf};
 use sally_cli::stdio;
 use sally_cli::streams::Sizes;
 use sally_cli::{
@@ -82,10 +82,10 @@ enum Cmd {
     /// Give a task to a harness with a model of the library, in a new session of a manifest.
     /// Approvals are answered in another terminal, never here: start `sally approve` there first,
     /// since while none runs each request is denied at once. The harness's output is shown as it
-    /// comes. On a terminal each row is printed with a mark before it, and sally's own lines have
-    /// none. A row can lack the mark where anything but sally moves the cursor (a key typed here
-    /// included), on a terminal made narrower, on one that tells a greater width than it has, and
-    /// on one that does not tell its width and has under 40 columns. Off a terminal nothing is
+    /// comes. On a terminal each row is printed with a mark before it, and sally's own lines begin
+    /// with none. A row can lack the mark where anything but sally moves the cursor (a key typed
+    /// here included), on a terminal made narrower, on one that tells a greater width than it has,
+    /// and on one that does not tell its width and has under 40 columns. Off a terminal nothing is
     /// marked: trust the exit status and `sally session changes`, not the text. Nothing is started
     /// when the output would go to a terminal that tells a width under 40 columns. The run ends with
     /// how the harness ended and what it staged. Exit 0 means that the harness reported it finished,
@@ -117,8 +117,8 @@ enum Cmd {
     },
     /// Ask a model of the library one prompt, in a session of its own with nothing in it: no
     /// folder, no network, no tool. It asks for consent on this terminal first. Every row of the
-    /// reply is printed with a mark before it, and sally's own lines have none. A row can lack the
-    /// mark where anything but sally moves the cursor (a key typed here included), on a terminal
+    /// reply is printed with a mark before it, and sally's own lines begin with none. A row can lack
+    /// the mark where anything but sally moves the cursor (a key typed here included), on a terminal
     /// made narrower, on one that tells a greater width than it has, on one that does not tell its
     /// width and has under 40 columns, and behind a pipe to a terminal, where sally breaks no long
     /// line. Nothing is started when the reply would go to a terminal that tells a width under 40
@@ -755,7 +755,7 @@ fn gated(
     manifest: &std::path::Path,
     accept: Option<&str>,
     paths: &Paths,
-    err: &mut dyn std::io::Write,
+    err: &mut dyn Sink,
 ) -> Result<String, u8> {
     let (store, config) = (paths.secrets_file(), paths.config_file());
     let files = local::Files {

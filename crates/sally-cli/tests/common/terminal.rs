@@ -13,6 +13,12 @@ use super::{Fake, stderr};
 /// The question asked on a terminal.
 pub const QUESTION: &str = "Start a session with this manifest? Type yes to start: ";
 
+/// What `screen` says, each line of `sally`'s own that was broken there put together again.
+#[allow(dead_code)] // Not every test binary that includes this module reads whole lines.
+pub fn rejoined(screen: &str) -> String {
+    screen.replace("\r\n  : ", "")
+}
+
 /// How long a step may take before the test gives up on it.
 pub const WAIT: Duration = Duration::from_secs(20);
 

@@ -432,19 +432,22 @@ fn summarized(
     let more = besides(&model, key.as_ref());
     let block = block_with(&valid, &more);
     let mut p = Printer::new(o);
-    p.text(&sally_core::manifest::summary(&valid.manifest));
+    p.own_text(&sally_core::manifest::summary(&valid.manifest));
     for line in &more {
-        p.line(&[line]);
+        p.own(&[line]);
     }
     if let Err(dirty) = block {
         return Ok(unshowable(p.o.err, &dirty));
     }
-    p.line(&["The value below accepts this text, this model and its templates. It does not cover the task."]);
+    p.own(&[
+        "The value below accepts this text, this model and its templates. ",
+        "It does not cover the task.",
+    ]);
     if key.is_some() {
-        p.line(&["It does not cover the key for the recording."]);
+        p.own(&["It does not cover the key for the recording."]);
     }
     let value: Digest = accept_value(&text, &model.digest, &model.templates);
-    p.line(&["accept ", value.as_hex()]);
+    p.own(&["accept ", value.as_hex()]);
     Ok(p.code())
 }
 

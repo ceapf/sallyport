@@ -215,7 +215,16 @@ that text; at launch, the CLI's own validation is a refusing gate (for `sally ma
   acknowledgement (HostRule, below), it says
   `allowed host rules C (some cover hosts anyone can register)`. With `model.gpu_layers: all` it
   ends `tools that run unasked F; the model runs on the graphics card.` No manifest text can start a
-  line, so the recap is genuine by its place. `sally manifest summary` prints none.
+  line, so the recap is genuine by its place. `sally manifest summary` prints none. On a terminal
+  a line that is longer than a row is broken before the terminal breaks it, and each of its rows
+  after the first starts with the mark `  : `: no manifest text starts a row that has none, so a
+  row that starts with `Recap: ` is the recap. What `sally manifest validate` and
+  `sally manifest summary` print, and what `sally` itself says of a manifest or a file it does not
+  take, are broken in the same way; what a refusal by `sallyd` quotes stands on marked rows of its
+  own (ARCHITECTURE section 4.1).
+  Elsewhere each line is whole. A terminal made narrower afterwards, one of fewer than 40 columns
+  that does not tell its size, one of fewer than 6 columns that nothing is asked on, and a pipe
+  that ends on a terminal break the lines without the mark.
 - **Consent.** Every launch from a manifest needs it, whatever its warnings. A given
   `--accept-manifest <sha256>` is the consent, on a terminal too, in place of a typed `yes`: it
   must be the SHA-256 of the exact text read. A malformed value fails (exit 2) before anything
@@ -225,10 +234,12 @@ that text; at launch, the CLI's own validation is a refusing gate (for `sally ma
   otherwise): the hash names the text, not the folders. `~` expands against `HOME` as given,
   so where `HOME`'s own path goes through a link, a `~` host cannot launch by hash (#255). With
   no flag, on a terminal (stdin is one and `/dev/tty` opens) the consent is `yes` typed after
-  the question, with typed-ahead input discarded; off a terminal a launch with no flag is
-  refused (exit 1). So a text changed after review (by a session that can write the folder
-  that holds it, through this manifest's mounts or another's) launches only with consent given
-  for that text; the consent is then the only defence, so a `yes` given without re-reading the
+  the question, with typed-ahead input discarded; a terminal that tells a width of fewer than 40
+  columns is refused before the block is shown (exit 1), as it would break the marked rows
+  itself; one that does not take the block and the question whole is refused too, and nothing is
+  read from it (exit 1); off a terminal a launch with no flag is refused (exit 1). So a text changed after review (by a session that can write the folder that
+  holds it, through this manifest's mounts or another's) launches only with consent given for that
+  text; the consent is then the only defence, so a `yes` given without re-reading the
   summary launches the rewrite. A hash that ships with a manifest (a script, a README line)
   launches it with no question; the summary is still printed; none planned.
 - **A run with a model.** `sally run --manifest <file> [--model <name|sha256>] "<task>"`, or with

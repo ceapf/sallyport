@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
 use super::*;
+use crate::testkit::same_on_terminals;
 
 const MAX: usize = 8;
 
@@ -79,6 +80,11 @@ fn a_file_that_cannot_be_read_is_named_with_the_reason() {
         // The path is escaped: one line, whatever its name.
         assert_eq!(err.lines().count(), 1, "{err}");
         assert!(!err.contains("quartz"), "{err}");
+        // A path can be a name that somebody else chose: it begins no row of its own.
+        let (_, [_, rows]) = same_on_terminals(|o| {
+            let _ = Given::File(&path).text(MAX, o.err);
+        });
+        assert!(rows.contains("\n  : "), "{rows}");
     }
     // Control: the file itself, by a folder that is a link.
     let folder = d.0.join("folder");
