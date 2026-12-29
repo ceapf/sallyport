@@ -405,6 +405,13 @@ impl Sessions {
         Ok(())
     }
 
+    /// How many sessions are live, as [`Self::is_live`] has it: from before anything of one is
+    /// created until its containers are confirmed gone, a failed start's too.
+    #[must_use]
+    pub fn held(&self) -> usize {
+        self.lock().held.len()
+    }
+
     /// Whether `id` is live: reserved and not released, or released with its instance or its
     /// harness still claimed.
     #[must_use]
@@ -1155,6 +1162,30 @@ mod tests {
         assert!(!s.is_live("b"));
         s.release("a");
         assert!(!s.is_live("a"));
+    }
+
+    /// Each session is counted from its reservation to its release, and a released one for as long
+    /// as its harness or its engine is claimed.
+    #[test]
+    fn the_sessions_held_are_counted_until_nothing_of_them_is_left() {
+        let s = Sessions::new(BIG, MANY);
+        assert_eq!(s.held(), 0);
+        for (id, count) in [("a", 1), ("b", 2), ("c", 3)] {
+            s.reserve(id, vec![], 0).unwrap();
+            assert_eq!(s.held(), count);
+        }
+        assert!(s.reserve("a", vec![], 0).is_err());
+        assert_eq!(s.held(), 3, "a refused one is not counted");
+        s.claim_harness("a").unwrap();
+        s.claim_instance("b").unwrap();
+        for id in ["a", "b", "c"] {
+            s.release(id);
+        }
+        assert_eq!(s.held(), 2);
+        s.free_harness("a");
+        assert_eq!(s.held(), 1);
+        s.free_instance("b");
+        assert_eq!(s.held(), 0);
     }
 
     #[test]

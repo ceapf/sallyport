@@ -237,6 +237,8 @@ impl Drop for Scratch {
 struct Fx {
     control: Arc<Control<Arc<Fake>>>,
     fake: Arc<Fake>,
+    /// What the launcher holds, beside what `fake` lists.
+    held: Arc<crate::sandbox::Sessions>,
     sink: Arc<Sink>,
     hub: Arc<Hub>,
     scratch: Scratch,
@@ -351,9 +353,11 @@ fn fx_of(
     let (sink, record) = recorder("");
     let fake = Arc::new(Fake::default());
     let hub = Arc::new(Hub::default());
+    let held = Arc::new(crate::sandbox::Sessions::new(100, 4));
     let control = Arc::new(Control::new(ControlParts {
         record,
         sessions: Arc::clone(&fake),
+        held: Arc::clone(&held),
         hub: Arc::clone(&hub),
         sessions_dir: Arc::new(sessions_dir),
         env: Arc::new(env()),
@@ -371,6 +375,7 @@ fn fx_of(
     Fx {
         control,
         fake,
+        held,
         sink,
         hub,
         scratch,
@@ -954,6 +959,19 @@ async fn sessions_list_records_the_request_then_lists() {
         json!({"socket": "control", "method": "sessions.list", "client": client()})
     );
     assert!(rows[0].debug.contains("session: None"));
+}
+
+/// Beside the sessions it lists, the reply counts those that the launcher holds, by itself: one
+/// that is starting is not listed yet.
+#[tokio::test]
+async fn sessions_list_says_how_many_the_launcher_holds() {
+    let f = fx("list-held");
+    let mut w = f.connect();
+    let r = w.call("sessions.list", json!({})).await;
+    assert_eq!(r["result"], json!({"sessions": [], "held": 0}), "{r}");
+    f.held.reserve("s-9", Vec::new(), 1).unwrap();
+    let r = w.call("sessions.list", json!({})).await;
+    assert_eq!(r["result"], json!({"sessions": [], "held": 1}), "{r}");
 }
 
 /// A request entry that cannot be written: no effect, no reply, the connection closes.

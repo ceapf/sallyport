@@ -1629,6 +1629,10 @@ request is `-32000` with `data`
   last entry, with `waiting_for`: its containers not yet confirmed gone, in stop order (absent
   when none is left). An instance its supervisor owns is `sp-infer-<id>`; one it does not own,
   or an abandoned cleanup's, is `sp-probe-infer-<id>` and `sp-infer-<id>`; then the workspace.
+  Beside them it has `held`, always: how many sessions the launcher holds a place for, listed or
+  not. A session is counted from before anything of it is created until its containers are
+  confirmed gone, so one that starts counts, and one whose failed start's containers could not be
+  removed does until `sallyd` ends.
 - `sessions.changes`: needs no manifest, so it serves a live and a stopped session alike, across
   restarts; it trusts only the directory names `sallyd` writes and fails closed on any other
   (`listing-failed`, `session.refuse`). Paths are escaped by `sallyd`.
@@ -1998,11 +2002,11 @@ engine and the harness get the same bytes as without it.
   right. `recording show --file FILE --key FILE` is for another computer: it compares with no log,
   says so, and shows the frames before the first bad one. Both read the key's file before they ask
   for the passphrase on the terminal, and `sally-keys` opens the session's key. `sallyd` has to say
-  that no session is there, before the passphrase is asked and again after it; with `--file` there
-  may be no `sallyd`, and without `XDG_RUNTIME_DIR` none is looked for. It names live sessions only: one that is still starting, containers that a
-  failed start left, and a session that starts after the second look are not seen (#640). The text
-  is untrusted: all of it is escaped, line ends too, and stands on marked rows, as a harness's
-  output does.
+  that no session is there, before the passphrase is asked and again after it: `sessions.list` lists
+  none and its `held` is 0; without a `held` nothing is shown. With `--file` there may be no
+  `sallyd`, and without `XDG_RUNTIME_DIR` none is looked for. A session whose start `sallyd` is still
+  checking, or that begins after the second look, is not noticed. The text is untrusted: all of it
+  is escaped, line ends too, and stands on marked rows, as a harness's output does.
 
 ## 5. Data flows
 

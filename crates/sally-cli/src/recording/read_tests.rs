@@ -202,7 +202,12 @@ fn did(run: impl FnOnce(&mut Out<'_>) -> u8) -> Did {
 
 /// A `sallyd` that has no session.
 fn idle(tag: &str) -> Fake {
-    daemon(tag, vec![Ok(json!({"sessions": []}))])
+    daemon(tag, vec![Ok(json!({"sessions": [], "held": 0}))])
+}
+
+/// One that lists none and holds one: a start, or what a failed one left.
+fn holding(tag: &str) -> Fake {
+    daemon(tag, vec![Ok(json!({"sessions": [], "held": 1}))])
 }
 
 /// One with a session.
@@ -211,7 +216,7 @@ fn busy(tag: &str) -> Fake {
                        "context": 8192});
     let live = json!({"id": "sess-9", "manifest": "t", "container": "c", "state": "running",
                       "model": model});
-    daemon(tag, vec![Ok(json!({"sessions": [live]}))])
+    daemon(tag, vec![Ok(json!({"sessions": [live], "held": 1}))])
 }
 
 const WHOLE: &str = "session sess-1: 4 frames, each whole and in its place\n";
@@ -613,6 +618,37 @@ fn a_long_text_is_shown_to_its_end() {
             })
             .collect();
         assert!(shown == escape(&text), "{}", shown.len());
+    }
+}
+
+/// A session that `sallyd` holds and does not list yet, or no more, counts as one that is there, at
+/// both looks; a `sallyd` that does not say how many it holds is not taken for one with none.
+/// Control: `a_recording_is_shown_escaped`, where it says 0 twice.
+#[test]
+fn nothing_is_shown_beside_a_session_that_is_held_and_not_listed() {
+    const HELD: &str = "a session is starting, or a container of a start that failed could not be \
+                        removed: try again, and if this stays, restart sallyd";
+    let site = Site::of("held", &made(ID));
+    let file = site.file();
+    for source in [Source::Session(ID, site.kept()), Source::File(&file)] {
+        let sallyd = holding("rd-held");
+        let did = site.show(source, &[&sallyd]);
+        assert_eq!((did.code, did.out.as_str()), (EXIT_REFUSED, ""));
+        assert!(did.err.contains(HELD), "{}", did.err);
+        assert!(did.asked.is_empty());
+
+        let (before, sallyd) = (idle("rd-free"), holding("rd-held2"));
+        let did = site.show(source, &[&before, &sallyd]);
+        assert_eq!((did.code, did.out.as_str()), (EXIT_REFUSED, ""));
+        assert!(did.err.contains(HELD), "{}", did.err);
+        assert_eq!(did.asked.len(), 1, "control: the second look");
+        assert_eq!(site.s.steps(), "", "the key was opened");
+
+        let older = daemon("rd-older", vec![Ok(json!({"sessions": []}))]);
+        let did = site.show(source, &[&older]);
+        assert_eq!((did.code, did.out.as_str()), (EXIT_REFUSED, ""));
+        assert!(did.err.contains("does not say"), "{}", did.err);
+        assert!(did.asked.is_empty());
     }
 }
 

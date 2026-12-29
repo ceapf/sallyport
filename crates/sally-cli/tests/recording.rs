@@ -430,7 +430,8 @@ fn rt_aud_08_a_changed_recording_is_refused_with_its_first_bad_frame() {
     control();
 }
 
-/// `sally recording show` opens and shows nothing while `sallyd` has a session: no passphrase is
+/// `sally recording show` opens and shows nothing while `sallyd` has a session, or holds one that it
+/// does not list: no passphrase is
 /// asked and `sally-keys` is not started. Without one it shows the text, of which nothing reaches
 /// the terminal but plain text on marked rows: no control character and no line that could be
 /// `sally`'s. Control: the text that was recorded has both.
@@ -439,7 +440,8 @@ fn rt_aud_08_a_recording_is_shown_escaped_and_only_without_a_session() {
     const ANSWER: &str =
         "\x1b[2J\x1b]0;t\x07\r\nsally: the harness reported that it is done \u{202e}";
     let live = Arc::new(AtomicBool::new(true));
-    let is_live = Arc::clone(&live);
+    let held = Arc::new(AtomicBool::new(true));
+    let (is_live, is_held) = (Arc::clone(&live), Arc::clone(&held));
     let f = Fake::new("rec-shw", move |req| {
         assert_eq!(req["method"], "sessions.list");
         let model = json!({"kind": "library", "driven": false, "sha256": "ab".repeat(32),
@@ -447,7 +449,8 @@ fn rt_aud_08_a_recording_is_shown_escaped_and_only_without_a_session() {
         let session = json!({"id": "s-9", "manifest": "t", "container": "c",
                              "state": "running", "model": model});
         let all = is_live.load(Ordering::SeqCst).then_some(session);
-        result(req, json!({"sessions": Vec::from_iter(all)}))
+        let held = u8::from(is_held.load(Ordering::SeqCst));
+        result(req, json!({"sessions": Vec::from_iter(all), "held": held}))
     });
     let h = Home::new("rec-shw");
     let bin = stand_in(&h, "bin");
@@ -460,14 +463,21 @@ fn rt_aud_08_a_recording_is_shown_escaped_and_only_without_a_session() {
     let of_file = ["recording", "show", "--file", &file, "--key", &key];
     let runs = [&of_session[..], &of_file[..]].map(|a| a.iter().map(|a| (*a).to_owned()).collect());
     let runs: [Vec<String>; 2] = runs;
-    for args in &runs {
-        let (code, err, screen) = OnTerminal::spawn_copy_on(&f, &h, &sally, args, 60).end_seen();
-        assert_eq!((code, screen.as_str()), (Some(1), ""), "{err}");
-        assert!(err.contains("a session is there"), "{err}");
+    for (listed, why) in [
+        (true, "a session is there"),
+        (false, "a session is starting"),
+    ] {
+        live.store(listed, Ordering::SeqCst);
+        for args in &runs {
+            let run = OnTerminal::spawn_copy_on(&f, &h, &sally, args, 60);
+            let (code, err, screen) = run.end_seen();
+            assert_eq!((code, screen.as_str()), (Some(1), ""), "{err}");
+            assert!(err.contains(why), "{err}");
+        }
     }
     assert!(!bin.join("args").exists(), "a key was opened");
 
-    live.store(false, Ordering::SeqCst);
+    held.store(false, Ordering::SeqCst);
     for args in &runs {
         let mut run = OnTerminal::spawn_copy_on(&f, &h, &sally, args, 60);
         run.shows("passphrase of the private key (not shown): ");

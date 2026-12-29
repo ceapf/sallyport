@@ -15,7 +15,7 @@ use sally_core::model::fit::EngineSize;
 use sally_core::recording::{End, Kind, open};
 use sallyd::llm::engine::Limits;
 use sallyd::recording::{RecordingStart, SessionKey};
-use sallyd::sandbox::EngineKind;
+use sallyd::sandbox::{CleanupSchedule, EngineKind};
 use sallyd::session::{ModelStart, NotAlone, SessionInfo, StartError};
 
 use super::library_model::{engines, stored};
@@ -422,6 +422,15 @@ fn rt_aud_08_a_recorded_session_lives_alone() {
 /// [`engines`] whose podman is the script `body` in the new folder `dir`, which it is given with
 /// the real one's path. `$v` in it is the command that podman is asked for.
 fn engines_over(dir: &Path, body: impl FnOnce(&str, &str) -> String) -> Cx {
+    engines_cleaning(dir, CleanupSchedule::PRODUCTION, body)
+}
+
+/// [`engines_over`] whose failed starts are cleaned up with the pauses of `cleanup`.
+fn engines_cleaning(
+    dir: &Path,
+    cleanup: CleanupSchedule,
+    body: impl FnOnce(&str, &str) -> String,
+) -> Cx {
     let _ = std::fs::remove_dir_all(dir);
     std::fs::create_dir_all(dir).unwrap();
     let wrapped = |real: &Path| {
@@ -440,7 +449,7 @@ fn engines_over(dir: &Path, body: impl FnOnce(&str, &str) -> String) -> Cx {
     cx_logging(
         test_image(),
         |x| {
-            *x = Lx::with_podman(wrapped);
+            *x = Lx::with_podman_and_cleanup(wrapped, cleanup);
             x.events.clone()
         },
         Some(as_engine(engine_image("valid"))),
@@ -510,6 +519,62 @@ fn rt_aud_08_a_recorded_session_does_not_start_beside_what_a_failed_start_left()
         stopped(&mut w, &id).await;
         c.x.assert_no_crash();
     });
+}
+
+/// What `sally recording show` asks for: `sessions.list` counts what it does not list, a session
+/// whose container is still being created, and one whose start failed and whose container is there
+/// after the last try to remove it. Control: in-test, the count is 0 before a session and once it
+/// has ended, and 1 while it is listed.
+#[test]
+fn rt_aud_08_a_list_counts_the_sessions_that_it_does_not_name() {
+    /// Ten tries, about 7 s each, on a machine that has other tests to run.
+    const LAST_TRY: Duration = Duration::from_secs(300);
+    const SHORT: CleanupSchedule = CleanupSchedule::with_pauses([Duration::from_millis(100); 9]);
+    let (dir, _cleanup) = scratch("counts");
+    rt().block_on(async {
+        let c = engines_cleaning(&dir, SHORT, |at, _| {
+            format!(
+                "if [ \"$v\" = create ] && [ -e '{at}/park' ]; then : >'{at}/parked'\n\
+                 while [ -e '{at}/park' ]; do sleep 0.1; done; fi\n\
+                 if [ -e '{at}/stuck' ]; then case \"$v\" in start|kill|rm) exit 125 ;; esac; fi"
+            )
+        });
+        let none = json!({"sessions": [], "held": 0});
+        let one = json!({"sessions": [], "held": 1});
+        let mut w = c.connect();
+        assert_eq!(list(&mut w).await, none, "control");
+
+        std::fs::write(dir.join("park"), b"").unwrap();
+        let mut other = c.connect();
+        let (id, ()) = tokio::join!(created(&mut other, json!({"manifest": HEADER})), async {
+            until_done(&c.x, "a create", || dir.join("parked").exists()).await;
+            assert_eq!(list(&mut w).await, one, "while it is created");
+            std::fs::remove_file(dir.join("park")).unwrap();
+        });
+        let listed = list(&mut w).await;
+        assert_eq!(listed["sessions"][0]["id"], *id, "control: {listed}");
+        assert_eq!(listed["held"], 1, "{listed}");
+        stopped(&mut w, &id).await;
+        assert_eq!(list(&mut w).await, none, "control: once it has ended");
+
+        std::fs::write(dir.join("stuck"), b"").unwrap();
+        let r = w.call("sessions.create", json!({"manifest": HEADER})).await;
+        assert!(r.get("error").is_some(), "{r}");
+        let end = std::time::Instant::now() + LAST_TRY;
+        while all(&c, "sandbox.cleanup_abandoned").is_empty() {
+            assert!(std::time::Instant::now() < end, "the last try");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(c.x.listed(), "control: its container is there");
+        assert_eq!(list(&mut w).await, one, "after the last try");
+        std::fs::remove_file(dir.join("stuck")).unwrap();
+        c.x.assert_no_crash();
+    });
+}
+
+/// The result of `sessions.list`.
+async fn list(w: &mut Wire) -> Value {
+    w.call("sessions.list", json!({})).await["result"].clone()
 }
 
 /// A session whose recording's file cannot be made does not start: something has its name already,

@@ -43,13 +43,14 @@ pub enum RecordingCmd {
     /// for a recording that was brought to another computer. A session's recording is checked first,
     /// as `verify` does, and one that is not right is not shown; `--file` checks its frames alone
     /// and shows those before the first bad one. The passphrase of your private key is asked on
-    /// this terminal. sallyd has to say that no session is there; with `--file` it need not run.
-    /// It does not name a session that is still starting, and none that starts later is noticed:
-    /// start none meanwhile. The text is untrusted: each byte that is not plain text is shown as an
-    /// escape. Off a terminal it goes to the output unlocked: keep such a file as you keep the key.
-    /// Exit 1 while a session is there, or when the recording, the key's file or the passphrase is
-    /// of no use; 2 when one of the files cannot be read, sallyd does not say, sally-keys gives no
-    /// answer, or the output takes no more.
+    /// this terminal. sallyd has to say, before that and after it, that no session is there, none is
+    /// starting and nothing of a failed start is left; with `--file` it need not run. A session that
+    /// begins later is not noticed: start none meanwhile. The text is untrusted: each byte that is
+    /// not plain text is shown as an escape. Off a terminal it goes to the output unlocked: keep such
+    /// a file as you keep the key. Exit 1 while a session is there or sallyd does not say how many it
+    /// holds, or when the recording, the key's file or the passphrase is of no use; 2 when one of the
+    /// files cannot be read, sallyd does not answer, sally-keys gives no answer, or the output takes
+    /// no more.
     Show {
         /// The session's id.
         #[arg(required_unless_present = "file")]

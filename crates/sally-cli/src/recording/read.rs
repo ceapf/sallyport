@@ -251,14 +251,17 @@ pub struct Show<'a> {
     pub size: Option<SizeOf<'a>>,
 }
 
-/// Whether `sallyd` names no session beside what is shown. It has to say so for a session of this
-/// computer. For a file there may be no `sallyd`: a socket that is not there, or that nobody
-/// listens at, or no `XDG_RUNTIME_DIR` to look for it in. One that is there and names a session, or
-/// does not say, refuses it all the same.
+/// Why nothing is shown when `sallyd` lists no session and does not hold none.
+const HELD: &str = "a session is starting, or a container of a start that failed could not be \
+                    removed: try again, and if this stays, restart sallyd";
+
+/// Whether `sallyd` has no session beside what is shown: it lists none and holds a place for none.
+/// It has to say so for a session of this computer. For a file there may be no `sallyd`: a socket
+/// that is not there, or that nobody listens at, or no `XDG_RUNTIME_DIR` to look for it in. One
+/// that is there and has a session, or does not say, refuses it all the same.
 ///
-/// What this does not see: a session that is still starting, containers that a failed start left,
-/// a session that starts later, and for a file a `sallyd` whose folder that variable does not name.
-/// TODO(#640): an answer of `sallyd` that covers them.
+/// What this does not see: a session whose start `sallyd` is still checking, one that begins later,
+/// and for a file a `sallyd` whose folder that variable does not name.
 fn alone(
     source: Source<'_>,
     connect: &mut dyn FnMut() -> Result<Client, Error>,
@@ -266,12 +269,19 @@ fn alone(
     let listed =
         connect().and_then(|mut c| call::<Sessions>(&mut c, method::SESSIONS_LIST, json!({})));
     let e = match listed {
-        Ok(all) if all.sessions.is_empty() => return Ok(()),
-        Ok(_) => {
-            return Err(Stop::refused(
-                "a session is there, and a recording is shown only while none is: stop it first"
-                    .to_owned(),
-            ));
+        Ok(all) => {
+            let why = match (all.sessions.is_empty(), all.held) {
+                (true, Some(0)) => return Ok(()),
+                (true, Some(_)) => HELD,
+                (true, None) => {
+                    "sallyd does not say how many sessions it holds: restart it, so that the one \
+                     that belongs to this sally runs"
+                }
+                (false, _) => {
+                    "a session is there, and a recording is shown only while none is: stop it first"
+                }
+            };
+            return Err(Stop::refused(why.to_owned()));
         }
         Err(e) => e,
     };

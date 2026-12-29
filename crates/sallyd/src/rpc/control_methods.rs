@@ -370,8 +370,10 @@ impl<S: SessionSet> Control<S> {
             Call::Input(i) => self.input(i, conn, id).await,
             Call::Chat(c) => self.chat(c, conn, id).await,
             Call::List => {
+                // Counted after the list: one that is listed meanwhile, or starts, is in the count.
                 let sessions = self.p.sessions.list().iter().map(session).collect();
-                Done::Ok(value(&Sessions { sessions }))
+                let held = Some(self.p.held.held());
+                Done::Ok(value(&Sessions { sessions, held }))
             }
             Call::Stop(id) => self.stop(&id, conn.client).await,
             Call::Changes(id) => self.changes(id, conn.client).await,

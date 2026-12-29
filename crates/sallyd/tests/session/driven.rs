@@ -219,6 +219,7 @@ async fn drive_over_control(r: &Rx, id: &str) -> Value {
             AuditLevel::default(),
         ),
         sessions: Arc::clone(&r.reg),
+        held: Arc::clone(&r.x.sessions),
         hub: Arc::new(Hub::default()),
         sessions_dir: Arc::new(sallyd::sandbox::open_sessions(&state).unwrap()),
         env: Arc::new(r.x.f.env.clone()),
