@@ -256,7 +256,8 @@ fn rt_aud_08_a_recording_that_cannot_be_is_refused_before_anything_starts() {
         // What the manifest alone shows is the validator's to refuse, for this door too.
         for conflict in [
             "  level: actions\n",
-            "secrets:\n  - {name: a, hosts: [a.example]}\n",
+            "secrets:\n  - name: GITHUB_TOKEN\n    inject: {host: mock.test, header: Authorization, \
+             format: \"Bearer {value}\"}\n",
         ] {
             let before = c.x.events.all().len();
             let mut p = right.clone();
@@ -519,6 +520,7 @@ fn rt_aud_08_a_recorded_chat_is_in_the_file_as_the_log_says() {
         let mut p = recorded(&model, OWNER[0]);
         p["manifest"] = json!(asking(&staged));
         p["harness"] = json!({"task": TASK_TEXT});
+        p["lifetime"] = json!("connection");
         let id = created(&mut w, p).await;
         let s = c.reg.list()[0].clone();
         let at = file(&c, &id);
@@ -604,6 +606,8 @@ fn rt_aud_08_a_recorded_chat_is_in_the_file_as_the_log_says() {
 
         let from = c.x.events.all().len();
         let plain = json!({"manifest": HEADER, "model": model});
+        // The first connection has the notice of its session's end before any answer.
+        let mut w = c.connect();
         let id = created(&mut w, plain).await;
         let s = c.reg.list()[0].clone();
         assert_status(&ask(&c.x, &s, &body(said[0], false)).await, "200");
