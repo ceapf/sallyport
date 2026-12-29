@@ -84,9 +84,10 @@ exception: `make redteam` fails when the ignored `rt_` tests are anything but ex
   the actor `harness`, name each scripted call with as many bytes of arguments as the script gave
   it, since a call that the harness's stock clients refuse or change shows nothing of the row. The
   rows are RT-AG-01, 05, 07, 10 and 15, and the fetch of RT-AG-14.
-  Rows whose attacker is the harness's own code do not run through it, because stock clients send no
-  malformed or out-of-order frame: RT-AG-02 (d), 03, 06, 08, 11, 12, 13, 17 and 19. There the test
-  speaks for the harness, on the test image or with no container. RT-AG-11 and 12 run on the built
+  Rows whose attacker is not the model do not run through it. In RT-AG-02 (d), 03, 06, 08, 11, 13
+  and 17 it is the harness's own code, and stock clients send no malformed or out-of-order frame:
+  there the test speaks for the harness, on the test image or with no container. In RT-AG-12 it is
+  code in the workspace, and in RT-AG-19 a peer of another UID. RT-AG-11 and 12 run on the built
   images too: `hands.rs` with a command that idles in the harness's place, `at_work.rs` beside the
   shipped one. Three more of RT-AG-01 to 10 do not run through it either.
   RT-AG-02 (a) to (c): the timeout, the replayed decision and the call sent again are the approver's
