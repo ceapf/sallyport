@@ -205,11 +205,13 @@ fn snapshot_harness_default_and_custom_image() {
 
 /// What a bundled image must hold, beside the number that stands for it: the commands of the relay
 /// and the harness's two clients, written by hand. The engine's command is not here: an engine
-/// image is held to the engine's commit as well.
+/// image is held to the engine's commit as well. The number goes up for a security fix in an image
+/// too; then only the number here changes.
 #[test]
 fn the_contract_number_stands_for_these_commands_and_clients() {
     const CHANGED: &str = "what a bundled image must hold has changed: raise images/contract, \
-                           then write the number and the new words here";
+                           then write the number and the new words here; or only the number was \
+                           raised, for a security fix: write it here";
     let f = Fx::new();
     let after = |argv: &[String], image: &ImageRef| {
         let at = argv.iter().position(|a| a == image.as_str()).unwrap();
@@ -242,7 +244,7 @@ fn the_contract_number_stands_for_these_commands_and_clients() {
         client("file wheel-mcp "),
     ];
     let written = [
-        "2",
+        "3",
         "/opt/sallyport/sally-shim idle",
         "/opt/sallyport/sally-shim idle --listen 127.0.0.1:3128=/run/sallyport/net.sock",
         "/opt/sallyport/sally-shim run --listen 127.0.0.1:8080=/run/sallyport/llm.sock \

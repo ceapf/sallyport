@@ -179,5 +179,6 @@ issues, comments and CI output.
 - Commits: Conventional Commits (`feat(egress): …`, `test(redteam): …`, `sec(sandbox): …` for hardening). One logical change per commit. Sign-off line (DCO).
 - Commits carry Signed-off-by only. No co-author or tool trailers. PR descriptions carry no tool footer.
 - Branch per milestone task: `m1/egress-policy`. PRs into `main` only with CI green.
+- `images/contract` goes up by one when what `sallyd` expects of a bundled image changes, and when a security fix changes what goes into one: `sallyd` then refuses the installed images built before it. A pull request that changes what goes into an image and leaves the number as it is has this line in its description, with the reason in words: `Image contract: not raised, no security fix here: <why>`. The line stands for the whole pull request, so look at it again after every push. CI checks that it is there (`scripts/image-contract.sh`), and the review whether it is true; after a correction of the description, run the job `doctor-syntax` again.
 - Audit event names: `noun.verb` (`egress.deny`, `tool.pending`, `model.refuse`). RPC methods: `noun.verb`.
 - Paths in user-facing messages are host realpaths; in sandbox-facing messages, guest paths.

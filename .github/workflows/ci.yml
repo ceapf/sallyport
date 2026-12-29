@@ -258,6 +258,11 @@ jobs:
   doctor-syntax:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    # The second is for the step that reads the pull request's description. No other step that runs a
+    # command holds the token (the checkout has it by its default, and does not leave it behind).
+    permissions:
+      contents: read
+      pull-requests: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -282,6 +287,23 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: bash scripts/check-trailers.sh "$BASE_SHA" "$HEAD_SHA"
+      # A change to what goes into an image raises images/contract, or the description says why not.
+      # The description is read as it is now, not as the event had it, so after a correction it is
+      # enough to run the job again. The base is the target branch as the checkout fetched it: the
+      # event's own copy may be older than what the pull request already holds of it.
+      - name: the images' contract number is raised, or the description says why not
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          NUMBER: ${{ github.event.pull_request.number }}
+          BASE_REF: ${{ github.base_ref }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$REPO/pulls/$NUMBER" --jq '.body // ""' >"$RUNNER_TEMP/description"
+          bash scripts/image-contract.sh check "refs/remotes/origin/$BASE_REF" "$HEAD_SHA" \
+            "$RUNNER_TEMP/description"
       # The reference harness: its tests, lint and type check, with the wheels its image holds. Here
       # and not in a job of its own, because a job the ruleset does not name blocks no merge. It is
       # the last step: it runs third-party packages, by hash, and no later step of this job's own

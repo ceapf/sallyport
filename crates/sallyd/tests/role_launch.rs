@@ -1247,10 +1247,10 @@ fn creates(dir: &Path) -> usize {
     verbs(dir).iter().filter(|v| *v == "create").count()
 }
 
-/// RT-SUP-08: a bundled image of another contract number, and one with no label, is refused
-/// `image-mismatch` for every role before anything is created. The first one has another engine
-/// commit too: as an inference image it is refused for its contract first. Controls: the same
-/// harness and instance launch with the right labels, and the refusals freed their claims.
+/// RT-SUP-08: a bundled image of another contract number, higher or lower, and one with no label,
+/// is refused `image-mismatch` for every role before anything is created. The first one has another
+/// engine commit too: as an inference image it is refused for its contract first. Controls: the
+/// same harness and instance launch with the right labels, and the refusals freed their claims.
 #[test]
 fn rt_sup_08_a_bundled_image_of_another_contract_is_refused_for_every_role() {
     let (dir, _cleanup) = scratch("contract");
@@ -1261,8 +1261,12 @@ fn rt_sup_08_a_bundled_image_of_another_contract_is_refused_for_every_role() {
             "LABEL sallyport.contract={other}\nLABEL sallyport.engine-commit={}\n",
             "0".repeat(40)
         );
+        // An image built before the last raise, and so without the fix that it stands for.
+        let older = sally_core::image_contract::IMAGE_CONTRACT - 1;
+        let old = image_with(&format!("LABEL sallyport.contract={older}\n"));
         let bad = [
             (image_with(&both), other.to_string()),
+            (old, older.to_string()),
             (image_without_labels(), "missing".to_owned()),
         ];
         let v = x.f.load("");
@@ -1292,7 +1296,7 @@ fn rt_sup_08_a_bundled_image_of_another_contract_is_refused_for_every_role() {
         let events: Vec<String> = x.events.all().into_iter().map(|(e, _)| e).collect();
         let wrote = events[from..].iter().filter(|e| *e != "infer.load");
         let wrote: Vec<&String> = wrote.collect();
-        assert_eq!(wrote, ["sandbox.refuse"; 6], "{events:?}");
+        assert_eq!(wrote, ["sandbox.refuse"; 9], "{events:?}");
         let harness = x.launcher.launch_harness(x.harness(&v, "contract"));
         let harness = harness.await.expect("control: the harness launches");
         let engine = x.inference(x.model(), "contract");
