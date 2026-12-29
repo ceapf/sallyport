@@ -182,7 +182,7 @@ pub fn within(declared: Option<u64>, cap: u64) -> bool {
 }
 
 /// Origin-form only: a path starting with `/`, no scheme and no authority. `*` and the
-/// absolute and authority forms are refused.
+/// absolute and authority forms are refused (RT-SEC-03).
 fn origin_form(uri: &Uri) -> bool {
     uri.scheme().is_none()
         && uri.authority().is_none()
@@ -197,7 +197,7 @@ fn is_method(method: &Method, want: &Method) -> bool {
     method.as_str().eq_ignore_ascii_case(want.as_str())
 }
 
-/// Exactly one `Host`, naming the CONNECT authority.
+/// Exactly one `Host`, naming the CONNECT authority (RT-SEC-03).
 fn check_host(headers: &HeaderMap, connect: &Authority) -> Result<(), Reason> {
     let mut all = headers.get_all(header::HOST).iter();
     let (Some(host), None) = (all.next(), all.next()) else {

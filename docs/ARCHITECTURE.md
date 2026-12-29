@@ -2665,9 +2665,9 @@ sallyport/
     `transfer-encoding`, `content-length`, `unexpected-body`, `unknown-field`, `bad-value`,
     `missing-field`, `too-many`, `too-deep`, `non-text-part`, `n-must-be-1`, `token-limit`,
     `body-too-large` (a schema, named by `field`), `body-error`; 404 `not-found`; 408
-    `body-timeout`; 411 `length-required`; 413 `body-too-large`; 431 `head-too-large`; no reply: `head-timeout`, `incomplete-head`,
-    `http-error`, `head-mismatch`, `audit-failed` (an earlier entry of the request could not be
-    written), `peer-uid` (`{reason, uid}`).
+    `body-timeout`; 411 `length-required`; 413 `body-too-large`; 431 `head-too-large`; no reply:
+    `head-timeout`, `incomplete-head`, `http-error`, `head-mismatch`, `audit-failed` (an
+    earlier entry of the request could not be written), `peer-uid` (`{reason, uid}`).
   - `llm.response` (detail): `{status, bytes, content_mac}` before a whole reply; `{status, stream:
     true, events, bytes, content_mac, cut, peer_gone}` after a stream ends (a peer that is gone
     ends it at once), with `reason` when it was cut; `{status: null, peer_gone: true}` when the peer
@@ -2679,8 +2679,9 @@ sallyport/
     `reasoning_content` was left out of the reply: its bytes, never its text, in the events
     read so far, or in a whole reply that was read to its end, also when one of them was then
     refused (`bad-tool-call`). So a reply that was not streamed and was cut has none, whatever the
-    engine had sent. A `reasoning_content` that is no string is a malformed reply. A chat under way when the server stops is cut: `reason:
-    session-stop`, with `status: null` when nothing was sent, else `cut: true`. When the
+    engine had sent. A `reasoning_content` that is no string is a malformed reply. A chat under way
+    when the server stops is cut: `reason: session-stop`, with `status: null` when nothing was sent,
+    else `cut: true`. When the
     server stops since the engine is lost, the reason is `model-lost`, and a chat that was sent
     nothing gets its 502. A chat's answer that was ready before the stop is still sent. All this ends
     within the 2 s that the server's shutdown waits; a chat still there is aborted (one whose
@@ -2708,20 +2709,21 @@ sallyport/
   through the proxy that adds them. A shell command's connections, if any, reach the proxy on
   their own, to hosts the prompt cannot know, and each is decided and logged there (its
   `egress.request` names the grant used). An MCP call is relayed to a declared server, which the
-  validator gives no secret-like env (`secret-like-env`). Model text (a reason) is a separate one-line field: quoted, escaped
-  only up to its 500-char cut (the tail names the raw bytes left and their hash), labelled
-  untrusted; it is never part of the action. A prompt goes to a client as fields (`call`,
-  `action`, `note`, `risk_tags`, `full`), never as text laid out by the broker; an older CLI
-  that expects the laid-out text cannot read a prompt, answers none, and its prompts time out,
-  which denies them. `sally approve` lays a prompt out itself (`approve::layout`): its own lines start at
-  the left edge, and every row of request text (the note, then the action, then a cut action's
-  full text) is printed behind a gutter (`  | `), wrapped by the CLI to the terminal's width
-  (one column to spare), never inside an escape or a marked run, so no row of request text
-  starts where a broker line does. A prompt taller than the screen is shown in pages, a cut
-  action's full text in the cut action's place; each page names the approval, the prompt's rows it
-  holds, of how many, and the row the action starts at. Below a page, an empty or blank line goes
-  on, `deny` and `deny-all` answer, and anything else, `approve` too, shows the page again;
-  typed-ahead input is discarded before each one. Only after the last page is `approve` offered.
+  validator gives no secret-like env (`secret-like-env`). Model text (a reason) is a separate
+  one-line field: quoted, escaped only up to its 500-char cut (the tail names the raw bytes left
+  and their hash), labelled untrusted; it is never part of the action. A prompt goes to a client
+  as fields (`call`, `action`, `note`, `risk_tags`, `full`), never as text laid out by the
+  broker; an older CLI that expects the laid-out text cannot read a prompt, answers none, and its
+  prompts time out, which denies them. `sally approve` lays a prompt out itself
+  (`approve::layout`): its own lines start at the left edge, and every row of request text (the
+  note, then the action, then a cut action's full text) is printed behind a gutter (`  | `),
+  wrapped by the CLI to the terminal's width (one column to spare), never inside an escape or a
+  marked run, so no row of request text starts where a broker line does. A prompt taller than the
+  screen is shown in pages, a cut action's full text in the cut action's place; each page names
+  the approval, the prompt's rows it holds, of how many, and the row the action starts at. Below a
+  page, an empty or blank line goes on, `deny` and `deny-all` answer, and anything else, `approve`
+  too, shows the page again; typed-ahead input is discarded before each one. Only after the last
+  page is `approve` offered.
   The terminal's size is read again after every line typed: when it changed since the screen was
   printed, only a deny is taken, and the prompt starts again at its first page. A screen the
   terminal does not take denies the prompt. After the last page, and above every question asked
@@ -2762,8 +2764,8 @@ sallyport/
     while it was recorded is answered `withdrawn`: the call was denied; once the decision has
     settled the call, in the lock section just before it answers, nothing is kept for the call
     and a later withdraw writes nothing, even one that lands before the answer is delivered (a
-    cancel never drops a running call). The session's stop withdraws every pending prompt, and every decision
-    in flight as above, before its `session.stop`, and from then on no call queues
+    cancel never drops a running call). The session's stop withdraws every pending prompt, and every
+    decision in flight as above, before its `session.stop`, and from then on no call queues
     (`approval.deny session-stopping`). A wait dropped by teardown leaves the queue at once with
     no entry; since the stop withdraws first, that is only a crash's path. Only live calls
     (begun, not yet ended) keep a withdraw, so the harness cannot grow that state. Decisions of

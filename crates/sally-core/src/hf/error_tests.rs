@@ -50,7 +50,8 @@ fn every_variant_has_its_code() {
     assert_eq!(codes.len(), cases.len(), "two variants share a code");
 }
 
-/// No hf code is a detect, GGUF or library code.
+/// No hf code is one of these six detect, GGUF and library codes. All codes that a pull can end
+/// with are compared in sallyd (`every_pull_reason_code_is_distinct`).
 #[test]
 fn no_code_collides_with_the_model_codes() {
     let others = [
