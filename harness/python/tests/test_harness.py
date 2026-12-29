@@ -49,6 +49,19 @@ def test_a_turn_without_a_tool_call_ends_the_run_with_success(tmp_path: Path) ->
     assert ran.calls() == []
 
 
+@pytest.mark.parametrize("text", [None, "", "  \n"])
+@pytest.mark.parametrize("before", [[], [says("I read it.", READ)]], ids=["first", "after a call"])
+def test_a_turn_with_neither_a_call_nor_an_answer_fails_the_run(
+    tmp_path: Path, before: list[dict[str, object]], text: str | None
+) -> None:
+    # The turn of `test_a_turn_without_a_tool_call_ends_the_run_with_success`, but for its text.
+    ran = run(tmp_path, [*before, says(text)])
+    assert (len(ran.requests), len(ran.calls())) == (len(before) + 1, len(before))
+    # What the model did say is printed all the same.
+    assert ran.out == ("I read it.\n" if before else "") + (f"{text}\n" if text else "")
+    ran.failed_with("the model ended its turn without an answer")
+
+
 def test_a_tool_call_runs_and_its_result_goes_to_the_model(tmp_path: Path) -> None:
     ran = run(tmp_path, [says("I read it.", READ), says("It holds text.")])
     assert (ran.status, ran.err) == (0, "")
