@@ -197,6 +197,8 @@ pub(super) struct Upstream {
     stall: bool,
     /// When notified, closes (`close_notify`) without having read a request.
     hangup: Option<Arc<tokio::sync::Notify>>,
+    /// Sent as soon as its handshake is done, before it reads a request.
+    early: String,
     flood: Option<Flood>,
 }
 
@@ -229,6 +231,9 @@ impl Upstream {
             hangup.notified().await;
             let _ = tls.shutdown().await;
             *self.ended.lock().unwrap() += 1;
+            return;
+        }
+        if tls.write_all(self.early.as_bytes()).await.is_err() || tls.flush().await.is_err() {
             return;
         }
         let mut buf = Vec::new();
@@ -365,6 +370,7 @@ pub(super) struct Opts {
     pub(super) fail_on: Option<&'static str>,
     pub(super) stall: bool,
     pub(super) hangup: Option<Arc<tokio::sync::Notify>>,
+    pub(super) early: String,
     pub(super) flood: Option<Flood>,
     /// The granted secret's value.
     pub(super) value: String,
@@ -385,6 +391,7 @@ impl Default for Opts {
             fail_on: None,
             stall: false,
             hangup: None,
+            early: String::new(),
             flood: None,
             value: value(0),
         }
@@ -420,6 +427,7 @@ pub(super) fn rig(o: Opts) -> Rig {
         ended: Arc::default(),
         stall: o.stall,
         hangup: o.hangup,
+        early: o.early,
         flood: o.flood,
     };
     let (seen, dials, ended) = (

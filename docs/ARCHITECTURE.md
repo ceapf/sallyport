@@ -2288,8 +2288,8 @@ sallyport/
   long as it likes. What draws on the same budget in that turn waits too. A time limit around such a
   read is looked at without it: tokio's `timeout` is, and hyper is given a timer for a head that is
   (`intercept_parts.rs`). The idle limits and the stop do draw on it, each beside the read in a
-  `select!`, and hold by its order: the stop is looked at before the bytes, or no order is fixed, so
-  that the bytes do not come first every time.
+  `select!`, and hold by its order: the stop, and an intercepted tunnel's idle limit, are looked at
+  before the bytes; a spliced tunnel fixes no order, so that the bytes do not come first every time.
   A proxy that leaves is told apart from one that ended its sending half, and a client's read that
   failed reaches the proxy as an error, never as an end. The thread has `max_connections + 65`
   places, each taken before an accept and given back once that stream is closed, so clients that
@@ -2450,13 +2450,14 @@ sallyport/
   per tunnel, used for one request at a time, never pooled or replayed; an upstream close between
   requests ends the tunnel (`closed`). When the upstream connection ends, a response in flight is
   still delivered whole, then the tunnel closes (`closed`) without waiting for the client; a
-  request that arrives after the upstream closed is not forwarded and not counted. If its head was
-  read by then, or a part of it and it is the tunnel's first, it gets `egress.close
+  request that arrives after the proxy has read that close is not forwarded and not counted. If its
+  head was read by then, or a part of it and it is the tunnel's first, it gets `egress.close
   upstream-closed`, then 502 (from the 9a-2 review); otherwise the tunnel closes with the request
-  unread and no reply. A request whose entry was being written when the upstream closed is audited
-  and counted, though not sent: the entry comes first. A head that hyper refuses after the upstream
-  ended (too large, garbled, or stalled once started) is still audited and ends the tunnel `limit` or
-  `refused`, as it would with the upstream up (9a-2).
+  unread and no reply. A request that the proxy took before it had read the upstream's close, or
+  whose entry was being written then, is audited and counted, though it may never be sent: the entry
+  comes first. A head that hyper refuses after the upstream ended (too large, garbled, or stalled
+  once started) is still audited and ends the tunnel `limit` or `refused`, as it would with the
+  upstream up (9a-2).
   - Request head rules, in order: (1) check as received — not `CONNECT`, HTTP/1.1, origin-form
     target only (absolute, authority and `*` forms are 400 `malformed`), exactly one `Host`,
     normalized like a CONNECT target and naming the CONNECT host (port omitted only when the

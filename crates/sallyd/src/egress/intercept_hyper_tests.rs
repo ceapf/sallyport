@@ -200,6 +200,50 @@ async fn a_first_request_beside_the_upstreams_close_is_not_audited() {
     }
 }
 
+/// Bytes that the upstream sends before a tunnel's first request answer nothing: hyper fails the
+/// connection for them. The tunnel ends, whether a request is there by then or not, and nothing of
+/// them reaches the client.
+#[tokio::test]
+async fn bytes_sent_before_the_first_request_end_the_tunnel() {
+    let head = "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n";
+    // A whole reply, and the start of one.
+    for early in [format!("{head}\r\nSMUGGL"), head.to_owned()] {
+        for request in [String::new(), get("/echo", "")] {
+            let d = Opts::default();
+            let r = rig(Opts {
+                early: early.clone(),
+                // Long, so that no limit ends the tunnel.
+                limits: Limits {
+                    head: Duration::from_secs(30),
+                    idle: Duration::from_secs(30),
+                    ..d.limits
+                },
+                ..d
+            });
+            let (_, tls, task) = r.open(443).await;
+            let mut tls = tls.unwrap();
+            // They were sent before this: were they not, the request would be forwarded.
+            tls.write_all(request.as_bytes()).await.unwrap();
+            let out = drain(&mut tls).await;
+            join(task).await;
+            let which = format!("{early:?}, {request:?}");
+            assert_eq!(out, "", "{which}");
+            assert_eq!(
+                r.sink.events(),
+                ["egress.resolve", "egress.allow", "egress.close"],
+                "{which}"
+            );
+            assert!(r.seen().is_empty(), "{which}");
+            let close = r.sink.args("egress.close");
+            assert_eq!(
+                (close["end"].clone(), close["requests"].clone()),
+                (json!("closed"), json!(0)),
+                "{which}"
+            );
+        }
+    }
+}
+
 /// A client that waits for `100 Continue` gets one, before the final head, and none for a request
 /// that is refused.
 #[tokio::test]

@@ -393,18 +393,20 @@ impl<R: Resolver, D: Dialer, H: HostAddrs> Proxy<R, D, H> {
         let idle = idle_out(&st.act, self.limits.idle, st);
         tokio::pin!(idle);
         loop {
-            // The upstream first: hyper says it is ready for the first request before this
-            // connection was ever polled, so a request beside a close that can be read by now would
-            // be audited and counted, and never sent. (A close that comes later, while the entry is
-            // written, still leaves such an entry: it is written before the request is sent.)
+            // The idle limit before the bytes: in a fixed order they would come first every time.
+            // Then the upstream before the client: hyper says it is ready for the first request
+            // before this connection was ever polled, so a request beside a close that can be read
+            // by now would be audited and counted, and never sent. (A close that comes later, while
+            // the entry is written, still leaves such an entry: it is written before the request is
+            // sent.)
             tokio::select! {
                 biased;
+                () = &mut idle => return End::IdleTimeout,
                 _ = async { conn.as_mut()?.await.ok() }, if conn.is_some() => {
                     conn = None;
                     served.as_mut().graceful_shutdown();
                 }
                 r = &mut served => return self.served(r, st).await,
-                () = &mut idle => return End::IdleTimeout,
             }
         }
     }
@@ -475,8 +477,8 @@ impl<R: Resolver, D: Dialer, H: HostAddrs> Proxy<R, D, H> {
     }
 
     /// Forwards a checked request. The sender lock is held from `ready()` to `send_request`: a
-    /// request is audited and counted only once the upstream connection is known to take it.
-    /// The grant headers are built before its `egress.request` entry
+    /// request is audited and counted only if the proxy had not seen the upstream connection end by
+    /// `ready()`. The grant headers are built before its `egress.request` entry
     /// (which names exactly them) and set only once that entry is written, right before the
     /// request is built; a failed append drops them unsent.
     async fn forward(
