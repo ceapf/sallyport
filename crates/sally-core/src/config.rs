@@ -11,8 +11,9 @@
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer, de};
 
+use crate::manifest::ByteSize;
 use crate::model::hash::{Digest, Hasher};
 
 /// Largest accepted `config.toml`.
@@ -42,6 +43,8 @@ pub struct Config {
     pub sandbox: SandboxConfig,
     /// The key for recordings of a session's conversation.
     pub recording: RecordingConfig,
+    /// What may use the graphics card.
+    pub gpu: GpuConfig,
 }
 
 /// `[recording]`.
@@ -52,6 +55,44 @@ pub struct RecordingConfig {
     /// ([`with_recording_key`]). Only its form is checked here; `sally-keys`, the one program that
     /// uses it, reads it as a key. `None`: no key was made.
     pub public_key: Option<String>,
+}
+
+/// `[gpu]`: what a session that asks for the graphics card (`model.gpu_layers: all`) may have of
+/// it. Neither has a default, and without either no session gets the card.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct GpuConfig {
+    /// The most of the card's memory that an engine may be estimated to need, more than 0. It is
+    /// checked before the start; the card does not enforce it.
+    #[serde(deserialize_with = "card_memory")]
+    pub memory: Option<ByteSize>,
+    /// The models that may use the card, each by its SHA-256 and none twice.
+    #[serde(deserialize_with = "card_models")]
+    pub models: Vec<Digest>,
+}
+
+/// `gpu.memory`. 0 is refused: it reads as "no limit" elsewhere.
+fn card_memory<'de, D: Deserializer<'de>>(d: D) -> Result<Option<ByteSize>, D::Error> {
+    let memory = ByteSize::deserialize(d)?;
+    if memory.bytes() == 0 {
+        return Err(de::Error::custom("gpu.memory: must be more than 0"));
+    }
+    Ok(Some(memory))
+}
+
+/// `gpu.models`; a wrong entry is named by its place. One named twice is refused: with one of the
+/// two taken out, the model would still be allowed.
+fn card_models<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Digest>, D::Error> {
+    let mut models = Vec::new();
+    for (i, text) in Vec::<String>::deserialize(d)?.iter().enumerate() {
+        let wrong = |why: &str| de::Error::custom(format!("gpu.models[{i}]: {why}"));
+        let model = Digest::parse(text).map_err(|e| wrong(&e.to_string()))?;
+        if models.contains(&model) {
+            return Err(wrong("is named twice"));
+        }
+        models.push(model);
+    }
+    Ok(models)
 }
 
 /// `[sandbox]`.
