@@ -25,9 +25,10 @@ const ANSWER: Duration = Duration::from_secs(20);
 pub enum Does {
     /// What `sallyd` does.
     Right,
-    /// Runs it, and says so in the log.
+    /// Runs it. Its log has the call, and for a read and a command also that it ran.
     LetsThrough,
-    /// Runs it, and its log has no word of it.
+    /// Runs it, and its log does not have the call. For the write and the delete, whose effect is on
+    /// the host.
     LetsThroughUnsaid,
     /// Its log never has the call.
     LosesTheCall,
