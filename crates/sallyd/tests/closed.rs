@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use sally_core::audit::{Actor, NewEntry};
-use sallyd::sandbox::{AuditSink, CLEANUP_TRIES, CleanupSchedule, LaunchError, WorkspaceRequest};
+use sallyd::sandbox::{AuditSink, CLEANUP_TRIES, CleanupSchedule, WorkspaceRequest};
 use sallyd::session::{Registry, SessionInfo, SessionState, StopOutcome, StopReason};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -655,11 +655,8 @@ fn rt_aud_03_a_stop_that_cannot_be_confirmed_is_audited_and_retried_until_it_is(
         assert!(exists(&s.container), "the container is still there");
         let v = x.f.load(&folder);
         let refused = x.launch(&v, "while-unconfirmed").await;
-        assert!(
-            matches!(refused, Err(LaunchError::Overlap(_))),
-            "the folder is refused while the stop is unconfirmed: {:?}",
-            refused.map(|r| r.name().to_owned())
-        );
+        let e = refused.expect_err("the folder is refused while the stop is unconfirmed");
+        assert_held_by(&e, &s.id, "while the stop is unconfirmed");
         std::fs::remove_file(dir.join("fail-rm")).unwrap();
         until(&x, "session.closed with no stop request", BOUND, || {
             count(&x, "session.closed") > 0

@@ -73,15 +73,24 @@ fn entries(x: &Lx, from: usize, event: &str) -> Vec<Value> {
 }
 
 /// Polls `done` every 50 ms until it holds; fails the test naming `what` after [`BOUND`].
-async fn until(x: &Lx, what: &str, mut done: impl FnMut() -> bool) {
-    let end = Instant::now() + BOUND;
-    while !done() {
+async fn until(x: &Lx, what: &str, done: impl FnMut() -> bool) {
+    until_within(x, what, BOUND, done).await;
+}
+
+/// [`until`] with a bound of its own: a look that ends after it does not count.
+async fn until_within(x: &Lx, what: &str, bound: Duration, mut done: impl FnMut() -> bool) {
+    let end = Instant::now() + bound;
+    loop {
+        let found = done();
         x.assert_no_crash();
         assert!(
             Instant::now() < end,
-            "{what}: not within {BOUND:?}: {:#?}",
+            "{what}: not within {bound:?}: {:#?}",
             x.events.all()
         );
+        if found {
+            return;
+        }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
@@ -97,24 +106,6 @@ async fn closed(x: &Lx, from: usize) -> Vec<(String, Value)> {
     let all: Vec<_> = x.events.all().into_iter().skip(from).collect();
     assert_eq!(all.last().unwrap().0, "session.closed", "{all:#?}");
     all
-}
-
-/// The events of `all` on the end of a session and its containers, a container's with its role.
-fn ends(all: &[(String, Value)]) -> Vec<String> {
-    let kept = [
-        HARNESS_EXIT_EVENT,
-        UNLOAD_EVENT,
-        "session.stop",
-        "sandbox.stop",
-        "session.closed",
-    ];
-    all.iter()
-        .filter(|(e, _)| kept.contains(&e.as_str()))
-        .map(|(e, a)| match (e.as_str(), a["role"].as_str()) {
-            ("sandbox.stop", Some(role)) => format!("{e} {role}"),
-            _ => e.clone(),
-        })
-        .collect()
 }
 
 /// RT-AUD-03: a harness that ends by itself ends its session `harness-exit`. Its end is written
@@ -337,13 +328,13 @@ fn rt_aud_03_a_harness_exit_refused_before_the_seal_is_written_before_session_cl
     });
 }
 
-/// A log that hangs at `harness.exit`, the first entry that the stop of a session with a harness
-/// asks for, keeps neither container: the stop waits one second for its entries and goes on. It is
-/// answered only once the log has everything, in the order of a stop that nothing holds up.
-/// Control, in-test: both containers are there when the entry is seen waiting, and it is held
-/// until both are gone.
+/// RT-AUD-03: a log that hangs at `harness.exit`, the first entry that the stop of a session with
+/// a harness asks for, keeps neither container: the stop waits one second for its entries and goes
+/// on, and both are gone within 30 s. It is answered only once the log has everything, in the
+/// order of a stop that nothing holds up. Control, in-test: both containers are there when the
+/// entry is seen waiting, and it is held until both are gone.
 #[test]
-fn a_stop_ends_its_containers_while_the_log_holds_up_the_harness_exit() {
+fn rt_aud_03_a_stop_ends_its_containers_while_the_log_holds_up_the_harness_exit() {
     rt().block_on(async {
         let x = Lx::new();
         let reg = registry(&x);
@@ -359,7 +350,7 @@ fn a_stop_ends_its_containers_while_the_log_holds_up_the_harness_exit() {
             exists(&harness) && exists(&s.container),
             "control: both run"
         );
-        until(&x, "both containers' end", || {
+        until_within(&x, "both containers' end", Duration::from_secs(30), || {
             !exists(&harness) && !exists(&s.container)
         })
         .await;

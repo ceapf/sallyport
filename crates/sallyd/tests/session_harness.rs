@@ -377,8 +377,10 @@ fn rt_fs_10_no_socket_is_there_while_the_engine_is_waited_for() {
 
 /// RT-AUD-03, a start whose `agent.sock`, `llm.sock`, `out.sock` and harness fail in turn: the log
 /// of each is one whole sequence with `session.closed` last, the reason is `start-failed`, and
-/// nothing of the session is left. No harness is launched where a socket failed. Control: in-test,
-/// first, the same start, nothing failing, launches its harness.
+/// nothing of the session is left. No harness is launched where a socket failed. A harness fails
+/// at its `create`, or is gone when its launch first looks at it: refused `not-running`, with no
+/// `harness.exit`. Controls: in-test, first, the same start, nothing failing, launches its harness;
+/// the one that is gone was there after its `start`.
 #[test]
 fn rt_aud_03_a_start_that_fails_at_a_socket_or_its_harness_is_one_sequence() {
     const HEAD: [&str; 4] = [
@@ -395,7 +397,7 @@ fn rt_aud_03_a_start_that_fails_at_a_socket_or_its_harness_is_one_sequence() {
         "session.closed",
     ];
     rt().block_on(async {
-        for step in ["none", AGENT_SOCK, LLM_SOCK, OUT_SOCK, "harness"] {
+        for step in ["none", AGENT_SOCK, LLM_SOCK, OUT_SOCK, "harness", "gone"] {
             let (dir, _cleanup) = podman_files(&format!("fails-{step}"));
             let x = Lx::with_podman(|real| harness_podman(&dir, real));
             let reg = registry(&x);
@@ -403,17 +405,28 @@ fn rt_aud_03_a_start_that_fails_at_a_socket_or_its_harness_is_one_sequence() {
                 assert_left_alone_it_launches(&x, &reg).await;
                 continue;
             }
-            if step == "harness" {
-                std::fs::write(dir.join("fail"), b"").unwrap();
+            match step {
+                "harness" => std::fs::write(dir.join("fail"), b"").unwrap(),
+                "gone" => std::fs::write(dir.join("late"), b"").unwrap(),
+                _ => {}
             }
             let held = x.events.held(&["infer.load"]);
             let (_left, begun) = begin(&x, &reg, "valid", "");
             x.events.until_parked("infer.load", 1).await;
-            if step != "harness" {
-                let folder = x.session_paths(&reg.list()[0].id).harness_sockets();
+            let id = reg.list()[0].id.clone();
+            if !["harness", "gone"].contains(&step) {
+                let folder = x.session_paths(&id).harness_sockets();
                 std::fs::write(folder.join(step), b"").unwrap();
             }
             drop(held);
+            if step == "gone" {
+                let harness = harness_of(&id);
+                until(&x, "the held start", || dir.join("parked").exists()).await;
+                assert!(exists(&harness), "control: it was started");
+                assert!(podman(&["kill", &harness]).status.success());
+                until(&x, "the harness's end", || !exists(&harness)).await;
+                std::fs::remove_file(dir.join("late")).unwrap();
+            }
             let e = begun.await.unwrap().unwrap_err();
             let of_the_harness: &[&str] = match (step, &e) {
                 (AGENT_SOCK, StartError::Socket { .. })
@@ -423,6 +436,11 @@ fn rt_aud_03_a_start_that_fails_at_a_socket_or_its_harness_is_one_sequence() {
                     let refused = x.events.args("sandbox.refuse").unwrap();
                     assert_eq!(refused["reason"], "podman", "{refused}");
                     assert_eq!(refused["cleanup"], "removed", "{refused}");
+                    &["sandbox.launch harness", "sandbox.refuse harness"]
+                }
+                ("gone", StartError::Launch(_)) => {
+                    let refused = x.events.args("sandbox.refuse").unwrap();
+                    assert_eq!(refused["reason"], "not-running", "{refused}");
                     &["sandbox.launch harness", "sandbox.refuse harness"]
                 }
                 _ => panic!("{step}: {e:?}"),

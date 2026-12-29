@@ -98,9 +98,10 @@ async fn an_unknown_name_none_and_a_second_of_one_are_refused() {
     }
 }
 
-/// Another uid is refused before its name is read: one without a name yet is refused for its uid.
+/// RT-AG-19, a harness's `out.sock`: another uid is refused before its name is read: one without a
+/// name yet is refused for its uid.
 #[tokio::test]
-async fn another_uids_connection_is_refused_before_a_byte_is_read() {
+async fn rt_ag_19_another_uids_connection_is_refused_before_a_byte_is_read() {
     let (_dir, path, listener) = socket("uid");
     let _silent = says(&path, b"").await;
     let e = take(listener, me().wrapping_add(1), LONG)

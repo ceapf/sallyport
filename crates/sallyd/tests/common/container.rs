@@ -13,10 +13,11 @@ use sally_core::audit::{AuditError, NewEntry};
 use sally_core::manifest::{AuditLevel, ByteSize, Cpus, Duration, ValidatedManifest};
 use sallyd::daemon::bundled::{Bundled, EngineImage, parse_lock};
 use sallyd::sandbox::{
-    AuditSink, CheckedRuntime, CleanupSchedule, CommonArgs, DiskFloor, HarnessRequest, ImageRef,
-    InferenceRequest, InferenceSpec, Installation, LaunchError, Launcher, LauncherParts, ModelBind,
-    Podman, PodmanHost, ReserveError, Running, ScanLimits, SessionDirs, SessionId, SessionPaths,
-    Sessions, TASK_VAR, UserIds, VerifiedModel, WorkspaceRequest, resolve_podman,
+    AuditSink, CheckedRuntime, CleanupSchedule, CommonArgs, DiskFloor, HARNESS_EXIT_EVENT,
+    HarnessRequest, ImageRef, InferenceRequest, InferenceSpec, Installation, LaunchError, Launcher,
+    LauncherParts, ModelBind, Podman, PodmanHost, ReserveError, Running, ScanLimits, SessionDirs,
+    SessionId, SessionPaths, Sessions, TASK_VAR, UNLOAD_EVENT, UserIds, VerifiedModel,
+    WorkspaceRequest, resolve_podman,
 };
 
 use sallyd::session::{Registry, RegistryParts};
@@ -724,6 +725,27 @@ impl Events {
             .find(|(e, _)| e == event)
             .map(|(_, a)| a.clone())
     }
+}
+
+/// The `harness.exit`, `infer.unload`, `session.stop`, `sandbox.stop` and `session.closed` of
+/// `all`, a `sandbox.stop` with its container's role. Nothing else of an end, such as a failed
+/// stop's entry.
+#[allow(dead_code)] // Only the tests of a harness's and an instance's end read them.
+pub fn ends(all: &[(String, serde_json::Value)]) -> Vec<String> {
+    let kept = [
+        HARNESS_EXIT_EVENT,
+        UNLOAD_EVENT,
+        "session.stop",
+        "sandbox.stop",
+        "session.closed",
+    ];
+    all.iter()
+        .filter(|(e, _)| kept.contains(&e.as_str()))
+        .map(|(e, a)| match (e.as_str(), a["role"].as_str()) {
+            ("sandbox.stop", Some(role)) => format!("{e} {role}"),
+            _ => e.clone(),
+        })
+        .collect()
 }
 
 /// A redactor target that keeps the last redactor it was given.

@@ -1,5 +1,5 @@
 //! Task 12 with real containers: the session registry's start order, its stop
-//! reasons, and exactly one `session.stop` per `session.start`.
+//! reasons, and one `session.stop` per `session.start`, never two.
 //!
 //! The fixture is `common::container`; these tests never skip.
 #![allow(clippy::unwrap_used, clippy::expect_used)]

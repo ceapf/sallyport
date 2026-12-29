@@ -138,16 +138,16 @@ fn the_built_harness_at_work_has_its_sockets_and_nothing_more() {
     });
 }
 
-/// RT-AG-12 beside the shipped command: the session's workspace has neither of the harness's
-/// sockets, and nothing answers it on the port of the harness's relay. Control: in-test, both
-/// sockets are in the harness's folder and its relay takes the same connect there.
+/// RT-AG-12 beside the shipped command: the session's workspace has none of the harness's three
+/// sockets, and nothing answers it on the port of the harness's relay. Control: in-test, all three
+/// are in the harness's folder and its relay takes the same connect there.
 #[test]
 #[ignore = "image job only (make images first): runs on target/images/images.lock"]
 fn the_workspace_does_not_reach_the_built_harness_at_work() {
     rt().block_on(async {
         let (run, prompt) = at_work().await;
-        let sockets = ["/run/sallyport/agent.sock", "/run/sallyport/llm.sock"];
-        let seen = look(&run, &sockets).await;
+        let sockets = ["agent", "llm", "out"].map(|s| format!("/run/sallyport/{s}.sock"));
+        let seen = look(&run, &sockets.each_ref().map(String::as_str)).await;
         let there = seen["paths"].as_array().unwrap();
         assert!(there.iter().all(|p| !p.is_null()), "control: {seen}");
         assert_eq!(seen["model"], 0, "control: {seen}");

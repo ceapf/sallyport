@@ -501,10 +501,11 @@ fn rt_ag_14_driven_an_mcp_call_is_unknown_without_the_gateway() {
         ]
         .concat();
         let s = r.reg.start_with(v, Some(script(&text))).await.unwrap();
-        let steps = drive_n(&r, &s.id, 2);
+        let steps = drive_n(&r, &s.id, 3);
         let control = next_prompt(&mut watch).await;
         answer(&r, &s.id, &control, Decision::Approve).await;
         let steps = steps.await.unwrap();
+        assert_eq!(steps[2].turn, 0, "the script ended there: {steps:?}");
         let ran = &steps[0].calls[0].result;
         assert!(!ran.contains("denied"), "control: {steps:?}");
         let closed = tokio::time::timeout(Duration::from_secs(5), watch.rx.recv()).await;

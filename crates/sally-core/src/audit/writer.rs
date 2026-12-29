@@ -1039,6 +1039,31 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// An asker is not told that its entry is written while the head cannot be: with the line
+    /// there and no new head, the append is an error and the asker can still leave. Control:
+    /// in-test, first, with nothing in the way the append succeeds and it is too late to leave.
+    #[test]
+    fn an_entry_does_not_count_as_written_while_its_head_cannot_be() {
+        for blocked in [false, true] {
+            let tag = format!("sally-head-{blocked}-{}", std::process::id());
+            let dir = std::env::temp_dir().join(tag);
+            let _ = std::fs::remove_dir_all(&dir);
+            let mut w = AuditWriter::open(&dir, Box::new(SystemClock)).unwrap();
+            if blocked {
+                std::fs::create_dir(dir.join(HEAD_TMP)).unwrap();
+            }
+            let wait = Wait::begin();
+            let e = NewEntry::new(Actor::Sallyd, "sandbox.stop").waited_for(&wait);
+            let got = w.append(e, AuditLevel::Actions);
+            assert_eq!(got.is_err(), blocked, "{got:?}");
+            let (_, log) = list_log_files(&dir).unwrap().pop().unwrap();
+            let lines = std::fs::read_to_string(log).unwrap();
+            assert_eq!(lines.lines().count(), 1, "control: the line is there");
+            assert_eq!(wait.leave(), blocked, "blocked: {blocked}");
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
     /// A clock that gives January for the first entry after `calls` is set to 0 and February for
     /// the next one, whose file cannot be made: a folder has its name.
     struct SecondFails {

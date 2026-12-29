@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use sally_core::manifest::Cpus;
 use sally_core::model::fit::EngineSize;
 use sallyd::llm::engine::Limits;
-use sallyd::sandbox::{HARNESS_EXIT_EVENT, ImageRef, Task};
+use sallyd::sandbox::{HARNESS_EXIT_EVENT, ImageRef, Task, UNLOAD_EVENT};
 use sallyd::session::taking::{OUT_SOCK, TAKING_TIMEOUT};
 use sallyd::session::{AGENT_SOCK, HarnessStart, ModelStart, StartError, StopOutcome, StopReason};
 use serde_json::{Value, json};
@@ -56,7 +56,7 @@ fn only(x: &Lx, event: &str) -> Value {
 }
 
 /// The `harness.exit` of a session whose harness does `task` and ends by itself, which ends the
-/// session.
+/// session, its entries in one order.
 async fn exit_of(task: &str) -> Value {
     let x = Lx::new();
     let reg = registry_with(&x, obeying());
@@ -70,6 +70,20 @@ async fn exit_of(task: &str) -> Value {
     }
     until_ended(&x, &reg).await;
     assert_eq!(only(&x, "session.stop")["reason"], "harness-exit", "{task}");
+    let all = x.events.all();
+    assert_eq!(
+        ends(&all),
+        [
+            HARNESS_EXIT_EVENT,
+            UNLOAD_EVENT,
+            "session.stop",
+            "sandbox.stop harness",
+            "sandbox.stop inference",
+            "sandbox.stop workspace",
+            "session.closed",
+        ],
+        "{task}: {all:#?}"
+    );
     x.assert_no_crash();
     only(&x, HARNESS_EXIT_EVENT)
 }
