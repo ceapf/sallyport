@@ -76,14 +76,19 @@ pub(crate) fn check_width(size: Size, err: &mut dyn Write) -> Result<(), u8> {
 
 /// Writes `escaped`, one line that passed the clean-check and holds a third party's words, on `w`:
 /// as an item on marked rows on a terminal ([`Rows::item`]), and as the line it is anywhere else.
+/// Where the terminal did not take it whole, its row is ended by itself, so that the next item does
+/// not go on with it.
 ///
 /// # Errors
 /// The stream takes no more.
 pub(crate) fn item(w: &mut dyn Sink, escaped: &str) -> io::Result<()> {
-    match w.terminal() {
-        Some(size) => Rows::on(w, Some(&|| size)).item(escaped),
-        None => writeln!(w, "{escaped}"),
-    }
+    let Some(size) = w.terminal() else {
+        return writeln!(w, "{escaped}");
+    };
+    let size = || size;
+    let mut rows = Rows::on(w, Some(&size));
+    let done = rows.item(escaped);
+    done.and(rows.end())
 }
 
 /// `row` in pieces of at most `width` characters: an escape that is longer than a row of a very
@@ -166,15 +171,21 @@ impl<'w, 's> Rows<'w, 's> {
         self.put(&shown)
     }
 
-    /// Writes `shown`. After a write that failed the stream can hold any part of it, so a row is
-    /// open then, one that nothing more fits on.
+    /// Writes `shown`. After a write that failed the stream can hold any part of it, so what comes
+    /// next begins anew.
     fn put(&mut self, shown: &str) -> io::Result<()> {
         let done = self.w.write_all(shown.as_bytes());
         let done = done.and_then(|()| self.w.flush());
         if done.is_err() {
-            self.open = Some(usize::MAX);
+            self.begin_anew();
         }
         done
+    }
+
+    /// What comes next starts a row of its own, whatever stands on the terminal's: a row is taken
+    /// for open that nothing more fits on.
+    pub(crate) fn begin_anew(&mut self) {
+        self.open = Some(usize::MAX);
     }
 
     /// Writes `escaped`, one line that passed the clean-check, as an item of its own: its first row
@@ -214,7 +225,7 @@ impl<'w, 's> Rows<'w, 's> {
 mod tests {
     use super::*;
 
-    use crate::testkit::Full;
+    use crate::testkit::{FailsOnce, Full};
 
     /// What `pieces` look like on a terminal of `columns` (`None`: not a terminal).
     fn drawn(columns: Option<u16>, pieces: &[&str]) -> String {
@@ -358,7 +369,10 @@ mod tests {
     fn an_item_that_is_not_taken_is_an_error() {
         let mut full = Full(5);
         assert!(Rows::on(&mut full, None).item("ab").is_err());
-        assert!(Rows::on(&mut Held, None).item("a").is_err());
+        let mut held = Held;
+        let mut rows = Rows::on(&mut held, None);
+        assert!(rows.item("a").is_err());
+        assert!(rows.end().is_err(), "its row can be open");
     }
 
     /// The size is read again for each piece: a terminal made narrower breaks the open row at its
@@ -451,26 +465,6 @@ mod tests {
     /// failure is one that the stream recovers from, at each place of the text once.
     #[test]
     fn what_follows_a_failed_write_starts_a_row_of_its_own() {
-        /// A stream that takes `left` characters, fails once and takes everything from there.
-        struct FailsOnce {
-            left: Option<usize>,
-            taken: String,
-        }
-        impl Write for FailsOnce {
-            fn write(&mut self, b: &[u8]) -> io::Result<usize> {
-                let n = self.left.map_or(b.len(), |left| left.min(b.len()));
-                if n == 0 && !b.is_empty() {
-                    self.left = None;
-                    return Err(io::ErrorKind::StorageFull.into());
-                }
-                self.left = self.left.map(|left| left - n);
-                self.taken += std::str::from_utf8(&b[..n]).unwrap();
-                Ok(n)
-            }
-            fn flush(&mut self) -> io::Result<()> {
-                Ok(())
-            }
-        }
         type Step = fn(&mut Rows<'_, '_>) -> io::Result<()>;
         let first: [(&str, Step, usize); 3] = [
             ("text", |rows| rows.text("1234567890ab"), 26),
@@ -481,37 +475,43 @@ mod tests {
             ("text", |rows| rows.text("cdefg")),
             ("item", |rows| rows.item("cdefg")),
         ];
-        let size = || Size {
-            columns: 10,
-            rows: 24,
-        };
+        let size = || FailsOnce::SIZE;
         for (what, step, whole) in first {
             for (next, then) in after {
                 for left in 0..whole {
-                    let mut out = FailsOnce {
-                        left: Some(left),
-                        taken: String::new(),
-                    };
-                    let mut rows = Rows::on(&mut out, Some(&size));
+                    let out = FailsOnce::after(left);
+                    let mut w = &out;
+                    let mut rows = Rows::on(&mut w, Some(&size));
                     assert!(step(&mut rows).is_err(), "{what} {left}");
                     then(&mut rows).unwrap();
                     rows.end().unwrap();
-                    let shown = out.taken;
+                    let shown = out.shown();
                     let at = format!("{what}, {next}, {left}: {shown}");
                     assert_eq!(shown.lines().last(), Some("  | cdefg"), "{at}");
                     assert!(shown.ends_with('\n') && !shown.ends_with("\n\n"), "{at}");
                     assert!(shown.lines().all(|l| l.len() <= 9), "{at}");
                 }
             }
-            // The text's own end comes on the row that was open.
-            let mut out = FailsOnce {
-                left: Some(whole - 1),
-                taken: String::new(),
-            };
-            let mut rows = Rows::on(&mut out, Some(&size));
+            // The end alone closes the row that was open.
+            let out = FailsOnce::after(whole - 1);
+            let mut w = &out;
+            let mut rows = Rows::on(&mut w, Some(&size));
             assert!(step(&mut rows).is_err(), "{what}");
             rows.end().unwrap();
-            assert!(out.taken.ends_with('\n'), "{what}: {}", out.taken);
+            assert!(out.shown().ends_with('\n'), "{what}");
+        }
+    }
+
+    /// The same for items that are written one by one ([`item`]), which know nothing of each other.
+    #[test]
+    fn an_item_after_one_that_failed_starts_a_row_of_its_own() {
+        for left in 0.."  | 12345\n  : 67\n".len() {
+            let out = FailsOnce::after(left);
+            let mut w = &out;
+            assert!(item(&mut w, "1234567").is_err(), "{left}");
+            item(&mut w, "cdefg").unwrap();
+            let shown = out.shown();
+            assert_eq!(shown.lines().last(), Some("  | cdefg"), "{left}: {shown}");
         }
     }
 }

@@ -61,13 +61,18 @@ impl<'w, 's> Side<'w, 's> {
         }
     }
 
-    /// Ends its open row, before the other stream's text: the two may share one terminal. A line
-    /// open off a terminal is left as it is.
-    fn end_row(&mut self) -> io::Result<()> {
-        match self {
-            Self::Marked(rows) => rows.end(),
+    /// Ends its open row, before text of the other stream's `rows`: the two may share one terminal,
+    /// so where the row could not be ended those start with one of their own. A line open off a
+    /// terminal is left as it is.
+    fn end_row_before(&mut self, rows: &mut Rows<'_, '_>) -> io::Result<()> {
+        let ended = match self {
+            Self::Marked(own) => own.end(),
             Self::Plain { .. } => Ok(()),
+        };
+        if ended.is_err() {
+            rows.begin_anew();
         }
+        ended
     }
 }
 
@@ -165,7 +170,7 @@ impl<'w, 's> Streams<'w, 's> {
         let (side, other) = self.sides(stream);
         let written = match side {
             Side::Marked(rows) => {
-                let ended = other.end_row();
+                let ended = other.end_row_before(rows);
                 rows.item(&checked.text).and(ended)
             }
             Side::Plain { .. } => self.text(stream, &(checked.text + "\n")),
@@ -210,7 +215,7 @@ impl<'w, 's> Streams<'w, 's> {
             // between two rows too; another program; Ctrl-Z and then `fg`) is not seen here, and
             // what comes next can then stand on a row without the mark.
             Side::Marked(rows) => {
-                let ended = other.end_row();
+                let ended = other.end_row_before(rows);
                 // A stream that failed is no reason to lose the other one's text.
                 rows.text(text).and(ended)
             }
@@ -250,7 +255,7 @@ mod tests {
     use super::*;
 
     use crate::approve::Size;
-    use crate::testkit::Full;
+    use crate::testkit::{FailsOnce, Full};
 
     use Stream::{Stderr, Stdout};
 
@@ -425,7 +430,7 @@ mod tests {
                 continue;
             }
             streams.end();
-            assert_eq!(to_err, b"  | x\n");
+            assert_eq!(to_err, b"\n  | x\n");
         }
     }
 
@@ -446,7 +451,38 @@ mod tests {
         streams.line(Stderr, "x");
         assert!(!streams.is_whole());
         streams.end();
-        assert_eq!(to_err, b"  | x\n");
+        assert_eq!(to_err, b"\n  | x\n");
+    }
+
+    /// Two streams on one terminal that did not take the end of the one's row: the other's text and
+    /// its lines start a row of their own all the same. Control: in-test, the terminal takes the row
+    /// and fails at its end.
+    #[test]
+    fn a_row_that_was_not_ended_is_not_gone_on_with_by_the_other_stream() {
+        let ten = || FailsOnce::SIZE;
+        for as_line in [false, true] {
+            let screen = FailsOnce::after("  | ab".len());
+            let (mut out, mut err) = (&screen, &screen);
+            let mut o = Out {
+                out: &mut out,
+                err: &mut err,
+            };
+            let sizes = Sizes {
+                out: Some(&ten),
+                err: Some(&ten),
+            };
+            let mut streams = Streams::on(&mut o, sizes);
+            streams.text(Stdout, "ab").unwrap();
+            if as_line {
+                streams.line(Stderr, "cdefg");
+                assert!(!streams.is_whole());
+            } else {
+                assert!(streams.text(Stderr, "cdefg").is_err());
+            }
+            streams.end();
+            let shown = screen.shown();
+            assert!(shown.starts_with("  | ab\n  | cdefg\n"), "{shown}");
+        }
     }
 
     /// Once some of the output was not clean, all of it is so, whatever comes after.
