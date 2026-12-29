@@ -587,8 +587,9 @@ impl Watcher {
         Ok(Self { c, q })
     }
 
-    /// Asks on `tty` about each prompt of session `session` until `over`. A prompt of another
-    /// session is left as it is, for its own approver. A terminal that gives no answer denies, as
+    /// Asks on `tty` about each prompt of session `session` until `over`, which is looked at between
+    /// questions: one on screen waits for its line, also once its prompt has closed. A prompt of
+    /// another session is left as it is, for its own approver. A terminal that gives no answer denies, as
     /// it does for `sally approve`, and the prompts after it are asked all the same.
     pub(crate) fn ask_until(
         &mut self,

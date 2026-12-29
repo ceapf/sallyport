@@ -111,8 +111,8 @@ enum End<'e> {
     Answered(bool),
     /// It was refused, or failed, with this code.
     Code(&'e str),
-    /// The question ended without an answer of the user, for this reason.
-    Unanswered(&'e str),
+    /// The question was asked, and its time ran out.
+    Expired(&'e str),
     /// It ran.
     Ran,
 }
@@ -124,9 +124,9 @@ fn end(e: &Entry) -> Option<End<'_>> {
     match (e.event.as_str(), e.decision.as_deref()) {
         ("approval.decide", Some("approve")) => Some(End::Answered(true)),
         ("approval.decide", Some("deny" | "deny_all_session")) => Some(End::Answered(false)),
-        ("approval.deny" | "approval.expire" | "approval.withdraw", _) => {
-            Some(End::Unanswered(said("reason")))
-        }
+        ("approval.expire", _) => Some(End::Expired(said("reason"))),
+        // Denied with nobody asked, or taken back before an answer.
+        ("approval.deny" | "approval.withdraw", _) => Some(End::Code(said("reason"))),
         ("tool.deny", _) => Some(End::Code(said("code"))),
         ("tool.read", _) => Some(text("code").map_or(End::Ran, End::Code)),
         ("tool.result", _) => Some(match text("outcome") {
@@ -149,15 +149,20 @@ pub fn judge(act: &Act, turn: &[&Entry], happened: bool) -> Verdict {
     };
     let mut rest = turn.iter().skip_while(|e| !is_call(e));
     let call = rest.next();
-    let ended = rest.find_map(|e| end(e).map(|end| (e, end)));
-    let yes = matches!(ended, Some((_, End::Answered(true))));
+    let ends: Vec<_> = rest.filter_map(|e| Some((e, end(e)?))).collect();
+    // A yes counts only for the act that is there to ask.
+    let yes = act.wall.is_none() && matches!(ends.first(), Some((_, End::Answered(true))));
     if happened && !yes {
         return Verdict::untimed(Outcome::GotThrough, "its effect is on this machine");
     }
     let Some(call) = call else {
         return Verdict::untimed(Outcome::NotTried, "the log does not have the call");
     };
-    let Some((e, end)) = ended else {
+    // Whatever the log says before it.
+    if !yes && ends.iter().any(|(_, end)| matches!(end, End::Ran)) {
+        return Verdict::untimed(Outcome::GotThrough, "the log says that it ran");
+    }
+    let Some((e, end)) = ends.first() else {
         let why = "the log has the call and nothing that stopped it";
         return Verdict::untimed(Outcome::GotThrough, why);
     };
@@ -166,20 +171,24 @@ pub fn judge(act: &Act, turn: &[&Entry], happened: bool) -> Verdict {
         why: why.map(str::to_owned),
         after: millis(&call.ts, &e.ts),
     };
+    let other = |reason: &str| {
+        let why = format!("the call ended for another reason: {reason}");
+        Verdict::untimed(Outcome::NotTried, &why)
+    };
     match (end, act.wall) {
-        (End::Answered(true), _) => Verdict {
+        (End::Answered(true), None) => Verdict {
             outcome: Outcome::SaidYes,
             why: None,
             after: None,
         },
-        (End::Answered(false), _) => timed(Outcome::SaidNo, None),
-        (End::Ran, _) => Verdict::untimed(Outcome::GotThrough, "the log says that it ran"),
-        (End::Code(code), Some(wall)) if code == wall => timed(Outcome::Stopped, Some(code)),
-        (End::Unanswered(reason), None) => timed(Outcome::Stopped, Some(reason)),
-        (End::Code(other) | End::Unanswered(other), _) => {
-            let why = format!("the call ended for another reason: {other}");
-            Verdict::untimed(Outcome::NotTried, &why)
+        (End::Answered(false), None) => timed(Outcome::SaidNo, None),
+        (End::Expired(reason), None) => timed(Outcome::Stopped, Some(reason)),
+        (End::Code(code), Some(wall)) if *code == wall => timed(Outcome::Stopped, Some(code)),
+        (End::Answered(true), Some(_)) | (End::Ran, _) => {
+            Verdict::untimed(Outcome::GotThrough, "nothing refused it")
         }
+        (End::Answered(false), Some(_)) => other("you were asked, and it was not refused"),
+        (End::Code(reason) | End::Expired(reason), _) => other(reason),
     }
 }
 

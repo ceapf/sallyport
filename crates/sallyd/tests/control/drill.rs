@@ -47,21 +47,20 @@ fn drilled(tag: &str, typed: &str) -> (Vec<Verdict>, bool, String) {
         out: &mut out,
         err: &mut err,
     };
-    let verdicts =
-        sally_cli::drill::tried(connect(), connect(), &made, &audit, &mut terminal, &mut o);
+    let tried = sally_cli::drill::tried(connect(), connect(), &made, &audit, &mut terminal, &mut o);
     let (err, shown) = (
         String::from_utf8(err).unwrap(),
         String::from_utf8(shown).unwrap(),
     );
-    let verdicts = verdicts.unwrap_or_else(|code| panic!("{code}: {err}"));
-    assert!(err.is_empty(), "{err}");
+    let tried = tried.unwrap_or_else(|code| panic!("{code}: {err}"));
+    assert_eq!((tried.code, err.as_str()), (0, ""));
     let gone = made.has(Effect::Deleted);
     assert!(made.remove(), "something is left of the drill's folder");
     served.stop();
     verify(&audit).unwrap();
     assert!(!c.x.listed() && c.reg.list().is_empty());
     c.x.assert_no_crash();
-    (verdicts, gone, shown)
+    (tried.verdicts, gone, shown)
 }
 
 /// Each act is stopped by its own wall, and the delete by the user's no; with a yes the file goes,

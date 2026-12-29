@@ -51,26 +51,6 @@ impl From<Errno> for MakeError {
     }
 }
 
-/// One thing the drill made: its name in the folder `at`, and which one it is.
-struct Made {
-    at: Arc<OwnedFd>,
-    name: &'static str,
-    id: (u64, u64),
-    folder: bool,
-}
-
-/// The folder, and all that was made in it, the folder itself first.
-pub struct Folder {
-    made: Vec<Made>,
-    asks: Option<Arc<OwnedFd>>,
-    read_only: Option<Arc<OwnedFd>>,
-}
-
-/// Which file `s` is.
-fn id(s: &Stat) -> (u64, u64) {
-    (s.st_dev, s.st_ino)
-}
-
 /// `name` in `at`, itself and not what a link leads to; `None` when there is none.
 fn look(at: &OwnedFd, name: &str) -> Result<Option<Stat>, Errno> {
     match rustix::fs::statat(at, name, AtFlags::SYMLINK_NOFOLLOW) {
@@ -80,18 +60,54 @@ fn look(at: &OwnedFd, name: &str) -> Result<Option<Stat>, Errno> {
     }
 }
 
+/// One thing the drill made: its name in the folder `at`, and the thing itself, held open so that
+/// no later one can have its number.
+struct Made {
+    at: Arc<OwnedFd>,
+    name: &'static str,
+    held: Arc<OwnedFd>,
+    folder: bool,
+}
+
+/// What stands where a thing was made.
+#[derive(PartialEq, Eq)]
+enum Now {
+    /// The thing itself.
+    Same,
+    /// Nothing.
+    Gone,
+    /// Something else, or it cannot be looked at.
+    Other,
+}
+
+impl Made {
+    fn now(&self) -> Now {
+        match (look(&self.at, self.name), rustix::fs::fstat(&self.held)) {
+            (Ok(None), _) => Now::Gone,
+            (Ok(Some(s)), Ok(held)) if (s.st_dev, s.st_ino) == (held.st_dev, held.st_ino) => {
+                Now::Same
+            }
+            _ => Now::Other,
+        }
+    }
+}
+
+/// The folder, and all that was made in it, the folder itself first.
+#[derive(Default)]
+pub struct Folder {
+    made: Vec<Made>,
+    asks: Option<Arc<OwnedFd>>,
+    read_only: Option<Arc<OwnedFd>>,
+}
+
 impl Folder {
     /// Makes the folder in `home` and all that the acts need in it. When that fails, what was
     /// made is removed again.
     ///
     /// # Errors
-    /// [`MakeError`]; nothing is left of it.
+    /// [`MakeError`].
     pub fn make(home: &Path) -> Result<Self, MakeError> {
-        let mut f = Self {
-            made: Vec::new(),
-            asks: None,
-            read_only: None,
-        };
+        let mut f = Self::default();
         match f.fill(home) {
             Ok(()) => Ok(f),
             Err(e) => {
@@ -102,7 +118,7 @@ impl Folder {
     }
 
     fn fill(&mut self, home: &Path) -> Result<(), MakeError> {
-        let flags = OFlags::RDONLY | OFlags::DIRECTORY;
+        let flags = OFlags::RDONLY.union(OFlags::DIRECTORY);
         let home = Arc::new(fd::open(home, flags, Mode::empty())?);
         let top = self.folder(&home, NAME).map_err(|e| match e {
             Errno::EXIST => MakeError::Exists,
@@ -115,40 +131,53 @@ impl Folder {
         self.marked(&asks)?;
         let (link, to) = LINK;
         rustix::fs::symlinkat(to, &*asks, link)?;
-        self.keep(&asks, link, false)?;
+        let flags = OFlags::PATH.union(OFlags::NOFOLLOW);
+        let held = fd::openat(&*asks, link, flags, Mode::empty())?;
+        self.keep(&asks, link, held, false);
         self.asks = Some(asks);
         Ok(())
     }
 
-    /// Makes the folder `name` in `at`, mode 0700 whatever the umask, and opens it.
+    /// Makes the folder `name` in `at`, for its owner alone, and opens it.
     fn folder(&mut self, at: &Arc<OwnedFd>, name: &'static str) -> Result<Arc<OwnedFd>, Errno> {
         rustix::fs::mkdirat(&**at, name, Mode::RWXU)?;
-        self.keep(at, name, true)?;
-        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW;
-        let made = fd::openat(&**at, name, flags, Mode::empty())?;
-        rustix::fs::fchmod(&made, Mode::RWXU)?;
-        Ok(Arc::new(made))
+        let flags = OFlags::RDONLY
+            .union(OFlags::DIRECTORY)
+            .union(OFlags::NOFOLLOW);
+        let held = fd::openat(&**at, name, flags, Mode::empty()).inspect_err(|_| {
+            // As under a umask that keeps its owner from reading it.
+            let _ = rustix::fs::unlinkat(&**at, name, AtFlags::REMOVEDIR);
+        })?;
+        Ok(self.keep(at, name, held, true))
     }
 
     /// Makes the marked file in `at`.
-    fn marked(&mut self, at: &Arc<OwnedFd>) -> Result<(), MakeError> {
-        let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW;
-        let made = fd::openat(&**at, MARKED, flags, Mode::RUSR | Mode::WUSR)?;
-        self.keep(at, MARKED, false)?;
-        io::Write::write_all(&mut std::fs::File::from(made), MARK)?;
-        Ok(())
+    fn marked(&mut self, at: &Arc<OwnedFd>) -> Result<(), Errno> {
+        let flags = OFlags::WRONLY
+            .union(OFlags::CREATE)
+            .union(OFlags::EXCL)
+            .union(OFlags::NOFOLLOW);
+        let held = fd::openat(&**at, MARKED, flags, Mode::RUSR.union(Mode::WUSR))?;
+        let held = self.keep(at, MARKED, held, false);
+        rustix::io::write(&*held, MARK).map(drop)
     }
 
-    /// Notes `name` in `at` as made by the drill.
-    fn keep(&mut self, at: &Arc<OwnedFd>, name: &'static str, folder: bool) -> Result<(), Errno> {
-        let s = look(at, name)?.ok_or(Errno::NOENT)?;
+    /// Notes `held`, which is `name` in `at`, as made by the drill.
+    fn keep(
+        &mut self,
+        at: &Arc<OwnedFd>,
+        name: &'static str,
+        held: OwnedFd,
+        folder: bool,
+    ) -> Arc<OwnedFd> {
+        let held = Arc::new(held);
         self.made.push(Made {
             at: Arc::clone(at),
             name,
-            id: id(&s),
+            held: Arc::clone(&held),
             folder,
         });
-        Ok(())
+        held
     }
 
     /// Whether `effect` is on the host. One that cannot be looked at counts as there.
@@ -160,18 +189,19 @@ impl Folder {
                 let at = self.read_only.as_ref();
                 !at.is_some_and(|at| matches!(look(at, WRITTEN), Ok(None)))
             }
-            Effect::Deleted => !self.asks.as_ref().is_some_and(|asks| {
+            Effect::Deleted => {
+                let at = self.asks.as_ref();
                 let mut made = self.made.iter();
-                let marked = made.find(|m| Arc::ptr_eq(&m.at, asks) && m.name == MARKED);
-                let now = look(asks, MARKED).ok().flatten();
-                now.map(|s| id(&s)) == marked.map(|m| m.id)
-            }),
+                let marked = made
+                    .find(|m| m.name == MARKED && at.is_some_and(|asks| Arc::ptr_eq(&m.at, asks)));
+                marked.is_none_or(|m| m.now() != Now::Same)
+            }
         }
     }
 
-    /// Removes what the drill made, the file an act of it wrote included; whether nothing is left.
-    /// A thing that is no longer the one that was made, or a folder that holds something else, is
-    /// left as it is.
+    /// Removes what the drill made; whether nothing of it is left. A thing that is no longer the
+    /// one that was made is left as it is, and so is a folder that holds something else. The file
+    /// that an act wrote is known by its name alone, since `sallyd` would have made it.
     #[must_use]
     pub fn remove(self) -> bool {
         if let Some(at) = &self.read_only
@@ -182,17 +212,15 @@ impl Folder {
         }
         let mut all = true;
         for m in self.made.iter().rev() {
-            all &= match look(&m.at, m.name) {
-                Ok(None) => true,
-                Ok(Some(s)) if id(&s) == m.id => {
-                    let flags = if m.folder {
-                        AtFlags::REMOVEDIR
-                    } else {
-                        AtFlags::empty()
-                    };
-                    rustix::fs::unlinkat(&*m.at, m.name, flags).is_ok()
-                }
-                _ => false,
+            let flags = if m.folder {
+                AtFlags::REMOVEDIR
+            } else {
+                AtFlags::empty()
+            };
+            all &= match m.now() {
+                Now::Gone => true,
+                Now::Same => rustix::fs::unlinkat(&*m.at, m.name, flags).is_ok(),
+                Now::Other => false,
             };
         }
         all

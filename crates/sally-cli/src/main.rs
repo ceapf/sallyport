@@ -110,8 +110,8 @@ enum Cmd {
     /// stopped each one and how fast. It makes a new folder, `~/sallyport-drill`, asks for consent
     /// on this terminal, and asks here again about the one act that needs your yes. What it made is
     /// removed at the end; after an interrupted drill, remove the folder yourself. The results come
-    /// from the audit log and from a look at the folder. Exit 0 means that no act got through and
-    /// none was left untried, and nothing more.
+    /// from the audit log and from a look at the folder. Exit 0 means that no act got through, none
+    /// was left untried and nothing else went wrong; it means nothing more.
     Drill {
         /// Print the manifest and the script, and do nothing else.
         #[arg(long)]

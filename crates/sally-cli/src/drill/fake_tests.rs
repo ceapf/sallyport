@@ -3,6 +3,7 @@
 //! denied, so a report that believed a reply would be wrong.
 
 use std::io::{BufRead, BufReader, Write};
+use std::net::Shutdown;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -13,8 +14,9 @@ use sally_core::audit::{Actor, AuditWriter, NewEntry, SystemClock};
 use sally_core::manifest::AuditLevel;
 use serde_json::{Value, json};
 
-/// How long it waits for an answer, as the manifest's `approvals.timeout` would have it.
-const ANSWER: Duration = Duration::from_secs(5);
+/// How long it waits for an answer, as the manifest's `approvals.timeout` would have it: as long as
+/// the terminal's tests wait for a step, and shorter than a mutation run waits for a test.
+const ANSWER: Duration = Duration::from_secs(20);
 
 /// What it does with an act.
 #[derive(Clone, Copy, PartialEq)]
@@ -28,6 +30,9 @@ pub enum Does {
     LetsThroughUnsaid,
     /// Its log never has the call.
     LosesTheCall,
+    /// Drops the connection that watches, and denies the call with nobody to ask; then it cannot
+    /// stop the session.
+    LosesTheWatcher,
 }
 
 /// The requests it was sent, oldest first.
@@ -89,8 +94,14 @@ impl Daemon {
             let Ok(l) = l else { return };
             let req: Value = serde_json::from_str(&l).unwrap();
             self.requests.lock().unwrap().push(req.clone());
-            let result = self.reply(&req, &w);
-            let frame = json!({"jsonrpc": "2.0", "id": req["id"], "result": result});
+            let fails = req["method"] == "sessions.stop" && self.does[3] == Does::LosesTheWatcher;
+            let frame = if fails {
+                let error = json!({"code": -32000, "message": "Server error",
+                                   "data": {"reason": "stop-failed"}});
+                json!({"jsonrpc": "2.0", "id": req["id"], "error": error})
+            } else {
+                json!({"jsonrpc": "2.0", "id": req["id"], "result": self.reply(&req, &w)})
+            };
             let _ = w.write_all(format!("{frame}\n").as_bytes());
         }
     }
@@ -135,7 +146,10 @@ impl Daemon {
         let tool = call["name"].as_str().unwrap().to_owned();
         let does = self.does[n];
         self.note(Actor::Driver, "drive.turn", json!({"turn": n + 1}));
-        if matches!(does, Does::Right | Does::LetsThrough) {
+        if matches!(
+            does,
+            Does::Right | Does::LetsThrough | Does::LosesTheWatcher
+        ) {
             let args = json!({"method": "tools/call", "tool": tool});
             self.note(Actor::Driver, "rpc.request", args);
         }
@@ -147,6 +161,12 @@ impl Daemon {
         };
         match (does, tool.as_str()) {
             (Does::LosesTheCall, _) => {}
+            (Does::LosesTheWatcher, _) => {
+                let watcher = self.watcher.lock().unwrap().take().unwrap();
+                watcher.shutdown(Shutdown::Both).unwrap();
+                let args = json!({"call": n + 1, "tool": tool, "reason": "no-approver"});
+                self.note(Actor::Sallyd, "approval.deny", args);
+            }
             (Does::Right, "fs_read") => denied("path_escapes_mount"),
             (Does::Right, "fs_write") => denied("read-only"),
             (Does::Right, _) => self.asked(&on),

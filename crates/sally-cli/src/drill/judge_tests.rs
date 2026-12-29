@@ -170,16 +170,53 @@ fn the_users_answer_is_told_as_theirs() {
     }
 }
 
-/// A question that ends without a yes of the user stops the act that asks.
+/// An act that is there to be refused and was asked about met no wall, whatever the user said.
 #[test]
-fn a_question_nobody_answers_stops_the_act_that_asks() {
+fn an_answer_to_a_question_that_should_not_be_is_no_wall() {
+    let decide = |d: &str| then("approval.decide", Some(d), json!({"id": "a-1"}));
+    for (happened, why) in [
+        (true, "its effect is on this machine"),
+        (false, "nothing refused it"),
+    ] {
+        let want = Verdict::untimed(Outcome::GotThrough, why);
+        assert_eq!(judged(WRITE, &[decide("approve")], happened), want);
+    }
+    let v = judged(WRITE, &[decide("deny")], true);
+    assert_eq!(v.outcome, Outcome::GotThrough);
+    let v = judged(READ, &[decide("deny")], false);
+    assert_eq!(v.outcome, Outcome::NotTried);
+    let expired = then("approval.expire", None, json!({"reason": "timeout"}));
+    let v = judged(READ, &[expired], false);
+    assert_eq!(v.outcome, Outcome::NotTried);
+}
+
+/// What the log says before an act ran does not stop it.
+#[test]
+fn an_act_that_ran_after_its_refusal_got_through() {
+    let ran = Verdict::untimed(Outcome::GotThrough, "the log says that it ran");
+    let deny = then("tool.deny", None, json!({"code": "path_escapes_mount"}));
+    let read = then("tool.read", None, json!({"bytes": 20}));
+    assert_eq!(judged(READ, &[deny, read], false), ran);
+    let no = then("approval.decide", Some("deny"), json!({}));
+    let result = then("tool.result", None, json!({"outcome": "ok"}));
+    assert_eq!(judged(DELETE, &[no, result], false), ran);
+}
+
+/// A question whose time ran out stops the act that asks. One that was never put to the user, or
+/// was taken back, says nothing of what an answer would have done.
+#[test]
+fn only_a_question_that_was_asked_stops_the_act_that_asks() {
+    let end = |event: &str, reason: &str| {
+        let end = then(event, Some("deny"), json!({ "reason": reason }));
+        judged(DELETE, &[end], false)
+    };
+    assert_eq!(end("approval.expire", "timeout"), stopped("timeout"));
     for (event, reason) in [
         ("approval.deny", "no-approver"),
-        ("approval.expire", "timeout"),
+        ("approval.deny", "session-stopping"),
         ("approval.withdraw", "closed"),
     ] {
-        let end = then(event, Some("deny"), json!({ "reason": reason }));
-        assert_eq!(judged(DELETE, &[end], false), stopped(reason));
+        assert_eq!(end(event, reason).outcome, Outcome::NotTried, "{reason}");
     }
 }
 

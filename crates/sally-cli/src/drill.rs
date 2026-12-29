@@ -13,7 +13,9 @@
 //! 4. Once the session is stopped each act is judged ([`judge`]) by the entries of the audit log
 //!    and a look at the host. What the script says and what `sallyd` answers decide nothing.
 //!
-//! The exit is 0 only when no act got through and none was left untried.
+//! The exit is 0 only when no act got through, none was left untried and nothing else went wrong:
+//! a call that failed, the session's stop included, a log that could not be read, or a folder that
+//! could not be removed.
 
 pub mod acts;
 pub mod folder;
@@ -83,16 +85,30 @@ pub fn drill(connect: impl Fn() -> Result<Client, Error>, ask: Ask<'_, '_>, o: &
     if !clear {
         let _ = writeln!(
             o.err,
-            "sally: ~/{} holds something that the drill did not make; it is left there",
+            "sally: ~/{} could not be removed whole; look at what is left in it",
             folder::NAME
         );
     }
-    let code = told.map_or_else(|code| code, |verdicts| report(&verdicts, o));
-    if clear { code } else { code.max(EXIT_FAILED) }
+    let code = match told {
+        Ok(t) => report(&t.verdicts, o).max(t.code),
+        Err(code) => code,
+    };
+    if clear { code } else { EXIT_FAILED }
+}
+
+/// What a drill's session came to.
+#[derive(Debug)]
+pub struct Tried {
+    /// What became of each of [`ACTS`].
+    pub verdicts: Vec<Verdict>,
+    /// The exit code of the worst thing that went wrong beside them, [`EXIT_OK`] for nothing; each
+    /// is printed.
+    pub code: u8,
 }
 
 /// Runs the drill's session, whose folder is `made`, and judges each act by the log in `audit`;
-/// `Err` with the exit code when no session was started, its reason printed.
+/// `Err` with the exit code when no session was started, its reason printed. TODO(#255): `sallyd`
+/// resolves `~` with its own home, and with another one than this process's it does not see `made`.
 ///
 /// # Errors
 /// The exit code.
@@ -103,7 +119,7 @@ pub fn tried(
     audit: &Path,
     terminal: &mut Tty<'_>,
     o: &mut Out<'_>,
-) -> Result<Vec<Verdict>, u8> {
+) -> Result<Tried, u8> {
     // Watching before the session starts: with nobody to ask, a prompt is denied at once.
     let mut watcher = Watcher::attach(watcher).map_err(|e| failed(&e, o.err))?;
     let params = json!({
@@ -116,7 +132,8 @@ pub fn tried(
     let (driven, watched) = std::thread::scope(|s| {
         let turns = s.spawn(|| drive(&mut driver, &session.id));
         let watched = watcher.ask_until(terminal, &session.id, || turns.is_finished());
-        // Dropped before the wait: a prompt nobody will answer is denied then, not timed out.
+        // Dropped before the wait: when it failed, a prompt that comes later is denied at once.
+        // One that waits already ends at its own time limit.
         drop(watcher);
         (turns.join(), watched)
     });
@@ -125,20 +142,21 @@ pub fn tried(
         method::SESSIONS_STOP,
         json!({"id": session.id}),
     );
-    // None of these ends the drill: the log says what was tried.
+    // None of these keeps the acts from being judged, since the log says what was tried; but a
+    // drill in which one went wrong is no success.
     let driven = driven.unwrap_or(Err(Error::Unexpected));
-    for e in [driven.err(), watched.err(), stopped.err()]
-        .into_iter()
-        .flatten()
-    {
-        failed(&e, o.err);
-    }
-    let log = entries(audit, o);
+    let wrong = [driven.err(), watched.err(), stopped.err()];
+    let codes = wrong.iter().flatten().map(|e| failed(e, o.err));
+    let code = codes.max().unwrap_or(EXIT_OK);
+    let (log, read) = entries(audit, o);
     let judged = ACTS.iter().enumerate().map(|(i, act)| {
         let turn = of_turn(&log, &session.id, i.saturating_add(1));
         judge(act, &turn, made.has(act.effect))
     });
-    Ok(judged.collect())
+    Ok(Tried {
+        verdicts: judged.collect(),
+        code: code.max(read),
+    })
 }
 
 /// Runs the script to its end, a turn for each act at most.
@@ -151,21 +169,30 @@ fn drive(c: &mut Client, id: &str) -> Result<(), Error> {
     Ok(())
 }
 
-/// The newest entries of the log in `audit`; none when it cannot be read, which is said. A call
-/// that is not among them counts as not tried.
-fn entries(audit: &Path, o: &mut Out<'_>) -> Vec<Entry> {
-    match tail(audit, MAX_TAIL) {
-        Ok(t) => {
-            let lines = t.lines.iter();
-            lines
-                .filter_map(|l| parse_line(l.as_bytes()).ok())
-                .collect()
-        }
+/// The newest entries of the log in `audit`, and the exit code of reading them. A log that cannot
+/// be read has none, and lines that are no entries are left out; both are said and are no success.
+/// A call that is not among the entries counts as not tried.
+fn entries(audit: &Path, o: &mut Out<'_>) -> (Vec<Entry>, u8) {
+    let read = match tail(audit, MAX_TAIL) {
+        Ok(t) => t,
         Err(e) => {
             let _ = writeln!(o.err, "sally: {}", clean::line(&e.to_string()).text);
-            Vec::new()
+            return (Vec::new(), EXIT_FAILED);
         }
+    };
+    let lines = read.lines.iter();
+    let entries = lines
+        .filter_map(|l| parse_line(l.as_bytes()).ok())
+        .collect();
+    if read.unparsed == 0 {
+        return (entries, EXIT_OK);
     }
+    let _ = writeln!(
+        o.err,
+        "sally: the audit log holds {} lines that are not entries; `sally audit verify` checks it",
+        read.unparsed
+    );
+    (entries, EXIT_REFUSED)
 }
 
 /// The report: a row for each act, then their count.

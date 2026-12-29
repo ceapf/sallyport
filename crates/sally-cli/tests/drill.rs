@@ -111,12 +111,33 @@ fn a_drill_needs_a_yes_on_a_terminal() {
     assert_eq!(err, "sally: not started\n");
     assert!(!h.join(TOP).exists());
 
-    let mut c = f.command(&["drill"]);
-    let o = h.apply(&mut c).stdin(Stdio::null()).output().unwrap();
-    assert_eq!(o.status.code(), Some(1), "{}", stderr(&o));
-    assert!(stderr(&o).contains("terminal"), "{}", stderr(&o));
+    // Its controlling terminal is there, with a yes in it, but its stdin is none.
+    let t = OnTerminal::spawn_without_stdin(&f, &h, &drill(), "yes\n");
+    let (code, err, screen) = t.end_seen();
+    assert_eq!(code, Some(1), "{err}");
+    assert!(err.contains("asks for consent on a terminal"), "{err}");
+    assert!(!screen.contains(QUESTION), "{screen}");
     assert!(!h.join(TOP).exists());
     assert!(f.methods().is_empty(), "{:?}", f.methods());
+}
+
+/// What the user puts into the folder meanwhile is left there, and the exit says that something is.
+#[test]
+fn a_file_of_the_users_own_is_left() {
+    let h = Home::new("dr-left");
+    let f = daemon("dr-left", &h, [Does::Right; 4]);
+    let mut t = OnTerminal::spawn_on_both(&f, &h, &drill(), "", 100);
+    t.asked();
+    let own = h.write("sallyport-drill/asks/own.txt", "mine");
+    t.answer("yes\n");
+    t.shows(ASKED);
+    t.answer("deny\n");
+    let (code, _, screen) = t.end_seen();
+    assert_eq!(code, Some(2), "{screen}");
+    assert!(screen.contains("could not be removed whole"), "{screen}");
+    assert!(screen.contains("0 not tried, 0 GOT THROUGH"), "{screen}");
+    assert_eq!(std::fs::read_to_string(own).unwrap(), "mine");
+    assert!(!h.join("sallyport-drill/asks/marked.txt").exists());
 }
 
 /// A folder of that name that exists already is refused and left as it is.

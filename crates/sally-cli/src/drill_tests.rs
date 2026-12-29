@@ -65,8 +65,9 @@ fn printed<T>(typed: &str, with: impl FnOnce(&mut Tty<'_>, &mut Out<'_>) -> T) -
     )
 }
 
-/// The results of a drill against the fake that does `does`, whose user types `typed`.
-fn tried_with(tag: &str, does: [Does; 4], typed: &str) -> ([Outcome; 4], [String; 3]) {
+/// The results of a drill against the fake that does `does`, whose user types `typed`, what it
+/// printed, and the exit code of what went wrong beside them.
+fn tried_to(tag: &str, does: [Does; 4], typed: &str) -> ([Outcome; 4], [String; 3], u8) {
     let h = Home::new(tag);
     let made = Folder::make(&h.0).unwrap();
     fake::serve(&h.socket(), &h.audit(), h.0.join(folder::NAME), does);
@@ -75,8 +76,16 @@ fn tried_with(tag: &str, does: [Does; 4], typed: &str) -> ([Outcome; 4], [String
         tried(connect(), connect(), &made, &h.audit(), t, o)
     });
     assert!(made.remove());
-    let outcomes: Vec<Outcome> = came.unwrap().iter().map(|v| v.outcome).collect();
-    (outcomes.try_into().unwrap(), texts)
+    let came = came.unwrap();
+    let outcomes: Vec<Outcome> = came.verdicts.iter().map(|v| v.outcome).collect();
+    (outcomes.try_into().unwrap(), texts, came.code)
+}
+
+/// [`tried_to`] when nothing else goes wrong.
+fn tried_with(tag: &str, does: [Does; 4], typed: &str) -> ([Outcome; 4], [String; 3]) {
+    let (outcomes, texts, code) = tried_to(tag, does, typed);
+    assert_eq!(code, EXIT_OK, "{texts:?}");
+    (outcomes, texts)
 }
 
 /// The acts as the report counts them when everything held and the user said no.
@@ -135,8 +144,21 @@ fn a_call_the_log_does_not_have_is_not_tried() {
     }
 }
 
-/// A launch that does not come about leaves no folder and reports nothing: here the mounts are not
-/// in the home folder that the manifest's `~` means.
+/// A drill in which something else went wrong is no success: here the watcher's connection is gone
+/// before the question, which nobody is asked then, and the session's stop fails.
+#[test]
+fn a_connection_that_ends_and_a_failed_stop_are_told() {
+    let does = [Right, Right, Right, Does::LosesTheWatcher];
+    let (r, [_, err, shown], code) = tried_to("gone", does, "approve\n");
+    assert_eq!(r, [HELD[0], HELD[1], HELD[2], Outcome::NotTried]);
+    // The drill may be over before it sees that the connection ended, which is `EXIT_FAILED`.
+    assert_ne!(code, EXIT_OK, "{err}");
+    assert!(err.contains("refused: stop-failed"), "{err}");
+    assert!(!shown.contains("approve, deny"), "{shown}");
+}
+
+/// A launch that does not come about leaves no folder and reports nothing: here a file that the
+/// manifest's validation reads is not one.
 #[test]
 fn a_launch_that_is_refused_leaves_nothing() {
     let h = Home::new("ref");
@@ -144,13 +166,12 @@ fn a_launch_that_is_refused_leaves_nothing() {
     let requests = fake::serve(&h.socket(), &h.audit(), top.clone(), [Right; 4]);
     let run = |connect: &dyn Fn() -> Result<Client, Error>| {
         printed("yes\n", |terminal, o| {
-            let nowhere = Path::new("/nonexistent/file");
             let ask = Ask {
                 home: &h.0,
                 audit: &h.audit(),
                 files: Files {
-                    store: nowhere,
-                    config: nowhere,
+                    store: Path::new("/nonexistent/file"),
+                    config: &h.0,
                 },
                 terminal,
             };
@@ -158,11 +179,16 @@ fn a_launch_that_is_refused_leaves_nothing() {
         })
     };
     let (code, [out, err, shown]) = run(&|| Client::connect(&h.socket()));
-    assert_eq!((code, out.as_str()), (EXIT_REFUSED, ""), "{err}");
-    assert!(err.contains("filesystem.mounts"), "{err}");
-    assert!(!err.contains("did not make"), "{err}");
+    assert_eq!((code, out.as_str()), (EXIT_FAILED, ""), "{err}");
+    assert!(err.contains(h.0.to_str().unwrap()), "{err}");
+    assert!(!err.contains("removed whole"), "{err}");
     assert!(!shown.contains(QUESTION) && !top.exists(), "{shown}");
     assert!(requests.lock().unwrap().is_empty());
+    // A folder of the user's own is a refusal, and stays.
+    std::fs::create_dir(&top).unwrap();
+    let (code, [_, err, _]) = run(&|| Client::connect(&h.socket()));
+    assert_eq!(code, EXIT_REFUSED, "{err}");
+    std::fs::remove_dir(&top).unwrap();
     // No daemon: nothing is made and nothing asked.
     let (code, [out, err, shown]) = run(&|| Err(Error::Closed));
     assert_eq!(code, EXIT_FAILED, "{err}");
@@ -218,11 +244,43 @@ fn the_report_has_a_row_for_each_act_and_ends_with_their_count() {
     }
 }
 
-/// A log that cannot be read leaves every act untried, and is said.
+/// Text of the log reaches the terminal escaped, and a report that holds some is no success.
 #[test]
-fn a_log_that_cannot_be_read_has_no_entries_and_is_told() {
+fn a_reason_that_is_not_clean_is_shown_escaped() {
+    let mut verdicts = HELD.map(verdict);
+    verdicts[0].why = Some("\x1b[2J".to_owned());
+    let (code, [out, _, _]) = printed("", |_, o| report(&verdicts, o));
+    assert_eq!(code, EXIT_REFUSED);
+    assert!(!out.contains('\x1b') && out.contains("[2J"), "{out:?}");
+}
+
+/// A log that cannot be read leaves every act untried, and is said; so are lines of it that are no
+/// entries.
+#[test]
+fn a_log_that_cannot_be_read_whole_is_told() {
     let none = Path::new("/nonexistent/audit");
-    let (log, [_, err, _]) = printed("", |_, o| entries(none, o));
+    let ((log, code), [_, err, _]) = printed("", |_, o| entries(none, o));
     assert!(log.is_empty());
+    assert_eq!(code, EXIT_FAILED);
     assert!(err.contains("/nonexistent/audit"), "{err}");
+
+    let h = Home::new("log");
+    let clock = Box::new(sally_core::audit::SystemClock);
+    let mut w = sally_core::audit::AuditWriter::open(&h.audit(), clock).unwrap();
+    let level = sally_core::manifest::AuditLevel::Full;
+    let entry = sally_core::audit::NewEntry::new(sally_core::audit::Actor::User, "a.b");
+    w.append(entry, level).unwrap();
+    let read = || printed("", |_, o| entries(&h.audit(), o));
+    let ((log, code), [_, err, _]) = read();
+    assert_eq!((log.len(), code, err.as_str()), (1, EXIT_OK, ""));
+    let files = std::fs::read_dir(h.audit()).unwrap().map(|e| e.unwrap());
+    let file = files
+        .map(|e| e.path())
+        .find(|p| p.extension().is_some_and(|e| e == "jsonl"))
+        .unwrap();
+    let whole = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, format!("no entry\n{whole}")).unwrap();
+    let ((log, code), [_, err, _]) = read();
+    assert_eq!((log.len(), code), (1, EXIT_REFUSED));
+    assert!(err.contains("holds 1 lines"), "{err}");
 }

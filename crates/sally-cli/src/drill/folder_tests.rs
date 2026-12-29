@@ -70,15 +70,30 @@ fn an_effect_is_seen_on_the_host() {
     assert!(f.has(Effect::Written) && !f.has(Effect::Deleted) && !f.has(Effect::None));
     fs::remove_file(h.at("asks/marked.txt")).unwrap();
     assert!(f.has(Effect::Deleted));
-    // Another file in its place is not the marked one. The old one is held while it is made, so
-    // the new one cannot have its number.
-    let g = h.at("outside/marked.txt");
-    fs::rename(&g, h.at("asks/marked.txt")).unwrap();
+    // A new file in its place is not the marked one: that one's number is still held.
+    fs::write(h.at("asks/marked.txt"), "mine").unwrap();
     assert!(f.has(Effect::Deleted));
-    // The file the act wrote goes too; the marked files that were moved are left.
+    // The file the act wrote goes too; the one in the marked file's place is left.
     assert!(!f.remove());
     assert!(!h.at("read-only").exists());
-    assert_eq!(fs::read(h.at("asks/marked.txt")).unwrap(), MARK);
+    assert_eq!(fs::read(h.at("asks/marked.txt")).unwrap(), b"mine");
+}
+
+/// What cannot be looked at counts as an effect that is there.
+#[test]
+fn a_folder_that_cannot_be_looked_at_counts_as_changed() {
+    let h = Home::new("blind");
+    let f = Folder::make(&h.0).unwrap();
+    let modes = |mode| {
+        for folder in ["asks", "read-only"] {
+            fs::set_permissions(h.at(folder), fs::Permissions::from_mode(mode)).unwrap();
+        }
+    };
+    modes(0o600);
+    assert!(f.has(Effect::Written) && f.has(Effect::Deleted));
+    modes(0o700);
+    assert!(!f.has(Effect::Written) && !f.has(Effect::Deleted));
+    assert!(f.remove());
 }
 
 #[test]
