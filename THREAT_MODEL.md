@@ -937,6 +937,16 @@ G7 Make the machine unusable
 │                                                    after 10 at once), so approvals, stops and limits
 │                                                    of every session wait for it; nothing is let
 │                                                    through; ARCHITECTURE §4.4]
+├─ Hold a thread of `sallyd` with a descriptor that is slow to close, sent along with bytes
+│                                                   [by `net.sock` it holds that session's own
+│                                                    thread alone, by `infer.sock` that instance's
+│                                                    → RT-NET-15; no role can ask for a lingering
+│                                                    close → RT-NET-14; RESIDUAL: a thread that the
+│                                                    kernel never lets go, and with 8 of them no new
+│                                                    session with network access or a model; §6]
+│                                                   [OPEN, #550: the harness's sockets, whose closes
+│                                                    every session waits for, by a file that it can
+│                                                    only read, on a slow or hung filesystem; §6]
 ├─ Fill the audit log's disk through net.sock       [the free-space floor watches the audit log's
 │                                                    filesystem for every session: the launch is
 │                                                    refused `disk-floor` below it, and a session is
