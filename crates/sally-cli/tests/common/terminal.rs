@@ -163,13 +163,18 @@ impl OnTerminal {
 
     /// Waits until the question is on the terminal.
     pub fn asked(&self) -> String {
+        self.shows(QUESTION)
+    }
+
+    /// Waits until `text` is on the terminal; what it showed by then.
+    pub fn shows(&self, text: &str) -> String {
         let end = Instant::now() + WAIT;
         loop {
             let s = self.screen();
-            if s.contains(QUESTION) {
+            if s.contains(text) {
                 return s;
             }
-            assert!(Instant::now() < end, "no question on the terminal: {s:?}");
+            assert!(Instant::now() < end, "no {text:?} on the terminal: {s:?}");
             std::thread::sleep(Duration::from_millis(20));
         }
     }

@@ -23,6 +23,12 @@
 //! in any other way is [`EXIT_REFUSED`], as is one that was refused or whose output was not clean. A failed call, a
 //! frame out of turn, output that could not be written and a connection that ended before the run
 //! are [`EXIT_FAILED`].
+//!
+//! `sally drill` ([`drill`]) both talks to `control.sock` and reads the audit log itself. It is
+//! [`EXIT_REFUSED`] when an act got through or was not tried, `sallyd` refused a call, its folder's
+//! name was taken, the user did not say yes, or the log has lines that are no entries;
+//! [`EXIT_FAILED`] when a call failed, the log could not be read, or the folder could not be made,
+//! or not be removed whole.
 #![forbid(unsafe_code)]
 
 pub mod agent;
@@ -33,6 +39,7 @@ pub mod client;
 pub mod commands;
 pub mod consent;
 pub mod doctor;
+pub mod drill;
 pub mod drive;
 pub mod local;
 pub mod marked;

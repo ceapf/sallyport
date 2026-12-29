@@ -43,8 +43,17 @@ fn cx() -> Cx {
 /// [`cx`] whose sessions' models run in `engine`; `prepare` is given `sallyd`'s data directory
 /// before the library in it is opened.
 fn cx_with(engine: Option<EngineImage>, prepare: impl FnOnce(&Path)) -> Cx {
+    cx_logging(|x| x.events.clone(), engine, prepare)
+}
+
+/// [`cx_with`] whose sessions' entries go to what `log` makes of the fixture.
+fn cx_logging(
+    log: impl FnOnce(&Lx) -> Arc<dyn AuditSink>,
+    engine: Option<EngineImage>,
+    prepare: impl FnOnce(&Path),
+) -> Cx {
     let x = Lx::new();
-    let audit = x.events.clone() as Arc<dyn AuditSink>;
+    let audit = log(&x);
     let hub = Arc::new(Hub::default());
     let log = Lines::default();
     let oplog = sallyd::oplog::Oplog::new(log.clone());
@@ -399,6 +408,9 @@ mod agent_rows;
 
 #[path = "control/at_work.rs"]
 mod at_work;
+
+#[path = "control/drill.rs"]
+mod drill;
 
 #[path = "control/harness_run.rs"]
 mod harness_run;

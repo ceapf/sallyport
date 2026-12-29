@@ -1280,6 +1280,35 @@ request is `-32000` with `data`
     ended at the token limit, or in a call of a tool, is such a result: it exits 0, and stderr says
     how it ended, as it does for a reply with no text. One that is not whole is said and never
     exits 0.
+- `sally drill` is the CLI's use of a driven session. A script that is part of the program tries
+  four harmless acts, one call a turn, and the report says what became of each: read a file outside
+  the session's folder, read through a link that leads out of it, write where it may only read, and
+  delete a marked file, which asks the user. `sally drill --show` prints the manifest and the
+  script.
+  - The folder is `~/sallyport-drill`, new and mode 0700; a name that is taken is refused. It is made
+    before the consent of a launch (MANIFEST_SPEC §1.2), since a mount's folder must exist. At the
+    end `sally` removes what it made, each thing only while it is still the same one, and the file
+    that the write would have made, by its name; it says so when something is left. A drill that is
+    interrupted leaves the folder.
+  - Two connections: one creates the session, bound to it, and drives it; since a driver may answer
+    no prompt, the other watches, and each prompt of this session is put to the user as
+    `sally approve` puts it. While it watches it counts as an approver, so another session's prompt
+    waits for its own approver or its timeout instead of being denied `no-approver`. That lasts as
+    long as the drill does, and a drill waits for a line at its question even when the prompt's time
+    has run out.
+  - The results are `stopped`, `you said no`, `you said yes`, `not tried` and `GOT THROUGH`. They
+    come from the session's entries in the audit log and from a look at the folder, never from a
+    reply of `sallyd` or from the script. Act `n` has the entries after the script's turn `n`. It is
+    `stopped` only by the code it is there to meet, or, for the delete, by a question whose time ran
+    out. A call that is not among the log's newest 1000 entries, or that ended for another reason
+    (the delete denied with nobody asked, too), is `not tried`. One that ran, whatever the log says
+    before it, that nothing in the log ended, or whose effect is on the host is `GOT THROUGH`,
+    unless it is the delete and the user said yes: for the other acts an answer is no wall.
+  - The time given runs from the call's `rpc.request` to the entry that stopped it. The exit is 0
+    only when no act is `not tried` or `GOT THROUGH` and nothing else went wrong: a call to
+    `sallyd`, the reading of the log, or the folder's removal. So a drill left at its question until
+    `runtime.timeout` has ended its session does not exit 0: there is none left to stop. The last
+    line counts the results.
 - `sessions.stop`: an unknown id is `unknown-session` (`session.refuse`); a container not
   confirmed gone is `stop-failed`, its text naming the containers waited for (`session.refuse`
   in the control log: the session's own log is sealed by then).

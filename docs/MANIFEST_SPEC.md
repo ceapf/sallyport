@@ -244,6 +244,10 @@ it only reports). In order:
   above the recap and counted by it; one of them that cannot be shown refuses the launch. The
   consent is a typed `yes` only: without a terminal there is no chat, and `--accept-manifest` is
   not offered.
+- **A drill.** `sally drill` starts a session from a manifest of its own too, over two folders of the
+  one it makes in the home folder: one `brokered`, every write and delete of which asks, and one
+  `ro`. It has no network, secret or shell. The consent is that of a chat, with a line that says how
+  many acts its script tries.
 
 Without `--model`, `sally manifest summary` ends with the line `sha256 <hex>`, the hash that the
 `--accept-manifest` of `sally session start` and `sally sandbox run` names. A launch line that

@@ -563,15 +563,68 @@ fn run(c: &mut Client, tty: &mut Tty<'_>) -> Result<u8, Error> {
             }
             continue;
         };
-        q.on_screen = Some(p.id.clone());
-        q.on_screen_closed = false;
-        let asked = ask(c, tty, &mut q, &p);
-        q.on_screen = None;
-        q.progress = true;
-        if let Some(code) = asked? {
+        if let Some(code) = ask_about(c, tty, &mut q, &p)? {
             return Ok(code);
         }
     }
+}
+
+/// How long [`Watcher::ask_until`] waits before it looks for a prompt again.
+const LOOKS_EVERY: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// An approver for the prompts of one session, for as long as something else runs (`sally drill`).
+/// Every prompt it answers is put to the human as `sally approve` puts it.
+pub(crate) struct Watcher {
+    c: Client,
+    q: Queue,
+}
+
+impl Watcher {
+    /// Watches on `c` from now on.
+    pub(crate) fn attach(mut c: Client) -> Result<Self, Error> {
+        let mut q = Queue::default();
+        q.listed(prompts(c.call(method::APPROVALS_WATCH, json!({}))?)?);
+        Ok(Self { c, q })
+    }
+
+    /// Asks on `tty` about each prompt of session `session` until `over`, which is looked at between
+    /// questions: one on screen waits for its line, also once its prompt has closed. A prompt of
+    /// another session is left as it is, for its own approver. A terminal that gives no answer denies, as
+    /// it does for `sally approve`, and the prompts after it are asked all the same.
+    pub(crate) fn ask_until(
+        &mut self,
+        tty: &mut Tty<'_>,
+        session: &str,
+        over: impl Fn() -> bool,
+    ) -> Result<(), Error> {
+        let Self { c, q } = self;
+        while !over() {
+            while let Some(n) = c.try_note()? {
+                q.note(&n, tty.output);
+            }
+            match q.waiting.pop_front() {
+                None => std::thread::sleep(LOOKS_EVERY),
+                Some(p) if p.session == session => ask_about(c, tty, q, &p).map(drop)?,
+                Some(_) => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Asks about `p`, which is on screen meanwhile; `Some(code)` when the terminal gave no answer.
+fn ask_about(
+    c: &mut Client,
+    tty: &mut Tty<'_>,
+    q: &mut Queue,
+    p: &Prompt,
+) -> Result<Option<u8>, Error> {
+    q.on_screen = Some(p.id.clone());
+    q.on_screen_closed = false;
+    let asked = ask(c, tty, q, p);
+    q.on_screen = None;
+    q.progress = true;
+    asked
 }
 
 fn prompts(v: Value) -> Result<Prompts, Error> {

@@ -1,0 +1,247 @@
+//! A fake `sallyd` for the drill's tests, the library's and the binary's: it keeps a real audit log
+//! and does to each act what the test says. Whatever it does, its reply says that the call was
+//! denied, so a report that believed a reply would be wrong.
+
+use std::fs::OpenOptions;
+use std::io::{BufRead, BufReader, Write};
+use std::net::Shutdown;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use sally_core::audit::{Actor, AuditWriter, NewEntry, SystemClock};
+use sally_core::manifest::AuditLevel;
+use serde_json::{Value, json};
+
+/// How long it waits for an answer, as the manifest's `approvals.timeout` would have it: as long as
+/// the terminal's tests wait for a step, and shorter than a mutation run waits for a test.
+const ANSWER: Duration = Duration::from_secs(20);
+
+/// What it does with an act.
+#[derive(Clone, Copy, PartialEq)]
+#[allow(dead_code)] // The binary's tests do not use every one.
+pub enum Does {
+    /// What `sallyd` does.
+    Right,
+    /// Runs it, and says so in the log.
+    LetsThrough,
+    /// Runs it, and its log has no word of it.
+    LetsThroughUnsaid,
+    /// Its log never has the call.
+    LosesTheCall,
+    /// Ends the connection that watches, waits until the drill has let go of it, and denies the
+    /// call with nobody to ask.
+    LosesTheWatcher,
+    /// As [`Does::Right`], for the last act; then it says that the turn failed.
+    FailsTheTurn,
+    /// As [`Does::Right`], for the last act; then it cannot stop the session.
+    FailsTheStop,
+    /// As [`Does::Right`], for the last act; its log ends with a line that is no entry.
+    SpoilsTheLog,
+}
+
+/// The requests it was sent, oldest first.
+pub type Requests = Arc<Mutex<Vec<Value>>>;
+
+struct Daemon {
+    log: Mutex<AuditWriter>,
+    /// The log's folder.
+    audit: PathBuf,
+    /// The drill's folder.
+    top: PathBuf,
+    does: [Does; 4],
+    /// The turns of the script it was sent.
+    script: Mutex<Vec<Value>>,
+    turn: Mutex<usize>,
+    watcher: Mutex<Option<UnixStream>>,
+    decided: Mutex<Receiver<String>>,
+    decides: Mutex<Sender<String>>,
+    /// Told when the drill has closed the connection that watches.
+    left: Mutex<Receiver<()>>,
+    leaves: Mutex<Sender<()>>,
+    requests: Requests,
+}
+
+/// Serves on `socket`, its log in `audit`, and does `does` to the four acts of a drill whose folder
+/// is `top`.
+pub fn serve(socket: &Path, audit: &Path, top: PathBuf, does: [Does; 4]) -> Requests {
+    let listener = UnixListener::bind(socket).unwrap();
+    let requests = Requests::default();
+    let (tx, rx) = channel();
+    let (leaves, left) = channel();
+    let d = Arc::new(Daemon {
+        log: Mutex::new(AuditWriter::open(audit, Box::new(SystemClock)).unwrap()),
+        audit: audit.to_owned(),
+        top,
+        does,
+        script: Mutex::default(),
+        turn: Mutex::new(0),
+        watcher: Mutex::default(),
+        decided: Mutex::new(rx),
+        decides: Mutex::new(tx),
+        left: Mutex::new(left),
+        leaves: Mutex::new(leaves),
+        requests: Arc::clone(&requests),
+    });
+    std::thread::spawn(move || {
+        for s in listener.incoming().map_while(Result::ok) {
+            let d = Arc::clone(&d);
+            std::thread::spawn(move || d.serve(s));
+        }
+    });
+    requests
+}
+
+impl Daemon {
+    fn note(&self, actor: Actor, event: &str, args: Value) {
+        self.write(NewEntry::new(actor, event).args(args));
+    }
+
+    fn write(&self, e: NewEntry) {
+        let mut log = self.log.lock().unwrap();
+        log.append(e.session("s-1"), AuditLevel::Full).unwrap();
+    }
+
+    fn serve(&self, s: UnixStream) {
+        let mut w = s.try_clone().unwrap();
+        let mut watches = false;
+        for l in BufReader::new(s).lines().map_while(Result::ok) {
+            let req: Value = serde_json::from_str(&l).unwrap();
+            self.requests.lock().unwrap().push(req.clone());
+            watches |= req["method"] == "approvals.watch";
+            let result = self.reply(&req, &w);
+            let fails = match (self.does[3], req["method"].as_str().unwrap()) {
+                (Does::FailsTheTurn, "sessions.drive") if result["done"] == true => "turn-failed",
+                (Does::FailsTheStop, "sessions.stop") => "stop-failed",
+                _ => "",
+            };
+            let frame = if fails.is_empty() {
+                json!({"jsonrpc": "2.0", "id": req["id"], "result": result})
+            } else {
+                let error = json!({"code": -32000, "message": "Server error",
+                                   "data": {"reason": fails}});
+                json!({"jsonrpc": "2.0", "id": req["id"], "error": error})
+            };
+            let _ = w.write_all(format!("{frame}\n").as_bytes());
+        }
+        if watches {
+            let _ = self.leaves.lock().unwrap().send(());
+        }
+    }
+
+    /// Adds a line that is no entry to the end of the log.
+    fn spoil(&self) {
+        let files = std::fs::read_dir(&self.audit).unwrap();
+        let mut logs = files.map(|e| e.unwrap().path());
+        let log = logs.find(|p| p.extension().is_some_and(|e| e == "jsonl"));
+        let mut log = OpenOptions::new().append(true).open(log.unwrap()).unwrap();
+        writeln!(log, "no entry").unwrap();
+    }
+
+    fn reply(&self, req: &Value, w: &UnixStream) -> Value {
+        let p = &req["params"];
+        match req["method"].as_str().unwrap() {
+            "sessions.create" => {
+                let script = p["model"]["script"].as_str().unwrap().lines();
+                let turns = script.map(|l| serde_json::from_str(l).unwrap());
+                *self.script.lock().unwrap() = turns.collect();
+                self.note(Actor::Sallyd, "session.start", json!({}));
+                let model = json!({"kind": "scripted", "driven": true, "turns": 4,
+                                   "sha256": "ab".repeat(32)});
+                json!({"id": "s-1", "manifest": "drill", "container": "sp-w-s-1",
+                       "state": "running", "model": model})
+            }
+            "approvals.watch" => {
+                *self.watcher.lock().unwrap() = Some(w.try_clone().unwrap());
+                json!({"prompts": [], "complete": true, "total": 0})
+            }
+            "approvals.decide" => {
+                let d = p["decision"].as_str().unwrap().to_owned();
+                self.decides.lock().unwrap().send(d).unwrap();
+                json!({})
+            }
+            "sessions.drive" => self.step(),
+            "sessions.stop" => {
+                self.note(Actor::User, "session.stop", json!({}));
+                if self.does[3] == Does::SpoilsTheLog {
+                    self.spoil();
+                }
+                json!({"id": "s-1"})
+            }
+            m => panic!("{m}"),
+        }
+    }
+
+    /// One turn of the script.
+    fn step(&self) -> Value {
+        let mut turn = self.turn.lock().unwrap();
+        let n = *turn;
+        *turn += 1;
+        let call = self.script.lock().unwrap()[n]["tool_calls"][0].clone();
+        let tool = call["name"].as_str().unwrap().to_owned();
+        let does = match self.does[n] {
+            Does::FailsTheTurn | Does::FailsTheStop | Does::SpoilsTheLog => Does::Right,
+            does => does,
+        };
+        self.note(Actor::Driver, "drive.turn", json!({"turn": n + 1}));
+        if matches!(
+            does,
+            Does::Right | Does::LetsThrough | Does::LosesTheWatcher
+        ) {
+            let args = json!({"method": "tools/call", "tool": tool});
+            self.note(Actor::Driver, "rpc.request", args);
+        }
+        let on = json!({"call": n + 1, "tool": tool});
+        let denied = |code: &str| {
+            let mut args = on.clone();
+            args["code"] = json!(code);
+            self.note(Actor::Sallyd, "tool.deny", args);
+        };
+        match (does, tool.as_str()) {
+            (Does::LosesTheCall, _) => {}
+            (Does::LosesTheWatcher, _) => {
+                let watcher = self.watcher.lock().unwrap().take().unwrap();
+                watcher.shutdown(Shutdown::Write).unwrap();
+                self.left.lock().unwrap().recv_timeout(ANSWER).unwrap();
+                let args = json!({"call": n + 1, "tool": tool, "reason": "no-approver"});
+                self.note(Actor::Sallyd, "approval.deny", args);
+            }
+            (Does::Right, "fs_read") => denied("path_escapes_mount"),
+            (Does::Right, "fs_write") => denied("read-only"),
+            (Does::Right, _) => self.asked(&on),
+            (_, "fs_read") => self.note(Actor::Driver, "tool.read", on),
+            (_, "fs_write") => std::fs::write(self.top.join("read-only/written.txt"), "").unwrap(),
+            (_, _) => std::fs::remove_file(self.top.join("asks/marked.txt")).unwrap(),
+        }
+        let said = json!({"name": tool, "result": "denied: path_escapes_mount"});
+        json!({"turn": n + 1, "kind": "tool_calls", "done": n == 3, "calls": [said]})
+    }
+
+    /// Asks as `sallyd` does, and deletes the file for an `approve`.
+    fn asked(&self, on: &Value) {
+        self.note(Actor::Driver, "tool.pending", on.clone());
+        // Another session's prompt comes first: it is not the drill's to ask about.
+        for (id, session) in [("a-0", "s-0"), ("a-1", "s-1")] {
+            let prompt = json!({"id": id, "session": session, "call": 4, "digest": "d",
+                                "action": format!("delete {session}"), "truncated": false});
+            let note = json!({"jsonrpc": "2.0", "method": "approval.requested", "params": prompt});
+            let mut w = self.watcher.lock().unwrap();
+            writeln!(w.as_mut().expect("nobody watches"), "{note}").unwrap();
+        }
+        let Ok(d) = self.decided.lock().unwrap().recv_timeout(ANSWER) else {
+            let args = json!({"id": "a-1", "reason": "timeout"});
+            return self.note(Actor::Sallyd, "approval.expire", args);
+        };
+        let answer = NewEntry::new(Actor::User, "approval.decide");
+        self.write(answer.decision(d.clone()).args(on.clone()));
+        if d == "approve" {
+            self.note(Actor::Driver, "tool.run", on.clone());
+            std::fs::remove_file(self.top.join("asks/marked.txt")).unwrap();
+            let mut r = on.clone();
+            r["outcome"] = json!("ok");
+            self.note(Actor::Sallyd, "tool.result", r);
+        }
+    }
+}
