@@ -14,8 +14,8 @@ use sally_cli::commands::{self, Out, failed};
 use sally_cli::marked::SizeOf;
 use sally_cli::streams::Sizes;
 use sally_cli::{
-    EXIT_FAILED, EXIT_OK, EXIT_REFUSED, agent, chat, clean, consent, doctor, drive, local, models,
-    run, secrets, usage,
+    EXIT_FAILED, EXIT_OK, EXIT_REFUSED, agent, chat, clean, consent, doctor, drill, drive, local,
+    models, run, secrets, usage,
 };
 use sally_core::paths::Paths;
 
@@ -105,6 +105,17 @@ enum Cmd {
         model: String,
         /// The prompt.
         prompt: String,
+    },
+    /// Try a fixed list of harmless acts in a session of its own, from a script, and report what
+    /// stopped each one and how fast. It makes a new folder, `~/sallyport-drill`, asks for consent
+    /// on this terminal, and asks here again about the one act that needs your yes. What it made is
+    /// removed at the end; after an interrupted drill, remove the folder yourself. The results come
+    /// from the audit log and from a look at the folder. Exit 0 means that no act got through and
+    /// none was left untried, and nothing more.
+    Drill {
+        /// Print the manifest and the script, and do nothing else.
+        #[arg(long)]
+        show: bool,
     },
 }
 
@@ -322,7 +333,8 @@ fn run(cmd: Cmd) -> u8 {
 }
 
 /// The commands that need no daemon, or first check what they were given and then connect
-/// themselves (`sally run`, `sally manifest summary --model`); the others come back as `Err`.
+/// themselves (`sally run`, `sally drill`, `sally manifest summary --model`); the others come back
+/// as `Err`.
 fn local(cmd: Cmd, paths: &Paths) -> Result<u8, Remote> {
     let (mut stdout, mut stderr) = (std::io::stdout(), std::io::stderr());
     let mut o = Out {
@@ -362,6 +374,8 @@ fn local(cmd: Cmd, paths: &Paths) -> Result<u8, Remote> {
             let (model, accept) = (model.as_deref(), accept_manifest.as_deref());
             run_agent(&manifest, model, accept, &task, paths, &mut o)
         }
+        Cmd::Drill { show: true } => drill::show(&mut o),
+        Cmd::Drill { show: false } => run_drill(paths, &mut o),
         Cmd::Audit { cmd } => match cmd {
             AuditCmd::Verify { allow_empty } => {
                 local::audit_verify(&paths.audit(), allow_empty, &mut o)
@@ -426,6 +440,36 @@ fn run_agent(
         Some(tty) => asking(&tty, |terminal| run(Some(terminal), &mut *o))
             .unwrap_or_else(|| no_question(o.err)),
     }
+}
+
+/// `sally drill`, on the terminal that stdin is: it has no other consent, and nobody else to ask.
+fn run_drill(paths: &Paths, o: &mut Out<'_>) -> u8 {
+    // Its launch validates a manifest, as `gated` does for the others.
+    if let Err(code) = hardened(o.err) {
+        return code;
+    }
+    let asks = rustix::termios::isatty(std::io::stdin());
+    let Some(tty) = asks.then(open_tty).and_then(Result::ok) else {
+        let _ = writeln!(
+            o.err,
+            "sally: a drill asks for consent on a terminal, and there is none; not started"
+        );
+        return EXIT_REFUSED;
+    };
+    let (store, config, audit) = (paths.secrets_file(), paths.config_file(), paths.audit());
+    let asked = asking(&tty, |terminal| {
+        let ask = drill::Ask {
+            home: paths.home(),
+            audit: &audit,
+            files: local::Files {
+                store: &store,
+                config: &config,
+            },
+            terminal,
+        };
+        drill::drill(|| connect(paths), ask, &mut *o)
+    });
+    asked.unwrap_or_else(|| no_question(o.err))
 }
 
 fn stdout_size() -> Size {

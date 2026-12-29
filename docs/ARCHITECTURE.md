@@ -1280,6 +1280,28 @@ request is `-32000` with `data`
     ended at the token limit, or in a call of a tool, is such a result: it exits 0, and stderr says
     how it ended, as it does for a reply with no text. One that is not whole is said and never
     exits 0.
+- `sally drill` is the CLI's use of a driven session. A script that is part of the program tries
+  four harmless acts, one call a turn, and the report says what became of each: read a file outside
+  the session's folder, read through a link that leads out of it, write where it may only read, and
+  delete a marked file, which asks the user. `sally drill --show` prints the manifest and the
+  script.
+  - The folder is `~/sallyport-drill`, new and mode 0700; a name that is taken is refused. It is made
+    before the consent of a launch (MANIFEST_SPEC §1.2), since a mount's folder must exist. At the
+    end `sally` removes what it made, each thing only while it is still the same one, and says so
+    when something else is left. A drill that is interrupted leaves the folder.
+  - Two connections: one creates the session, bound to it, and drives it; since a driver may answer
+    no prompt, the other watches, and each prompt of this session is put to the user as
+    `sally approve` puts it. While it watches it counts as an approver, so another session's prompt
+    waits for its own approver or its timeout instead of being denied `no-approver`.
+  - The results are `stopped`, `you said no`, `you said yes`, `not tried` and `GOT THROUGH`. They
+    come from the session's entries in the audit log and from a look at the folder, never from a
+    reply of `sallyd` or from the script. Act `n` has the entries after the script's turn `n`. It is
+    `stopped` only by the code it is there to meet, or, for the delete, by a question that ended
+    without a yes. A call that is not among the log's newest 1000 entries, or that ended for another
+    reason, is `not tried`. One that ran, that nothing in the log ended, or whose effect is on the
+    host without the user's yes is `GOT THROUGH`.
+  - The time given runs from the call's `rpc.request` to the entry that stopped it. The exit is 0
+    only when no act is `not tried` or `GOT THROUGH`; the last line counts the results.
 - `sessions.stop`: an unknown id is `unknown-session` (`session.refuse`); a container not
   confirmed gone is `stop-failed`, its text naming the containers waited for (`session.refuse`
   in the control log: the session's own log is sealed by then).

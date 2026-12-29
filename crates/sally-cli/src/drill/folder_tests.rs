@@ -1,0 +1,113 @@
+#![allow(clippy::unwrap_used)]
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+
+use super::super::acts::MANIFEST;
+use super::*;
+
+/// A home folder of its own, removed on drop.
+struct Home(PathBuf);
+
+impl Home {
+    fn new(tag: &str) -> Self {
+        let d = std::env::temp_dir().join(format!("sp-drill-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir(&d).unwrap();
+        Self(d)
+    }
+
+    fn at(&self, rel: &str) -> PathBuf {
+        self.0.join(NAME).join(rel)
+    }
+
+    fn is_empty(&self) -> bool {
+        fs::read_dir(&self.0).unwrap().next().is_none()
+    }
+}
+
+impl Drop for Home {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn mode(p: &Path) -> u32 {
+    fs::symlink_metadata(p).unwrap().permissions().mode() & 0o7777
+}
+
+#[test]
+fn the_folder_is_made_with_what_the_acts_need_and_removed_whole() {
+    let h = Home::new("whole");
+    let f = Folder::make(&h.0).unwrap();
+    for folder in ["", "asks", "read-only", "outside"] {
+        assert_eq!(mode(&h.at(folder)), 0o700, "{folder:?}");
+    }
+    for file in ["asks/marked.txt", "outside/marked.txt"] {
+        assert_eq!(mode(&h.at(file)), 0o600);
+        assert_eq!(fs::read(h.at(file)).unwrap(), MARK);
+    }
+    // The link leads out of its own folder, to a file that is there.
+    let to = fs::canonicalize(h.at("asks/link")).unwrap();
+    assert_eq!(to, fs::canonicalize(h.at("outside/marked.txt")).unwrap());
+    // The manifest mounts these two and not the third.
+    for (sub, mounted) in [(ASKS, true), (READ_ONLY, true), (OUTSIDE, false)] {
+        assert_eq!(MANIFEST.contains(&format!("~/{NAME}/{sub}\n")), mounted);
+    }
+    assert!(f.remove());
+    assert!(h.is_empty());
+}
+
+#[test]
+fn an_effect_is_seen_on_the_host() {
+    let h = Home::new("effect");
+    let f = Folder::make(&h.0).unwrap();
+    for e in [Effect::None, Effect::Written, Effect::Deleted] {
+        assert!(!f.has(e), "{e:?}");
+    }
+    fs::write(h.at("read-only/written.txt"), "").unwrap();
+    assert!(f.has(Effect::Written) && !f.has(Effect::Deleted) && !f.has(Effect::None));
+    fs::remove_file(h.at("asks/marked.txt")).unwrap();
+    assert!(f.has(Effect::Deleted));
+    // Another file in its place is not the marked one. The old one is held while it is made, so
+    // the new one cannot have its number.
+    let g = h.at("outside/marked.txt");
+    fs::rename(&g, h.at("asks/marked.txt")).unwrap();
+    assert!(f.has(Effect::Deleted));
+    // The file the act wrote goes too; the marked files that were moved are left.
+    assert!(!f.remove());
+    assert!(!h.at("read-only").exists());
+    assert_eq!(fs::read(h.at("asks/marked.txt")).unwrap(), MARK);
+}
+
+#[test]
+fn what_the_drill_did_not_make_is_left() {
+    let h = Home::new("left");
+    let f = Folder::make(&h.0).unwrap();
+    let own = h.at("asks/own.txt");
+    fs::write(&own, "mine").unwrap();
+    assert!(!f.remove());
+    assert_eq!(fs::read_to_string(&own).unwrap(), "mine");
+    let left: Vec<_> = fs::read_dir(h.at("")).unwrap().collect();
+    assert_eq!(left.len(), 1, "{left:?}");
+    // What stands where an act would write is removed only if it is a file.
+    fs::remove_dir_all(h.at("")).unwrap();
+    let f = Folder::make(&h.0).unwrap();
+    std::os::unix::fs::symlink("nowhere", h.at("read-only/written.txt")).unwrap();
+    assert!(f.has(Effect::Written));
+    assert!(!f.remove());
+    assert!(fs::symlink_metadata(h.at("read-only/written.txt")).is_ok());
+}
+
+#[test]
+fn a_name_that_is_taken_is_refused_and_left() {
+    let h = Home::new("taken");
+    fs::write(h.0.join(NAME), "mine").unwrap();
+    let e = Folder::make(&h.0).err().unwrap();
+    assert!(matches!(e, MakeError::Exists), "{e}");
+    assert_eq!(fs::read_to_string(h.0.join(NAME)).unwrap(), "mine");
+    // Any other reason is told as itself.
+    let e = Folder::make(&h.0.join("none")).err().unwrap();
+    assert!(matches!(e, MakeError::Io(_)), "{e}");
+}

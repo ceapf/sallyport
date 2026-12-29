@@ -33,6 +33,7 @@ pub mod client;
 pub mod commands;
 pub mod consent;
 pub mod doctor;
+pub mod drill;
 pub mod drive;
 pub mod local;
 pub mod marked;
