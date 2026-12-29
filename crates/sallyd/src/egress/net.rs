@@ -28,7 +28,7 @@ use super::local::{ClientTls, Connector, LOCAL_QUEUE, Local, ORIGIN, Opened, Rea
 use super::policy::Policy;
 use super::roots::{BundleFiles, Roots, RootsError};
 use super::server::{Dialer, HostAddrs, Interception, Limits, Parts, Proxy, Resolver, until_true};
-use super::shed::{Shedding, write_shed};
+use super::shed::{Shedding, reached, write_shed};
 use super::thread::{self, Caller, Door, Kept};
 use crate::daemon::crash::{CrashReporter, Owned};
 use crate::oplog::Oplog;
@@ -484,7 +484,7 @@ async fn accept_loop<R, D, H>(
             // TODO(#49): log a connection task that panicked.
             Some(_) = conns.join_next(), if !conns.is_empty() => {}
             // Before `admit`, so a flood cannot hold the count back.
-            () = tokio::time::sleep_until(at), if due.is_some() => {
+            () = reached(at), if due.is_some() => {
                 write_shed(&proxy, &mut shedding).await;
             }
             admitted = admit(&in_flight, &mut from.callers, &mut rx, &open) => match admitted {
