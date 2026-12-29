@@ -113,7 +113,7 @@ async fn whole_create(f: &Fx, m: &(Digest, Digest)) -> Duration {
 
 /// The start is given the model handed off, the image of `images.lock`, the manifest's context
 /// (its default is above the model's own, which it is lowered to) with the memory for that very
-/// context, and the host's processors less one. The request names both hashes.
+/// context, and this small host's processors less one. The request names both hashes.
 #[tokio::test]
 async fn a_create_with_a_model_starts_its_engine() {
     let f = fx("engine-start");

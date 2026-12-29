@@ -1556,6 +1556,29 @@ helper for containers was not used.
   machine: 151 and 20.9 (with 16 processors it read 231); beside these runs, with other work going
   on, about 120 and 18. Ready after 2.0 to 3.5 s on the card, 1.4 s on the processor.
 
+## How fast the engine is with more processors
+
+Measured 2026-12-29 on one computer with 16 cores and 32 threads: the bundled engine with a model
+of the library, started as a session starts them, `--cpus` and `-t` alike, 2,000 tokens read and
+200 written, with a context of 8,192. The runs with 16 had the memory limit that `sallyd` itself
+had given that model with 8 (3,988,842,016 bytes): its estimate does not count threads. Medians of
+three rounds, tokens a second:
+
+| Processors | Reading | Writing |
+| --- | --- | --- |
+| 8 | 151 | 20.9 |
+| 12 | 194 | 21.8 |
+| 16 | 231 | 20.9 |
+| 24 | 260 | 18.8 |
+
+- The rounds of one count differ by 3 per cent at most. In some of them up to 1.2 processors were
+  busy with other work.
+- Reading was faster at each step measured. Writing was not, and past the cores it was slower. So
+  an engine gets half of the threads of a host with 18 or more, and at most 16 (`engine_cpus` in
+  `rpc/control_engine.rs`). 12 wrote 4 per cent faster than 16, which reads 19 per cent faster:
+  a prompt is most often the longer of the two.
+- Not measured: a host with fewer cores, and one with a single thread for each core.
+
 ## Hugging Face Hub API shapes (for the HF client)
 
 Read 2026-11-18 from the `huggingface_hub` Python client's source (client code only; nothing

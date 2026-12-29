@@ -33,17 +33,23 @@ use crate::sandbox::budget::host_share;
 use crate::sandbox::{EngineKind, VerifiedModel};
 use crate::session::{ClientLeft, HarnessStart, ModelStart, StartError};
 
-/// The most processors an engine is given, on a host with more. Chosen, not measured.
-const MAX_ENGINE_CPUS: u32 = 8;
+/// The most processors an engine is given, on a host with more. Measured on 16 cores: more than
+/// one for each core read faster and wrote slower (docs/dev/PROBE_NOTES.md).
+const MAX_ENGINE_CPUS: u32 = 16;
+/// The most on a host with fewer than 18 threads. Chosen, not measured.
+const SMALL_HOST_ENGINE_CPUS: u32 = 8;
 /// What `model.ref` says for a model of the library, before its name or digest.
 const LIBRARY_REF: &str = "library://";
 /// `model.ref` for whichever model the create names.
 const ANY_REF: &str = "any";
 
-/// The engine's processors on a host with `nproc`: all but one, at least 1 and at most
-/// [`MAX_ENGINE_CPUS`].
+/// The engine's processors on a host with `nproc` threads: all but one, at least 1 and at most
+/// [`SMALL_HOST_ENGINE_CPUS`], or half of them, rounded down, where that is more, at most
+/// [`MAX_ENGINE_CPUS`]. `nproc` counts threads, not cores: with two for each core, half of them
+/// are the cores.
 fn engine_cpus(nproc: u32) -> Cpus {
-    Cpus::from_millis(nproc.saturating_sub(1).clamp(1, MAX_ENGINE_CPUS) * 1000)
+    let most = (nproc / 2).clamp(SMALL_HOST_ENGINE_CPUS, MAX_ENGINE_CPUS);
+    Cpus::from_millis(nproc.saturating_sub(1).clamp(1, most) * 1000)
 }
 
 /// Where a create's engine runs.
@@ -299,7 +305,7 @@ mod tests {
     }
 
     #[test]
-    fn an_engine_gets_the_hosts_processors_less_one_within_its_bounds() {
+    fn an_engine_gets_all_threads_but_one_of_a_small_host_and_half_of_a_large_one() {
         for (nproc, cpus) in [
             (0, 1),
             (1, 1),
@@ -308,7 +314,15 @@ mod tests {
             (8, 7),
             (9, 8),
             (10, 8),
-            (64, 8),
+            (16, 8),
+            (17, 8),
+            (18, 9),
+            (24, 12),
+            (31, 15),
+            (32, 16),
+            (33, 16),
+            (64, 16),
+            (u32::MAX, 16),
         ] {
             assert_eq!(engine_cpus(nproc).millis(), cpus * 1000, "{nproc}");
         }

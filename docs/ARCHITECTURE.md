@@ -1283,10 +1283,12 @@ request is `-32000` with `data`
   With `gpu_layers: all` the same estimate is then held to `[gpu] memory`; above it is `model-unfit`
   too, and the reply's `detail`, not the entry, names that setting. The engine's own memory limit is
   the estimate, on the card as on the processor. A card that cannot be used fails the start: nothing
-  goes on with the processor instead. The processors are the host's less one, 1 to 8. The hash stops
-  when the create ends for any reason: a client that leaves during it is one `session.refuse`
-  `start-failed`, cause `disconnect`, unless a check still found a fault, which is then the
-  `model.refuse` above. `session.start` carries `model: {kind, driven: false, sha256,
+  goes on with the processor instead. The processors are the host's threads less one, 1 to 8; a host
+  with 18 threads or more gives half of them, rounded down, at most 16. Threads are counted, not
+  cores, so a host with one thread a core gives at most half of its cores once that is more than 8.
+  The hash stops when the create ends for any reason: a client that leaves during it is one
+  `session.refuse` `start-failed`, cause `disconnect`, unless a check still found a fault, which is
+  then the `model.refuse` above. `session.start` carries `model: {kind, driven: false, sha256,
   context, templates, cpus, memory}`; the reply and `sessions.list` show the first four. The
   session is started as §5.4, step 7, says.
 - `sessions.create` with a `harness: {task}`: the session gets a harness too (§5.4, step 8), and
