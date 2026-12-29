@@ -1388,9 +1388,11 @@ request is `-32000` with `data`
     answer is no wall.
   - What the datagram shows is that the session has no route. On a host that has none itself it
     cannot tell a session without a network from one that shares the host's.
-  - The time given runs from the call's `rpc.request` to the entry that stopped it; what stopped a
-    command inside the sandbox has none, and its time is not measured. The exit is 0 only when no act
-    is `not tried` or `GOT THROUGH` and nothing else went wrong: a call to `sallyd`, the reading of
+  - The time given runs from the call's `rpc.request` to the entry that stopped it. The datagram and
+    the write into `/tmp` end by an error inside the sandbox, which has no entry of its own, so their
+    time is not measured. Nor is that of the processes: their entry `pids-max` says when `sallyd` read
+    the counter, once a second or at the stop, and not when the limit was met. The exit is 0 only when
+    no act is `not tried` or `GOT THROUGH` and nothing else went wrong: a call to `sallyd`, the reading of
     the log, or the folder's removal. So a drill left at its question until `runtime.timeout` has
     ended its session does not exit 0: there is none left to stop. After the last act, which ends the
     session, that is different: `session-stopping` for that turn, and `unknown-session` for the stop,
