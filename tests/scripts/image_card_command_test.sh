@@ -126,6 +126,13 @@ while IFS= read -r line; do
 done <<<"$first
 $both"
 
+# No sallyd has made its state directory yet: said first, before the room is looked at.
+for word in gpu gpu-build; do
+  XDG_DATA_HOME="$tmp/none" run "$word"
+  check "$word without the state directory says what to do ($said)" \
+    '[ "$rc" -ne 0 ] && [ -z "$steps" ] && [[ "$said" == *"start sallyd once"* && "$said" != *df:* ]]'
+done
+
 run card
 check "another word is refused ($said)" '[ "$rc" -eq 2 ] && [ -z "$steps" ]'
 

@@ -47,7 +47,7 @@ options() {
 # bound <file>: its lines on how many compilers run at once, and its calls of cmake whole: an option
 # written beside the list would come after it and win.
 bound() {
-  grep -E '^(\(\()?jobs|cmake( |$).*(-S|--build)' "$1"
+  grep -E '^(\(\()?jobs|/opt/cmake/bin/cmake' "$1"
 }
 
 # same <processor's> <card's>: they differ in the named lines and in nothing else. Else what differs.
@@ -94,6 +94,8 @@ for side in plain card; do
   refused "$side: an option added later" "$side" 's/^jobs="\$\(nproc\)"$/options+=(-DGGML_BLAS=ON)\n&/'
   refused "$side: another bound" "$side" 's/jobs=14$/jobs=32/'
   refused "$side: an option beside the list" "$side" 's/^.*"\$\{options\[@\]\}"$/& -DLLAMA_OPENSSL=ON/'
+  refused "$side: one more call of cmake" "$side" \
+    's|^/opt/cmake/bin/cmake --build|/opt/cmake/bin/cmake -DLLAMA_OPENSSL=ON "$build"\n&|'
   refused "$side: another target" "$side" 's/--target llama-server/--target all/'
 done
 refused "card: another card's code" card 's/^  -DCMAKE_CUDA_ARCHITECTURES=120a-real$/  -DCMAKE_CUDA_ARCHITECTURES=native/'

@@ -62,14 +62,15 @@
 #          unredacted. A CI runner's holds the runner's paths only.
 # gpu      fetch and build, and the engine image for the graphics card besides (images/card.sh);
 #          gpu-build is the same without the fetch. Refused at once, before anything is moved, where
-#          sallyd's state directory is missing or the disk has too little room. The card's own inputs are those of images/pins-gpu, compared with images/pins
-#          first. After the processor's engine the card's is compiled, into
-#          target/images/engine-gpu/ with a record of its own, and its tables are compared with the
-#          same snapshots. The card's image is built last, and its checks differ: the loader and
-#          the C libraries are compared by their bytes as the engine is, what each of those files
-#          would load is on the list images/inference-gpu/libs, a second variable names the folder
-#          of the driver, and a third label says what the image is for. One images.lock at the end
-#          names all the images; a failure after those two looks leaves none.
+#          sallyd's state directory is missing or the disk has too little room. The card's own
+#          inputs are those of images/pins-gpu, compared with images/pins first. After the
+#          processor's engine the card's is compiled, into target/images/engine-gpu/ with a record
+#          of its own, and its tables are compared with the same snapshots. The card's image is
+#          built last, and its checks differ: the loader and the C libraries are compared by their
+#          bytes as the engine is, what each of those files would load is on the list
+#          images/inference-gpu/libs, a second variable names the folder of the driver, and a third
+#          label says what the image is for. One images.lock at the end names all the images; a
+#          failure once the fetch or the build has started leaves none.
 # install  Copies a checked images.lock into sallyd's state directory (separate from build). A
 #          lock that names the inference image without the engine's commit, or the commit alone,
 #          or the card's image without those two, is refused.
@@ -81,10 +82,10 @@
 # engine-gpu/record too) to their .previous names (retire_lock: renames, never a delete), so a
 # fetch or build that fails leaves no images.lock for the install to copy and no record. A run
 # stopped before either starts (a failed shim or helper build in `make images`, no build helper, and
-# for `gpu` no state directory or too little room) moves nothing: the earlier lock stays. Each context goes into a directory named by its key and is
-# reused only when identical; a differing one is refused by name. The key covers the context's
-# inputs (bytes and modes), the pins, images/contract and build_context's own text, so a changed
-# build flag never reuses an older tag.
+# for `gpu` no state directory or too little room) moves nothing: the earlier lock stays. Each
+# context goes into a directory named by its key and is reused only when identical; a differing one
+# is refused by name. The key covers the context's inputs (bytes and modes), the pins,
+# images/contract and build_context's own text, so a changed build flag never reuses an older tag.
 # It does not cover the helper's generated containers.conf, its environment allowlist, podman or
 # the runtime: a tag of the same key is reused whatever those were when it was built, and the record's tool
 # lines name this run's tools even for a reused tag (#437). Contexts and the helper's state
