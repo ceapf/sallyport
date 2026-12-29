@@ -4,8 +4,9 @@
 //! No byte of either side reaches the other unparsed (RT-INF-08).
 //!
 //! One chat at a time is with the engine; the others wait here, each at most the total limit,
-//! and the place comes back once the chat's connection is closed. A chat that is dropped, or
-//! whose stream nobody reads any more, closes its connection at once.
+//! and the place comes back once the chat's connection is given up. A chat that is dropped, or
+//! whose stream nobody reads any more, gives up its connection at once, and the instance's thread
+//! closes it (`sandbox/infer_thread.rs`).
 //!
 //! A chat can fail alone: the engine answered another status, gave up in the middle of a stream,
 //! or made a tool call no client could send back; its reply is too long as the broker writes it;
@@ -382,7 +383,7 @@ impl<D: Dial> Inner<D> {
     }
 
     /// Passes a stream on, `next` first, until it ends or nobody reads it. The connection is
-    /// closed, and the place given back, before the end is told.
+    /// given up, and the place given back, before the end is told.
     async fn relay(
         self: Arc<Self>,
         place: OwnedSemaphorePermit,

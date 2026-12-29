@@ -17,7 +17,11 @@ const STALL: Duration = Duration::from_secs(300);
 fn rig(room: usize) -> (DuplexStream, ProxyHalf, JoinHandle<()>) {
     let (client, stream) = duplex(room);
     let (proxy, half) = pair();
-    (client, proxy, tokio::spawn(carry(stream, half, STALL)))
+    (
+        client,
+        proxy,
+        tokio::spawn(carry(stream, half, FailedWrite::EndsBoth, STALL)),
+    )
 }
 
 /// `n` bytes that do not repeat with a buffer's size.
@@ -130,9 +134,10 @@ async fn a_client_that_reads_slowly_gets_all_of_it() {
     copy.await.unwrap();
 }
 
-/// A client's stream that fails: its reads, or its writes with reads that never come.
+/// A client's stream that fails: its reads, or its writes in this way with reads that never come.
 struct Failing {
     reads: bool,
+    writes: io::ErrorKind,
 }
 
 impl AsyncRead for Failing {
@@ -157,7 +162,7 @@ impl AsyncWrite for Failing {
         if self.reads {
             return Poll::Ready(Ok(bytes.len()));
         }
-        Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()))
+        Poll::Ready(Err(self.writes.into()))
     }
 
     fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -173,7 +178,11 @@ impl AsyncWrite for Failing {
 #[tokio::test]
 async fn a_failed_read_of_the_client_is_an_error_for_the_proxy() {
     let (mut proxy, half) = pair();
-    let copy = tokio::spawn(carry(Failing { reads: true }, half, STALL));
+    let client = Failing {
+        reads: true,
+        writes: io::ErrorKind::BrokenPipe,
+    };
+    let copy = tokio::spawn(carry(client, half, FailedWrite::EndsBoth, STALL));
     let e = proxy.read(&mut [0u8; 4]).await.unwrap_err();
     assert_eq!(e.kind(), io::ErrorKind::ConnectionReset);
     proxy.write_all(&bytes(3 * DOWN_BYTES)).await.unwrap();
@@ -186,7 +195,11 @@ async fn a_failed_read_of_the_client_is_an_error_for_the_proxy() {
 #[tokio::test]
 async fn a_failed_write_to_the_client_ends_both_directions() {
     let (mut proxy, half) = pair();
-    let copy = tokio::spawn(carry(Failing { reads: false }, half, STALL));
+    let client = Failing {
+        reads: false,
+        writes: io::ErrorKind::BrokenPipe,
+    };
+    let copy = tokio::spawn(carry(client, half, FailedWrite::EndsBoth, STALL));
     proxy.write_all(b"x").await.unwrap();
     copy.await.unwrap();
     let e = proxy.read(&mut [0u8; 4]).await.unwrap_err();
@@ -226,12 +239,37 @@ impl AsyncWrite for Full {
 #[tokio::test]
 async fn a_write_that_takes_nothing_ends_both_directions() {
     let (mut proxy, half) = pair();
-    let copy = tokio::spawn(carry(Full, half, STALL));
+    let copy = tokio::spawn(carry(Full, half, FailedWrite::EndsBoth, STALL));
     proxy.write_all(b"x").await.unwrap();
     let ended = tokio::time::timeout(Duration::from_secs(5), copy).await;
     ended.expect("tried for ever").unwrap();
     let e = proxy.write(b"x").await.unwrap_err();
     assert_eq!(e.kind(), io::ErrorKind::BrokenPipe);
+}
+
+/// An engine is read on only when the write failed since it has closed, or reads no more. After any
+/// other failure it may wait for the rest of a request, with nothing to say: both directions end.
+#[tokio::test]
+async fn a_failed_write_to_an_engine_that_may_be_there_ends_both_directions() {
+    let failed = FailedWrite::ReadsWhatAClosedPeerSent;
+    for writes in [Some(io::ErrorKind::PermissionDenied), None] {
+        let (mut proxy, half) = pair();
+        let copy = match writes {
+            Some(writes) => {
+                let engine = Failing {
+                    reads: false,
+                    writes,
+                };
+                tokio::spawn(carry(engine, half, failed, STALL))
+            }
+            None => tokio::spawn(carry(Full, half, failed, STALL)),
+        };
+        proxy.write_all(b"x").await.unwrap();
+        let ended = tokio::time::timeout(Duration::from_secs(5), copy).await;
+        ended.expect("the engine is read on").unwrap();
+        let e = proxy.read(&mut [0u8; 4]).await.unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::ConnectionAborted, "{writes:?}");
+    }
 }
 
 /// What a [`Counted`] client saw and what it lets through.
@@ -335,7 +373,7 @@ async fn a_full_pair_goes_out_in_two_writes() {
     proxy.write_all(&sent).await.unwrap();
     let client = Counted::default();
     client.allow(usize::MAX);
-    let copy = tokio::spawn(carry(client.clone(), half, STALL));
+    let copy = tokio::spawn(carry(client.clone(), half, FailedWrite::EndsBoth, STALL));
     settle().await;
     {
         let seen = client.0.lock().unwrap();
@@ -356,7 +394,7 @@ async fn a_client_that_does_not_take_holds_back_the_proxy() {
         let sent = bytes(4 * DOWN_BYTES);
         let client = Counted::default();
         client.allow(taken);
-        let copy = tokio::spawn(carry(client.clone(), half, STALL));
+        let copy = tokio::spawn(carry(client.clone(), half, FailedWrite::EndsBoth, STALL));
         proxy.write_all(&sent[..100]).await.unwrap();
         settle().await;
         let mut gone = 100;
@@ -414,7 +452,7 @@ async fn a_client_is_read_one_piece_ahead_of_the_proxy() {
         piece: usize::MAX,
         ..Seen::default()
     });
-    let copy = tokio::spawn(carry(client.clone(), half, STALL));
+    let copy = tokio::spawn(carry(client.clone(), half, FailedWrite::EndsBoth, STALL));
     settle().await;
     let asked = || client.0.lock().unwrap().asked.clone();
     assert_eq!(asked(), [READ_BYTES; 3]);
@@ -444,7 +482,7 @@ async fn a_read_that_uses_up_the_budget_loses_no_bytes() {
         spends: true,
         ..Seen::default()
     });
-    let copy = tokio::spawn(carry(client, half, STALL));
+    let copy = tokio::spawn(carry(client, half, FailedWrite::EndsBoth, STALL));
     let mut got = vec![0; sent.len()];
     let all = tokio::time::timeout(Duration::from_secs(5), proxy.read_exact(&mut got)).await;
     all.expect("bytes were lost").unwrap();
@@ -459,6 +497,6 @@ async fn a_read_that_uses_up_the_budget_loses_no_bytes() {
 fn a_connections_buffers_are_bounded() {
     assert_eq!(UP_BYTES + DOWN_BYTES, 12 * 1024);
     assert_eq!(READ_BYTES + WRITE_BYTES, 6 * 1024);
-    let copy = carry(Counted::default(), pair().1, STALL);
+    let copy = carry(Counted::default(), pair().1, FailedWrite::EndsBoth, STALL);
     assert!(size_of_val(&copy) < 4096, "{}", size_of_val(&copy));
 }

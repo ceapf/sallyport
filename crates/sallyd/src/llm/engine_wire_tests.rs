@@ -1,10 +1,12 @@
 #![allow(clippy::unwrap_used)]
 
+use std::future::poll_fn;
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
 
 use super::*;
+use crate::egress::pair::pair;
 use crate::llm::engine_testkit::request;
 
 /// The broker's end of a connection to an engine that writes `reply` once a request has begun,
@@ -334,6 +336,29 @@ async fn an_answer_given_before_the_connection_broke_is_read() {
                 assert_eq!(got, wanted, "{broken:?}, vectored: {vectored}");
             }
         }
+    }
+}
+
+/// A connection that broke is an early end also by way of the pair, which passes on what kind of
+/// error it was and no more: a reset that the engine's close gave, and a thread that left.
+#[tokio::test]
+async fn a_connection_that_broke_behind_the_pair_ended_early() {
+    for reset in [true, false] {
+        let (half, mut thread) = pair();
+        let broken = tokio::spawn(async move {
+            let mut first = [0u8; 1];
+            let mut first = ReadBuf::new(&mut first);
+            poll_fn(|cx| thread.from_proxy.poll_take(cx, &mut first))
+                .await
+                .unwrap();
+            if reset {
+                thread.to_proxy.fail(io::ErrorKind::ConnectionReset);
+            }
+        });
+        let got = Exchange::begin(half, get("/health").unwrap(), CAP).await;
+        let got = got.map(|x| x.status());
+        assert_eq!(got, Err(WireFault::EarlyEnd), "reset: {reset}");
+        broken.await.unwrap();
     }
 }
 

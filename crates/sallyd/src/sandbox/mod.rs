@@ -28,6 +28,7 @@ pub mod harness_report;
 pub mod hermetic;
 mod images;
 mod infer_socket;
+mod infer_thread;
 mod inside;
 mod launch;
 mod limit;
@@ -43,7 +44,7 @@ mod scan;
 mod stage;
 pub mod storage;
 mod task;
-mod threads;
+pub(crate) mod threads;
 mod types;
 mod unload;
 mod unwaited;
@@ -84,7 +85,7 @@ pub(crate) use limit::tests as limit_kit;
 pub use overlap::{
     Claim, Conflict, HarnessClaimError, InstanceClaimError, Needs, ReserveError, Sessions, claims,
 };
-pub(crate) use overlap::{RoleState, ThreadHeld, ThreadRuns};
+pub(crate) use overlap::{ModelRefusal, RoleState, ThreadHeld, ThreadRuns};
 pub use podman::{PODMAN_PATH_VAR, Podman, PodmanError, PodmanHost};
 pub use profiles::profile;
 pub use scan::{GitScan, LaunchScan, Pin, PinKind, ScanError, ScanLimits, scan_mounts};

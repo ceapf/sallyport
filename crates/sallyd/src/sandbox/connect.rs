@@ -52,8 +52,8 @@ pub enum ConnectError {
     /// The connect, or the read of the peer's credentials, failed.
     #[error("the connect to the instance's infer.sock failed: {0}")]
     Connect(Errno),
-    /// The broker's own connect task failed (a panic, or a runtime shutting down).
-    #[error("the broker's connect task failed: {0}")]
+    /// The stream could not join the runtime of the instance's thread.
+    #[error("the broker could not register its stream: {0}")]
     Task(String),
     /// The peer is another id.
     #[error("the peer is uid {uid} gid {gid}, not the engine's")]

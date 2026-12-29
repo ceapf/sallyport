@@ -3,9 +3,10 @@
 //! `net.sock` and its clients' thread, the output channel of a harness, the relay of an engine's
 //! streamed reply, the disk watchdog) report a panic through; the session registry owns the
 //! receiving end and answers a crash with `session.crash`, then a normal teardown with
-//! `session.stop reason "crash"`. The daemon's own
-//! tasks (`control.sock`) have a daemon-wide reporter: a panic there stops every session and
-//! `sallyd` exits non-zero. The connections of `net.sock` report to neither (TODO(#49)).
+//! `session.stop reason "crash"`. The daemon's own tasks (`control.sock`, the observers of an
+//! instance and of a harness, the thread of an instance's `infer.sock`) have a daemon-wide reporter:
+//! a panic there stops every session and `sallyd` exits non-zero. The connections of `net.sock` and
+//! of `infer.sock` report to neither (TODO(#49)).
 //!
 //! A task that is aborted (a stopping session, a dropped handle) is not a crash.
 //!

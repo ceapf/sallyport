@@ -1,31 +1,51 @@
-//! The threads that own a sandbox's streams (`egress::thread`), counted until each has ended.
+//! The threads that own a sandbox's streams (`egress::thread` for a workspace's, `infer_thread.rs`
+//! for an inference instance's), counted until each has ended.
 //!
 //! A thread can wait in the kernel for as long as the close of something a sandbox sent it takes,
-//! and nothing can end it then. So a session lets go of its thread after a limit, and the thread
-//! stays behind: counted from that moment, and with it the session's descriptors, some of which it
-//! may still hold. With [`MAX_STUCK_THREADS`] of them no session that needs such a thread starts.
+//! and nothing can end it then. So a session lets go of its workspace's thread after a limit, and
+//! of its instance's once that container is gone, and the thread stays behind: counted from that
+//! moment, and with it the session's descriptors, some of which it may still hold. With
+//! [`MAX_STUCK_THREADS`] of them no session that needs such a thread starts, and no instance.
 //! The live sessions are left alone: ending them would only add to the number.
+//!
+//! Nobody waits for the end of an instance's thread, so one that nothing holds counts too, for the
+//! moment its end takes: a session can be refused then with one less really held, and that
+//! instance's session keeps its descriptors as long.
 //!
 //! Pure bookkeeping, under the lock of [`super::Sessions`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
-/// Threads left behind at which no further session with one starts. Together with the threads of
-/// the live sessions (`budget::MAX_LIVE_SESSIONS`) there are at most 71.
+/// Threads left behind at which no further session with one starts. Together with those of the live
+/// sessions (`budget::MAX_LIVE_SESSIONS`), one of which has an instance, there are at most 72.
 pub const MAX_STUCK_THREADS: usize = 8;
 
-/// A session refused because too many threads were left behind
-/// (`sandbox.refuse reason "stuck-threads"`).
+/// A session refused because too many threads were left behind (reason `stuck-threads`): in
+/// `sandbox.refuse` by its reservation or its instance's claim, in `session.refuse` before anything
+/// of a session with a model exists.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error(
     "{left} threads of ended sessions still wait for the kernel to close what their sandboxes had \
-     sent, and at {MAX_STUCK_THREADS} no session with network access starts (wait for them; if a \
-     disk hangs, restart the machine)"
+     sent, and at {MAX_STUCK_THREADS} no session with network access or a model starts (wait for \
+     them; if a disk hangs, restart the machine); they are of {}",
+    .sessions.join(", ")
 )]
 pub struct StuckThreads {
     /// The threads left behind.
     pub left: usize,
+    /// The sessions they were of, each once. An instance's thread that waits for good is told
+    /// nowhere else. Last in the text, which its entry cuts at a fixed length.
+    pub sessions: Vec<String>,
+}
+
+/// The refusal for eight threads that `session` left behind.
+#[cfg(test)]
+pub(crate) fn stuck(session: &str) -> StuckThreads {
+    StuckThreads {
+        left: 8,
+        sessions: vec![session.to_owned()],
+    }
 }
 
 #[derive(Debug)]
@@ -63,13 +83,21 @@ impl Threads {
         if left < MAX_STUCK_THREADS {
             Ok(())
         } else {
-            Err(StuckThreads { left })
+            let sessions: BTreeSet<&String> = self.left_behind().map(|t| &t.session).collect();
+            Err(StuckThreads {
+                left,
+                sessions: sessions.into_iter().cloned().collect(),
+            })
         }
     }
 
     /// The threads left behind.
     pub(crate) fn left(&self) -> usize {
-        self.running.values().filter(|t| t.left.is_some()).count()
+        self.left_behind().count()
+    }
+
+    fn left_behind(&self) -> impl Iterator<Item = &Thread> {
+        self.running.values().filter(|t| t.left.is_some())
     }
 
     /// A thread of `session`, from before it starts; its number.
@@ -104,13 +132,14 @@ impl Threads {
         }
     }
 
-    /// Thread `n` has ended, at `now`.
+    /// Thread `n` has ended, at `now`. Another thread of its session that has not ended keeps the
+    /// descriptors in its place.
     pub(crate) fn end(&mut self, n: u64, now: Instant) -> Freed {
         let Some(t) = self.running.remove(&n) else {
             return Freed::default();
         };
         Freed {
-            fds: t.fds,
+            fds: self.released(&t.session, t.fds),
             after: t.left.map(|left| now.saturating_duration_since(left)),
         }
     }
@@ -135,7 +164,7 @@ mod tests {
         assert_eq!((t.left(), t.admit()), (7, Ok(())));
         t.leave(all[0], now);
         t.leave(all[0], now);
-        assert_eq!((t.left(), t.admit()), (8, Err(StuckThreads { left: 8 })));
+        assert_eq!((t.left(), t.admit()), (8, Err(stuck("s"))));
         t.end(all[3], now);
         assert_eq!((t.left(), t.admit()), (7, Ok(())));
     }
@@ -161,6 +190,21 @@ mod tests {
         assert_eq!(t.left(), 0);
     }
 
+    /// A session may have two threads, its workspace's and its instance's: whichever ends last gives
+    /// the descriptors back, and all of them.
+    #[test]
+    fn the_last_of_a_sessions_threads_gives_its_descriptors_back() {
+        let now = Instant::now();
+        for first in [0, 1] {
+            let mut t = Threads::default();
+            let both = [t.begin("a"), t.begin("a")];
+            let _other = t.begin("b");
+            assert_eq!(t.released("a", 100), 0);
+            assert_eq!(t.end(both[first], now).fds, 0, "{first} first");
+            assert_eq!(t.end(both[1 - first], now).fds, 100, "{first} first");
+        }
+    }
+
     /// How long a thread was left behind counts from the first time it was let go.
     #[test]
     fn the_time_left_behind_counts_from_the_first_leave() {
@@ -177,8 +221,27 @@ mod tests {
 
     #[test]
     fn the_refusal_says_what_to_do() {
-        let text = StuckThreads { left: 8 }.to_string();
+        let now = Instant::now();
+        let mut t = Threads::default();
+        // Two of them are of `s-0`: its workspace's and its instance's.
+        for n in 0..MAX_STUCK_THREADS {
+            let thread = t.begin(&format!("s-{}", n % 7));
+            t.leave(thread, now);
+        }
+        let _ = t.begin("live");
+        let refused = t.admit().unwrap_err();
+        let all = ["s-0", "s-1", "s-2", "s-3", "s-4", "s-5", "s-6"];
+        assert_eq!(
+            (refused.left, &refused.sessions[..]),
+            (8, &all.map(str::to_owned)[..])
+        );
+        let text = refused.to_string();
         assert!(text.starts_with("8 threads "), "{text}");
+        assert!(
+            text.ends_with("are of s-0, s-1, s-2, s-3, s-4, s-5, s-6"),
+            "{text}"
+        );
+        assert!(text.contains("network access or a model"), "{text}");
         assert!(text.contains("wait for them"), "{text}");
         assert!(text.contains("restart the machine"), "{text}");
         assert_eq!(MAX_STUCK_THREADS, 8);

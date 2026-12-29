@@ -963,6 +963,27 @@ the real listener, release build, five runs of each in turns.
   process too): 48 MiB at most when each carried 64 KiB both ways (RT-NET-09, bound 55 MiB), 54 MiB
   when no client reads, 56 MiB when nobody reads on either side.
 
+## How long the last close of a file takes (`net.sock`, `infer.sock`)
+
+Whoever closes a file with no name last also waits while its blocks are freed, and that time grows
+with the number of pieces the file is in, more than with its size. Measured 2026-12-27 on the
+development host (WSL2 kernel 6.18.58, ext4), by hand and quiet, three runs. The file is written in
+one go and put to disk, then every second block of 4 KiB is given back (`fallocate`, a hole), so
+that each block left is a piece of its own; its name is removed while it is open, and the close is
+timed.
+
+| Pieces (size before the holes) | Close | The same size in one go |
+| --- | --- | --- |
+| 50,048 (391 MiB) | 0.10 s | 0.014 to 0.016 s |
+| 200,064 (1563 MiB) | 0.40 to 0.42 s | 0.057 to 0.062 s |
+
+- On another machine the read that closed a file written in 50,000 pieces waited 3 s, and 12 s for
+  200,000. How that one was written and on which filesystem was not noted, so the two machines are
+  not compared. Both grow about fourfold for four times the pieces, and no fixed limit is known.
+- A file on a hung filesystem was not measured: nothing here makes one without a device of its own.
+- No test makes such a file, because the time depends on the machine: RT-NET-15 uses a close that is
+  told how long to wait.
+
 ## A variable named alone in `podman create` (a harness's task)
 
 Probed 2026-12-25 on the development host (WSL2 kernel 6.18.58, Podman 4.9.3 rootless, crun), with a

@@ -566,11 +566,13 @@ impl Launcher {
 
     /// `r`'s container is confirmed gone, once per handle: its model is no longer in use, even
     /// if an entry failed and the handle comes back in a [`RoleStopError`]; a container nobody
-    /// holds leaves the unconfirmed ones (a caller's stop was never among them); and the claim
-    /// (the session's harness, or the model slot) is freed.
+    /// holds leaves the unconfirmed ones (a caller's stop was never among them); an instance's
+    /// thread is told to end, and counted if it does not (RT-NET-15); and the claim (the session's
+    /// harness, or the model slot) is freed.
     fn role_gone(&self, r: &mut RoleRunning) {
         r.removed = true;
         r.lease = None;
+        r.way = None;
         let id = r.subject.id().as_str();
         if r.owner == Owner::Launcher {
             self.cleanup_confirmed(r.role, id);

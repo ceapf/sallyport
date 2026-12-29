@@ -52,7 +52,7 @@ use super::disk::DiskFloor;
 use super::ending::{Ending, Endings, Handing, Heard, Stand};
 use super::images::Chosen;
 use super::oci::intent::Built;
-use super::overlap::{Needs, RoleWork, Sessions, claims};
+use super::overlap::{ModelRefusal, Needs, RoleWork, Sessions, claims};
 use super::podman::Podman;
 use super::scan::{LaunchScan, ScanLimits, scan_mounts};
 use super::storage::StorageCheck;
@@ -540,8 +540,24 @@ impl Launcher {
         self.unfinished.ids()
     }
 
-    /// How many threads of ended sessions' `net.sock` wait for the kernel now (RT-NET-15).
-    /// Shutdown says it, and waits for none.
+    /// Whether a session with a model may start now, before anything of it exists: not when its
+    /// containers' memory limits, `workspace`, `engine` and the harness's own, are together over the
+    /// share of a host with `host` bytes, and not while too many threads are left behind
+    /// (RT-NET-15). Its instance's claim looks at those again. A refusal is the caller's to audit.
+    ///
+    /// # Errors
+    /// [`ModelRefusal`].
+    pub(crate) fn admits_model(
+        &self,
+        workspace: u64,
+        engine: u64,
+        host: u64,
+    ) -> Result<(), ModelRefusal> {
+        self.sessions.admits_model(workspace, engine, host)
+    }
+
+    /// How many threads of ended sessions wait for the kernel now, those of a `net.sock` and those
+    /// of an `infer.sock` (RT-NET-15). Shutdown says it, and waits for none.
     #[must_use]
     pub fn threads_left(&self) -> usize {
         self.sessions.threads_left()

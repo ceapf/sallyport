@@ -1,13 +1,14 @@
 //! One HTTP exchange with an inference engine (ARCHITECTURE §4.4): one request, one connection.
 //! hyper frames it; the bounds are here (RT-INF-08). A reply's head is at most [`MAX_HEAD`] bytes,
 //! and every byte read off the connection counts toward the exchange's cap before anything is
-//! decoded: heads, chunk framing and body alike. The reads are plain reads, so a descriptor sent
-//! along never becomes one of `sallyd`'s: the kernel closes it, on this thread
+//! decoded: heads, chunk framing and body alike. The connection here is a pair in memory; the
+//! engine's own is on its instance's thread (`sandbox/infer_thread.rs`), whose reads are plain reads,
+//! so a descriptor sent along never becomes one of `sallyd`'s: the kernel closes it, on that thread
 //! (THREAT_MODEL.md, section 6).
 //! TODO(#550): refuse descriptors on the socket itself once rustix has `SO_PASSRIGHTS`.
 //!
 //! The connection is driven by whoever waits on the exchange, never by a task of its own: once
-//! an [`Exchange`] is dropped its connection is closed.
+//! an [`Exchange`] is dropped the instance's thread is told to close the engine's stream.
 
 use std::future::Future;
 use std::io;
@@ -74,8 +75,9 @@ fn fixed(method: Method, path: &'static str) -> hyper::http::request::Builder {
 const READ: usize = 16_384;
 
 /// Every byte read is counted; the one past the cap fails the read. A write that fails since the
-/// engine has closed counts as done: the engine may have answered before it had the whole
-/// request, and the reads tell, by that answer or by the end of the stream.
+/// engine has closed, or reads no more, counts as done: it may have answered before it had the whole
+/// request, and the reads tell, by that answer or by the end of the stream. The instance's thread
+/// reads on after the same two failures (`egress/carry.rs`, `FailedWrite`).
 struct Counted<S> {
     inner: S,
     left: usize,
@@ -203,9 +205,12 @@ where
 }
 
 /// What `e` says of the engine: a connection that ended or broke is an early end, and anything
-/// else (bytes hyper refuses, bytes before the request, the cap) is malformed.
+/// else (bytes hyper refuses, bytes before the request, the cap) is malformed. Of a break the
+/// instance's thread passes on the kind alone (`egress/pair.rs`): `ConnectionReset` is the engine's
+/// close with bytes it had not read, `ConnectionAborted` a thread that let go of the connection.
 fn fault(e: &hyper::Error) -> WireFault {
     use std::error::Error as _;
+    use std::io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset, UnexpectedEof};
     // A request that was never sent carries the reason inside.
     if let Some(inner) = e.source().and_then(|s| s.downcast_ref::<hyper::Error>()) {
         return fault(inner);
@@ -215,7 +220,7 @@ fn fault(e: &hyper::Error) -> WireFault {
             io.raw_os_error().is_some()
                 || matches!(
                     io.kind(),
-                    io::ErrorKind::UnexpectedEof | io::ErrorKind::BrokenPipe
+                    UnexpectedEof | BrokenPipe | ConnectionReset | ConnectionAborted
                 )
         }
         None => e.is_incomplete_message() || e.is_canceled(),

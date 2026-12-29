@@ -1,79 +1,19 @@
 //! Tests of a `net.sock` thread, over a stand-in listener whose streams close as slowly as a test
 //! says, on a real clock.
 
-use std::pin::Pin;
 use std::sync::Mutex;
 use std::sync::mpsc as std_mpsc;
-use std::task::{Context, Poll};
 use std::time::Instant;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, ReadBuf, duplex};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
 
 use super::*;
 use crate::daemon::crash::CrashReceiver;
+use crate::egress::slow::{Gate, Slow, gate};
 use crate::sandbox::Sessions;
 
 /// Longer than anything here takes.
 const LONG: Duration = Duration::from_secs(20);
-
-/// What a stream's drop waits for.
-struct Gate {
-    /// Told as the drop begins.
-    begun: std_mpsc::Sender<()>,
-    open: std_mpsc::Receiver<()>,
-}
-
-/// A gate, the way to open it, and what tells that a drop waits at it.
-fn gate() -> (Gate, std_mpsc::Sender<()>, std_mpsc::Receiver<()>) {
-    let (begun, closing) = std_mpsc::channel();
-    let (opens, open) = std_mpsc::channel();
-    (Gate { begun, open }, opens, closing)
-}
-
-/// A stream whose drop waits until its gate is opened or gone, as a close in the kernel waits.
-struct Slow {
-    io: DuplexStream,
-    gate: Option<Gate>,
-    read: Arc<Mutex<usize>>,
-}
-
-impl Drop for Slow {
-    fn drop(&mut self) {
-        if let Some(gate) = self.gate.take() {
-            let _ = gate.begun.send(());
-            let _ = gate.open.recv();
-        }
-    }
-}
-
-impl AsyncRead for Slow {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        *self.read.lock().unwrap() += 1;
-        Pin::new(&mut self.io).poll_read(cx, buf)
-    }
-}
-
-impl AsyncWrite for Slow {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        bytes: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.io).poll_write(cx, bytes)
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.io).poll_flush(cx)
-    }
-
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.io).poll_shutdown(cx)
-    }
-}
 
 /// The streams a test connects, in order.
 struct Queue(tokio::sync::Mutex<mpsc::UnboundedReceiver<(Slow, Option<u32>)>>);

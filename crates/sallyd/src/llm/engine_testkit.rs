@@ -10,7 +10,7 @@ pub(super) const STREAMED: &str = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked
 pub(super) const DONE: &str = "e\r\ndata: [DONE]\n\n\r\n";
 
 /// Reads one request off the engine's end: its head, and the body its `Content-Length` says.
-pub(super) async fn request<S: AsyncRead + Unpin>(engine: &mut S) -> String {
+pub(crate) async fn request<S: AsyncRead + Unpin>(engine: &mut S) -> String {
     let mut got = String::new();
     while let Ok(b) = engine.read_u8().await {
         got.push(char::from(b));
@@ -44,7 +44,7 @@ pub(super) fn answer(text: &str, extra: &Value) -> Value {
 }
 
 /// An honest whole reply that says `text`.
-pub(super) fn whole(text: &str) -> String {
+pub(crate) fn whole(text: &str) -> String {
     sized(&answer(text, &json!({})).to_string())
 }
 

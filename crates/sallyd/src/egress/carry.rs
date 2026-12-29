@@ -6,7 +6,9 @@
 //!
 //! The two directions end apart. A client that sent its last byte still gets its reply, and so
 //! does one that the proxy refused while it goes on sending (#71). A write to the client that
-//! fails ends both, since nobody reads a reply any more.
+//! fails ends both, since nobody reads a reply any more. The thread of an instance's `infer.sock`
+//! copies the same way for the engine and its backend, but for that last point: an engine that
+//! answered and closed is read to its end ([`FailedWrite`]).
 
 use std::future::poll_fn;
 use std::io;
@@ -25,13 +27,34 @@ pub const READ_BYTES: usize = 2 * 1024;
 /// it again while the client is written to.
 pub const WRITE_BYTES: usize = 4 * 1024;
 
-/// Copies both ways between `client` and `half` until both directions ended or a write to the
-/// client failed, then drops `client`.
+/// What a write to the stream that fails means for the bytes that come from it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailedWrite {
+    /// They end too: a client of `net.sock` that takes nothing reads no reply any more.
+    EndsBoth,
+    /// An engine may answer before it has the whole request, and close. So a write that fails since
+    /// it has closed, or reads no more, ends its own direction alone, and what the engine sends is
+    /// read to its end; one that is still there and silent is waited for until the backend's
+    /// limits. Any other failure ends both: the engine may wait for the rest of a request then.
+    ReadsWhatAClosedPeerSent,
+}
+
+impl FailedWrite {
+    /// Whether the stream is read on after a write failed with `e`. A close with bytes that the
+    /// peer had not read is a reset.
+    fn reads_on(self, e: &io::Error) -> bool {
+        use io::ErrorKind::{BrokenPipe, ConnectionReset};
+        self == Self::ReadsWhatAClosedPeerSent && matches!(e.kind(), BrokenPipe | ConnectionReset)
+    }
+}
+
+/// Copies both ways between `client` and `half` until both directions ended, or a write to the
+/// client failed and `failed` ends them both, then drops `client`.
 ///
 /// Once the proxy is done (its half is dropped) nothing more is read, and what it had written is
 /// still delivered: a write of that rest which gets no byte out for `stall` gives it up. While the
 /// proxy is there, its own limits hold.
-pub async fn carry<S>(client: S, half: ThreadHalf, stall: Duration)
+pub async fn carry<S>(client: S, half: ThreadHalf, failed: FailedWrite, stall: Duration)
 where
     S: AsyncRead + AsyncWrite,
 {
@@ -44,7 +67,7 @@ where
             let _ = down.await;
         }
         sent = &mut down => {
-            if sent.is_ok() {
+            if sent.map_or_else(|e| failed.reads_on(&e), |()| true) {
                 up.await;
             }
         }

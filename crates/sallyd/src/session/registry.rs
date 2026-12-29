@@ -64,10 +64,11 @@ use crate::rpc::chat::HostChat;
 use crate::rpc::drive::{CallFn, Driver};
 use crate::rpc::line::{Line, LineParts};
 use crate::rpc::record::Recorder;
-use crate::sandbox::budget::{HostMemory, admit_memory};
+use crate::sandbox::budget::HostMemory;
+use crate::sandbox::threads::StuckThreads;
 use crate::sandbox::{
-    ArgvError, AuditSink, InstanceSocket, LaunchError, Launcher, Podman, Role, Running,
-    SessionPaths, Stand, UserIds, WorkspaceRequest,
+    ArgvError, AuditSink, InstanceSocket, LaunchError, Launcher, ModelRefusal, Podman, Role,
+    Running, SessionPaths, Stand, UserIds, WorkspaceRequest,
 };
 use crate::tools::exec::PodmanExec;
 use crate::tools::ops::Ops;
@@ -152,7 +153,11 @@ pub enum StartError {
     /// The memory limits of the session's containers together are more than the host's share;
     /// nothing of it was made.
     #[error(transparent)]
-    HostMemory(#[from] HostMemory),
+    HostMemory(HostMemory),
+    /// Too many threads of ended sessions are still there for a session with a model; nothing of it
+    /// was made.
+    #[error(transparent)]
+    StuckThreads(StuckThreads),
     /// No session id could be drawn.
     #[error("session id: {0}")]
     Id(#[source] io::Error),
@@ -509,7 +514,8 @@ impl Registry {
         if let Some(m) = &model {
             let workspace = validated.manifest.manifest().runtime.memory;
             let host = self.p.host_memory.bytes();
-            admit_memory(workspace.bytes(), m.size.memory, host)?;
+            let launcher = &self.p.launcher;
+            launcher.admits_model(workspace.bytes(), m.size.memory, host)?;
         }
         let id = fresh_id(&self.p.scope).map_err(StartError::Id)?;
         let sid = id.as_str().to_owned();
@@ -1076,6 +1082,15 @@ pub enum ChatSource {
     Script(Script),
     /// An engine with a model of the library, for its harness.
     Model(Box<ModelStart>),
+}
+
+impl From<ModelRefusal> for StartError {
+    fn from(e: ModelRefusal) -> Self {
+        match e {
+            ModelRefusal::HostMemory(e) => Self::HostMemory(e),
+            ModelRefusal::StuckThreads(e) => Self::StuckThreads(e),
+        }
+    }
 }
 
 impl From<Option<Script>> for ChatSource {

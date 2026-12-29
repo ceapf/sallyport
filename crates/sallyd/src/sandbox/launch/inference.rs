@@ -25,18 +25,19 @@
 use std::sync::Arc;
 
 use sally_core::manifest::{AuditLevel, ByteSize, Cpus, Duration};
-use tokio::net::UnixStream;
 
 use super::error::{cpu_only, known_engine, labelled_engine};
 use super::parts::{HostPin, Subject, role_containers};
 use super::start::{Extra, Prepared, Recheck, Request, RoleRunning};
 use super::{LaunchError, Launcher, Progress, blocking};
 use crate::daemon::bundled::{EngineCommit, EngineImage};
+use crate::egress::pair::ProxyHalf;
 use crate::sandbox::argv::{MODEL_GUEST, inference_build};
 use crate::sandbox::connect::ConnectError;
 use crate::sandbox::dirs::check_instance_dirs;
 use crate::sandbox::images::Chosen;
-use crate::sandbox::infer_socket::{InstanceSocket, Refusals, reach};
+use crate::sandbox::infer_socket::{InstanceSocket, Refusals, dial};
+use crate::sandbox::infer_thread::{Asks, Way};
 use crate::sandbox::types::{
     CheckedRuntime, InferenceSpec, Role, SessionPaths, UserIds, VerifiedModel,
 };
@@ -170,31 +171,36 @@ impl Launcher {
 impl Launcher {
     /// Connects to the engine's socket of instance `r` (`infer.sock` in its tmpfs), entering
     /// through its init's root, checking the socket is owned by `ids` (the user's: the engine
-    /// runs under `keep-id`) and that the peer is `ids` (`connect.rs`). The opens run off the
-    /// runtime; the connect never waits on the engine (a full queue is [`ConnectError::Busy`]).
-    /// Reads and writes on the stream answered are the caller's to bound with a deadline.
-    /// A refusal is the caller's to audit: the engine's backend does it ([`InstanceSocket`],
-    /// RT-INF-06).
+    /// runs under `keep-id`) and that the peer is `ids` (`connect.rs`). All of it runs on the
+    /// instance's own thread, which keeps the stream (`infer_thread.rs`); the connect never waits on
+    /// the engine (a full queue is [`ConnectError::Busy`]), but this call does wait while that thread
+    /// is held by an earlier close. It, and reads and writes on the half answered, are the caller's to
+    /// bound with a deadline. A refusal is the caller's to audit: the engine's backend does it
+    /// ([`InstanceSocket`], RT-INF-06).
     ///
     /// # Errors
     /// [`ConnectError`]; [`ConnectError::Gone`] for a handle of no instance or one whose init
-    /// has ended; [`ConnectError::Busy`] for an engine not accepting;
-    /// [`ConnectError::Task`] when the connect task itself fails.
+    /// has ended; [`ConnectError::Busy`] for an engine not accepting.
     pub async fn connect_instance(
         &self,
         r: &RoleRunning,
         ids: UserIds,
-    ) -> Result<UnixStream, ConnectError> {
-        reach(r.proc_dir.clone(), ids).await
+    ) -> Result<ProxyHalf, ConnectError> {
+        dial(r.asks().as_ref(), ids).await
     }
 }
 
 impl RoleRunning {
+    /// How this instance's thread is asked; none for a harness, or once the container is gone.
+    fn asks(&self) -> Option<Asks> {
+        self.way.as_ref().map(Way::asks)
+    }
+
     /// The way to this instance's socket, for a peer with `ids`; a harness's is always gone.
     pub(crate) fn socket(&self, ids: UserIds) -> InstanceSocket {
         let launcher = &self.launcher.0;
         InstanceSocket {
-            proc_dir: self.proc_dir.clone(),
+            asks: self.asks(),
             ids,
             refusals: Refusals::of(
                 Arc::clone(&launcher.audit),

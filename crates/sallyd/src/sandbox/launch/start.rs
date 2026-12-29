@@ -45,6 +45,7 @@ use super::{
 };
 use crate::daemon::crash::CrashReporter;
 use crate::egress::net::EgressHandle;
+use crate::egress::thread::Kept;
 use crate::llm::engine::Loss;
 use crate::sandbox::commands::container_id;
 use crate::sandbox::ending::{Ending, Stand};
@@ -54,6 +55,7 @@ use crate::sandbox::harness_observer::HarnessObserver;
 use crate::sandbox::harness_output::OutputLink;
 use crate::sandbox::images::Chosen;
 use crate::sandbox::images::PresentImage;
+use crate::sandbox::infer_thread::{self, Way};
 use crate::sandbox::inside::{Expect, check_in_container};
 use crate::sandbox::mount_probe::{
     IMAGE_FORMAT, PID_IMAGE_FORMAT, WalkError, parse_image, parse_pid_image, walk_in,
@@ -149,9 +151,9 @@ pub struct RoleRunning {
     pub(super) lease: Option<ModelLease>,
     /// Its cgroup observer, which writes an instance's engine's end and tells of a harness's.
     pub(super) observer: Arc<Observer>,
-    /// An inference instance's init `/proc/<pid>` directory, opened before its mount check: the
-    /// broker enters the instance's root through it to connect to its socket. A harness has none.
-    pub(super) proc_dir: Option<Arc<rustix::fd::OwnedFd>>,
+    /// An inference instance's thread, which alone connects to its socket, until the container is
+    /// confirmed gone. A harness has none.
+    pub(super) way: Option<Way>,
     pub(super) init_pid: u32,
     /// Its stop's `sandbox.stop` entry: a retry does not write another.
     pub(super) stop_audited: Stand,
@@ -213,7 +215,7 @@ impl RoleRunning {
             lease: self.lease.take(),
             work: self.work.take(),
             observer: Arc::clone(&self.observer),
-            proc_dir: self.proc_dir.take(),
+            way: self.way.take(),
             init_pid: self.init_pid,
             stop_audited: self.stop_audited.clone(),
             ending: self.ending.clone(),
@@ -1027,6 +1029,10 @@ fn finish(
                 pidfd,
             };
             let observer = observer(init, eye, output, &launcher.crash)?;
+            let way = match role {
+                Role::Inference => Some(way(init_dir, &subject, launcher)?),
+                Role::Workspace | Role::Harness => None,
+            };
             Ok(Launched::Role(RoleRunning {
                 container,
                 name,
@@ -1035,7 +1041,7 @@ fn finish(
                 level,
                 lease: None,
                 work: None,
-                proc_dir: (role == Role::Inference).then(|| Arc::new(init_dir)),
+                way,
                 observer: Arc::new(observer),
                 init_pid,
                 stop_audited: Stand::Due,
@@ -1046,6 +1052,27 @@ fn finish(
             }))
         }
     }
+}
+
+/// The thread for `subject`'s instance, whose init's `/proc/<pid>`, opened before its mount check, is
+/// `init_dir`: the broker enters the instance's root through it.
+///
+/// # Errors
+/// [`LaunchError::Internal`] when the thread cannot be started.
+fn way(
+    init_dir: rustix::fd::OwnedFd,
+    subject: &Subject,
+    launcher: &Launcher,
+) -> Result<Way, LaunchError> {
+    let session = subject.id().as_str().to_owned();
+    let kept = Kept {
+        thread: launcher.sessions.thread_of(&session),
+        crash: launcher.crash.clone(),
+        oplog: launcher.oplog.clone(),
+        session,
+    };
+    infer_thread::start(init_dir, kept)
+        .map_err(|e| LaunchError::Internal(format!("the thread of infer.sock: {e}")))
 }
 
 /// The observer of an inference instance or a harness, started on what step 6 opened (`eye`, given

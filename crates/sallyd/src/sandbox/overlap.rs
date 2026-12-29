@@ -25,7 +25,8 @@ use rustix::fs::{Mode, OFlags};
 use sally_core::manifest::{MountMode, Network, NetworkMode, ValidatedManifest};
 
 use super::budget::{
-    FdRefusal, MAX_LIVE_SESSIONS, SessionLimit, admit, admit_session, session_budget, session_cost,
+    FdRefusal, HostMemory, MAX_LIVE_SESSIONS, SessionLimit, admit, admit_memory, admit_session,
+    session_budget, session_cost,
 };
 use super::harness_exit::HarnessInit;
 use super::threads::{StuckThreads, Threads};
@@ -235,6 +236,17 @@ pub enum HarnessClaimError {
     Claimed(String),
 }
 
+/// Why a session with a model may not start, seen before anything of it exists.
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub(crate) enum ModelRefusal {
+    /// The memory limits of its containers together are more than the host's share.
+    #[error(transparent)]
+    HostMemory(#[from] HostMemory),
+    /// Too many threads of ended sessions are still there ([`super::threads::MAX_STUCK_THREADS`]).
+    #[error(transparent)]
+    StuckThreads(#[from] StuckThreads),
+}
+
 /// Why an inference launch could not claim the model slot for its session.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
@@ -246,6 +258,9 @@ pub enum InstanceClaimError {
     /// until its session's stop has removed them when a failed launch's cleanup gave up.
     #[error("the one model slot is held by session {0}'s instance (container sp-infer-{0})")]
     Busy(String),
+    /// Too many threads of ended sessions are still there ([`super::threads::MAX_STUCK_THREADS`]).
+    #[error(transparent)]
+    StuckThreads(#[from] StuckThreads),
 }
 
 /// What one live session holds.
@@ -404,6 +419,23 @@ impl Sessions {
         self.lock().held.contains_key(id)
     }
 
+    /// Whether a session with a model may start now, before anything of it exists: by its memory
+    /// limits, `workspace` and `engine` bytes on a host with `host` in all ([`admit_memory`]), and by
+    /// the threads left behind ([`super::threads::MAX_STUCK_THREADS`]). It reserves nothing:
+    /// [`Self::reserve`] and [`Self::claim_instance`] look at the threads again.
+    ///
+    /// # Errors
+    /// [`ModelRefusal`].
+    pub(crate) fn admits_model(
+        &self,
+        workspace: u64,
+        engine: u64,
+        host: u64,
+    ) -> Result<(), ModelRefusal> {
+        admit_memory(workspace, engine, host)?;
+        Ok(self.lock().threads.admit()?)
+    }
+
     /// The threads that ended sessions left behind and that have not ended.
     #[must_use]
     pub fn threads_left(&self) -> usize {
@@ -502,8 +534,8 @@ impl Sessions {
     /// liveness check, so a release or a stop cannot come between them.
     ///
     /// # Errors
-    /// [`InstanceClaimError`] when `id` is not live or its session is stopping, or the slot is
-    /// held (by any session).
+    /// [`InstanceClaimError`] when `id` is not live or its session is stopping, the slot is held (by
+    /// any session), or too many threads were left behind to start the instance's.
     pub(crate) fn claim_instance(&self, id: &str) -> Result<(), InstanceClaimError> {
         let mut live = self.lock();
         if !live.admits(id) {
@@ -512,6 +544,7 @@ impl Sessions {
         if let Some(holder) = &live.instance {
             return Err(InstanceClaimError::Busy(holder.clone()));
         }
+        live.threads.admit()?;
         live.instance = Some(id.to_owned());
         Ok(())
     }
@@ -686,6 +719,7 @@ impl From<u64> for Needs {
 mod tests {
     #![allow(clippy::unwrap_used)]
 
+    use super::super::threads::stuck;
     use super::*;
 
     /// A budget no test reaches.
@@ -1260,14 +1294,32 @@ mod tests {
         s.reserve("a", vec![], threaded).unwrap();
         left.push(s.thread_of("old").0);
         let refused = s.reserve("b", vec![], threaded);
-        let why = StuckThreads { left: 8 };
-        assert_eq!(refused, Err(ReserveError::StuckThreads(why)));
+        assert_eq!(refused, Err(ReserveError::StuckThreads(stuck("old"))));
         assert!(!s.is_live("b"));
         assert_eq!(s.threads_left(), 8);
         s.reserve("b", vec![], 1).unwrap();
         left.pop();
         assert_eq!(s.threads_left(), 7);
         s.reserve("c", vec![], threaded).unwrap();
+    }
+
+    /// With eight threads left behind no instance launches, into a session that was admitted before
+    /// that too, and the slot stays free; with seven one does.
+    #[test]
+    fn eight_threads_left_behind_refuse_an_instance() {
+        let s = Arc::new(Sessions::new(BIG, MANY));
+        s.reserve("a", vec![], 1).unwrap();
+        let mut left: Vec<ThreadRuns> = (0..8).map(|_| s.thread_of("old").0).collect();
+        let why = stuck("old");
+        let create = |engine| s.admits_model(1, engine, 1 << 40);
+        assert_eq!(create(1), Err(ModelRefusal::StuckThreads(why.clone())));
+        let refused = s.claim_instance("a");
+        assert_eq!(refused, Err(InstanceClaimError::StuckThreads(why)));
+        left.pop();
+        assert_eq!(create(1), Ok(()));
+        let over = create(1 << 40).unwrap_err();
+        assert!(matches!(over, ModelRefusal::HostMemory(_)), "{over}");
+        s.claim_instance("a").unwrap();
     }
 
     /// Only a session with a `net.sock` gets a thread for it.

@@ -1,6 +1,7 @@
 //! How the engine's backend reaches its inference instance, and what is written when the broker
 //! does not talk to what stands at the socket's name (RT-INF-06). The connect itself, its checks
-//! and what each refusal is called are `connect.rs`'s.
+//! and what each refusal is called are `connect.rs`'s; the thread it runs on, which keeps the
+//! stream, is `infer_thread.rs`'s.
 //!
 //! An engine is asked four times a second while it loads, so each cause is written once before the
 //! engine is ready and once after, whatever comes between: what an engine plants once it is served
@@ -14,16 +15,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use rustix::fd::OwnedFd;
 use sally_core::manifest::AuditLevel;
-use tokio::net::UnixStream;
 
-use super::argv::INFER_SOCKET;
-use super::connect::{Cause, Check, ConnectError, check, connect, instance_root};
+use super::connect::{Cause, Check, ConnectError};
 use super::entries::{REFUSE_EVENT, socket_refused_entry};
+use super::infer_thread::Asks;
 use super::launch::{AuditSink, Subject};
 use super::overlap::Sessions;
 use super::types::{Role, UserIds};
+use crate::egress::pair::ProxyHalf;
 use crate::llm::engine::{Dial, DialError};
 use crate::oplog::Oplog;
 
@@ -32,31 +32,19 @@ const TRIES: u32 = 3;
 /// The pause between two tries.
 const PAUSE: Duration = Duration::from_millis(100);
 
-/// One connection to the socket of the instance whose init's `/proc/<pid>` is `proc_dir`
+/// One connection to the socket of the instance whose thread is asked through `asks`
 /// (`Launcher::connect_instance`); without one there is no instance.
-pub(super) async fn reach(
-    proc_dir: Option<Arc<OwnedFd>>,
-    ids: UserIds,
-) -> Result<UnixStream, ConnectError> {
-    let proc_dir = proc_dir.ok_or(ConnectError::Gone)?;
-    let rel = INFER_SOCKET.trim_start_matches('/');
-    let s = tokio::task::spawn_blocking(move || {
-        let root = instance_root(&proc_dir)?;
-        connect(&check(&root, rel, ids)?)
-    })
-    .await
-    .map_err(|e| ConnectError::Task(crate::daemon::crash::join_text(&e).into()))??;
-    UnixStream::from_std(s)
-        .map_err(|e| ConnectError::Task(format!("the stream could not join the runtime: {e}")))
+pub(super) async fn dial(asks: Option<&Asks>, ids: UserIds) -> Result<ProxyHalf, ConnectError> {
+    asks.ok_or(ConnectError::Gone)?.dial(ids).await
 }
 
 /// How the engine's backend reaches its instance: the connect of `Launcher::connect_instance`,
 /// for as long as the instance runs. It holds nothing of the container: once the init has ended,
-/// every connect says so.
+/// every connect says so, or waits while the instance's thread is held; the backend bounds that.
 #[derive(Debug)]
 pub struct InstanceSocket {
-    /// The init's `/proc/<pid>`; none for a handle of no instance.
-    pub(super) proc_dir: Option<Arc<OwnedFd>>,
+    /// How the instance's thread is asked; none for a handle of no instance.
+    pub(super) asks: Option<Asks>,
     /// The engine's uid and gid.
     pub(super) ids: UserIds,
     /// What is written of its refusals.
@@ -64,14 +52,14 @@ pub struct InstanceSocket {
 }
 
 impl Dial for InstanceSocket {
-    type Stream = UnixStream;
+    type Stream = ProxyHalf;
 
     /// The attempt that a check refuses answers once its entry is written, or was given up
     /// ([`Refusals::write`]); it does not wait while another attempt writes the same entry, or once
     /// that is written. The backend and `infer.unload` say `connect` only, or `deadline` for an
     /// engine that never got ready.
-    async fn dial(&self) -> Result<UnixStream, DialError> {
-        match reach(self.proc_dir.clone(), self.ids).await {
+    async fn dial(&self) -> Result<ProxyHalf, DialError> {
+        match dial(self.asks.as_ref(), self.ids).await {
             Ok(s) => Ok(s),
             Err(e) => {
                 self.refusals.write(&e).await;

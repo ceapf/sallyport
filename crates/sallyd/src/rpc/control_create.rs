@@ -382,6 +382,7 @@ fn refused_start_id(e: &StartError) -> Option<&str> {
         StartError::Unwanted { id } => id.as_deref(),
         StartError::ShuttingDown
         | StartError::HostMemory(_)
+        | StartError::StuckThreads(_)
         | StartError::Id(_)
         | StartError::Key(_)
         | StartError::Paths(_)
@@ -396,6 +397,7 @@ fn start_reason(e: &StartError) -> &'static str {
     match e {
         StartError::ShuttingDown => "shutting-down",
         StartError::HostMemory(_) => "host-memory",
+        StartError::StuckThreads(_) => "stuck-threads",
         StartError::Launch(l) => l.reason(),
         StartError::Id(_)
         | StartError::Key(_)

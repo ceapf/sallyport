@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::os::fd::AsRawFd as _;
+use std::os::fd::{AsRawFd as _, OwnedFd};
 use std::os::unix::fs::symlink;
 use std::os::unix::net::{UnixDatagram, UnixListener};
 use std::path::PathBuf;
@@ -8,9 +8,20 @@ use std::time::Duration;
 
 use rustix::fs::{Mode, OFlags};
 use serde_json::json;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::sync::mpsc;
 
 use super::*;
+use crate::daemon::crash::CrashReporter;
+use crate::egress::thread::Kept;
+use crate::llm::body::{self, Chat, MAX_BODY};
+use crate::llm::engine::{Engine, Limits, Loss};
+use crate::llm::engine_testkit::{request, whole};
+use crate::llm::schema::SchemaLimits;
+use crate::llm::server::{Backend as _, BackendError, Reply};
 use crate::rpc::testkit::{Row, Sink, WAIT, joined};
+use crate::sandbox::argv::INFER_SOCKET;
+use crate::sandbox::infer_thread::{self, Way};
 use crate::sandbox::overlap::RoleState;
 use crate::sandbox::types::SessionId;
 
@@ -31,6 +42,9 @@ impl std::io::Write for Lines {
 /// An instance's socket whose root is a directory of the test's, and what is written of it.
 struct Rig {
     dir: PathBuf,
+    /// Stands for the init's `/proc/<pid>`.
+    proc_dir: OwnedFd,
+    _way: Way,
     socket: Arc<InstanceSocket>,
     sink: Arc<Sink>,
     sessions: Arc<Sessions>,
@@ -65,13 +79,23 @@ impl Rig {
             uid: rustix::process::geteuid().as_raw(),
             gid: rustix::process::getegid().as_raw(),
         };
+        let proc_dir = fd.unwrap();
+        let kept = Kept {
+            thread: sessions.thread_of("s-1"),
+            crash: CrashReporter::channel().0,
+            oplog: oplog.clone(),
+            session: "s-1".to_owned(),
+        };
+        let way = infer_thread::start(proc_dir.try_clone().unwrap(), kept).unwrap();
         let socket = Arc::new(InstanceSocket {
-            proc_dir: Some(Arc::new(fd.unwrap())),
+            asks: Some(way.asks()),
             ids,
             refusals,
         });
         Self {
             dir,
+            proc_dir,
+            _way: way,
             socket,
             sink,
             sessions,
@@ -90,7 +114,7 @@ impl Rig {
     /// The same name through the root's descriptor: short enough to bind a socket to, however
     /// long the temporary folder's path is (a mutation run's is).
     fn short_name(&self) -> PathBuf {
-        let root = self.socket.proc_dir.as_ref().unwrap().as_raw_fd();
+        let root = self.proc_dir.as_raw_fd();
         PathBuf::from(format!("/proc/self/fd/{root}/root{INFER_SOCKET}"))
     }
 
@@ -310,18 +334,148 @@ async fn an_entry_that_failed_is_tried_again_at_the_next_refusal() {
     assert_eq!((r.logged(REFUSED), r.logged(UNWRITTEN)), (1, 1));
 }
 
+/// The instance's socket for each backend of a test.
+struct Shared(Arc<InstanceSocket>);
+
+impl Dial for Shared {
+    type Stream = ProxyHalf;
+
+    async fn dial(&self) -> Result<ProxyHalf, DialError> {
+        self.0.dial().await
+    }
+
+    fn ready(&self) {
+        self.0.ready();
+    }
+}
+
+fn chat(text: &str, stream: bool) -> Chat {
+    let v = json!({"messages": [{"role": "user", "content": text}], "stream": stream});
+    body::check(v.to_string().as_bytes(), 9, SchemaLimits::default()).unwrap()
+}
+
+/// What `chat` gives at a new backend on `r`'s socket, whose engine reads the start of the request
+/// alone, says `answer` and closes; and then the backend, with what tells of a loss.
+async fn answered_early(
+    r: &Rig,
+    listener: &tokio::net::UnixListener,
+    chat: Chat,
+    answer: &str,
+) -> (
+    Result<Reply, BackendError>,
+    Engine<Shared>,
+    mpsc::Receiver<Loss>,
+) {
+    let crash = CrashReporter::channel().0;
+    let socket = Shared(Arc::clone(&r.socket));
+    let (backend, lost) = Engine::begin(socket, "m".to_owned(), Limits::default(), crash);
+    let engine = async {
+        let mut conn = listener.accept().await.unwrap().0;
+        let read = conn.read(&mut [0u8; 1024]).await.unwrap();
+        assert!(read > 0, "control: the request had begun");
+        conn.write_all(answer.as_bytes()).await.unwrap();
+        let unread = usize::try_from(rustix::io::ioctl_fionread(&conn).unwrap()).unwrap();
+        assert!(read + unread < LONG_TEXT, "control: it has it all");
+    };
+    let both = async { tokio::join!(backend.complete(chat), engine).0 };
+    let got = tokio::time::timeout(WAIT, both).await;
+    (got.expect("no end"), backend, lost)
+}
+
+/// Bytes of the text of a request that is nearly as long as one may be, more than a socket holds.
+const LONG_TEXT: usize = MAX_BODY - 1024;
+
+/// Rounds of one test of an early answer. Without the control each loses the engine in about every
+/// second one. A round prepares a request of 4 MiB, so 25 keep a test short, also in a mutation run
+/// on a busy machine.
+const ROUNDS: usize = 25;
+
+/// An answer of 400 with nothing behind its head, and one with a body of its own.
+const REFUSAL: &str = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n";
+const REFUSAL_WITH_BODY: &str =
+    "HTTP/1.1 400 Bad Request\r\nContent-Length: 20\r\n\r\n{\"error\":\"too long\"}";
+
+fn engine_at(r: &Rig) -> tokio::net::UnixListener {
+    let listener = UnixListener::bind(r.short_name()).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    tokio::net::UnixListener::from_std(listener).unwrap()
+}
+
+/// Over a real socket and the instance's thread: an engine that says `refusal` and closes before it
+/// has the whole of a large request fails that chat alone, and the next one is served, each round.
+async fn an_early_answer_fails_its_chat_alone(name: &str, stream: bool, refusal: &str) {
+    let r = Rig::new(name);
+    let listener = engine_at(&r);
+    let long = chat(&"x".repeat(LONG_TEXT), stream);
+    let mut wrong = Vec::new();
+    for _ in 0..ROUNDS {
+        let (got, backend, mut lost) = answered_early(&r, &listener, long.clone(), refusal).await;
+        let told = lost.try_recv();
+        if !matches!(got, Err(BackendError::Status(400))) || told.is_ok() {
+            wrong.push((got.map(drop), told));
+            continue;
+        }
+        let engine = async {
+            let mut conn = listener.accept().await.unwrap().0;
+            request(&mut conn).await;
+            conn.write_all(whole("ok").as_bytes()).await.unwrap();
+        };
+        let next = async { tokio::join!(backend.complete(chat("hi", false)), engine).0 };
+        let next = tokio::time::timeout(WAIT, next).await;
+        let next = next.expect("the next chat waits");
+        assert!(matches!(next, Ok(Reply::Whole(_))), "{next:?}");
+    }
+    assert!(wrong.is_empty(), "{} of {ROUNDS}: {wrong:?}", wrong.len());
+}
+
+/// RT-INF-08, a chat that asks for a whole reply ([`an_early_answer_fails_its_chat_alone`]).
+#[tokio::test]
+async fn rt_inf_08_an_answer_before_the_whole_request_fails_that_chat_alone() {
+    an_early_answer_fails_its_chat_alone("early", false, REFUSAL).await;
+}
+
+/// RT-INF-08, the same with an answer that has a body.
+#[tokio::test]
+async fn rt_inf_08_an_early_answer_with_a_body_fails_that_chat_alone() {
+    an_early_answer_fails_its_chat_alone("early-body", false, REFUSAL_WITH_BODY).await;
+}
+
+/// RT-INF-08, the same for a chat that asks for a stream.
+#[tokio::test]
+async fn rt_inf_08_an_early_answer_to_a_streamed_chat_fails_that_chat_alone() {
+    an_early_answer_fails_its_chat_alone("early-stream", true, REFUSAL).await;
+}
+
+/// RT-INF-08, a stream, and an answer that has a body.
+#[tokio::test]
+async fn rt_inf_08_an_early_answer_with_a_body_to_a_streamed_chat_fails_that_chat_alone() {
+    an_early_answer_fails_its_chat_alone("early-stream-body", true, REFUSAL_WITH_BODY).await;
+}
+
+/// An engine that closes before it has the whole of a large request, and says nothing, has ended
+/// early, and is lost: a close with bytes it had not read is a reset.
+#[tokio::test]
+async fn an_engine_that_closes_in_a_request_without_an_answer_has_ended_early() {
+    let r = Rig::new("early-close");
+    let listener = engine_at(&r);
+    for stream in [false, true] {
+        let long = chat(&"x".repeat(LONG_TEXT), stream);
+        let (got, _, mut lost) = answered_early(&r, &listener, long, "").await;
+        assert_eq!(got.unwrap_err(), BackendError::Lost, "stream: {stream}");
+        assert_eq!(lost.try_recv(), Ok(Loss::EarlyEnd), "stream: {stream}");
+    }
+}
+
 /// A handle of no instance, and one whose `Debug` names its session and nothing of the launcher.
 #[tokio::test]
 async fn a_handle_of_no_instance_is_gone() {
     let r = Rig::new("gone");
     let shown = format!("{:?}", r.socket.refusals);
     assert!(shown.contains("s-1"), "{shown}");
-    assert_eq!(
-        reach(None, r.socket.ids).await.unwrap_err(),
-        ConnectError::Gone
-    );
-    // Control: with its root and a listener there, the same call connects.
+    let gone = dial(None, r.socket.ids).await;
+    assert_eq!(gone.unwrap_err(), ConnectError::Gone);
+    // Control: with its thread and a listener there, the same call connects.
     let _listener = UnixListener::bind(r.short_name()).unwrap();
-    let to = r.socket.proc_dir.clone();
-    assert!(reach(to, r.socket.ids).await.is_ok());
+    let asks = r.socket.asks.as_ref();
+    assert!(dial(asks, r.socket.ids).await.is_ok());
 }
