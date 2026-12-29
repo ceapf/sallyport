@@ -2966,12 +2966,13 @@ Required on every PR (`.github/workflows/ci.yml`; every action pinned by commit 
 `permissions: contents: read`, **no caches**: no build output or tool binary restored from a
 cache decides a gate, because a poisoned cache entry would print whatever version it is asked for.
 Tools are built with `cargo install --locked --version <pinned>`, but for cargo-nextest in the
-`rust` and `redteam` jobs: there `scripts/install-nextest.sh` takes the project's own release
+`rust` and `redteam-part` jobs: there `scripts/install-nextest.sh` takes the project's own release
 binary, once its archive has the SHA-256 that `ci.yml` commits, and fails on any other sum):
 
 | Job | Gate |
 |---|---|
-| `rust` | `make fmt clippy forbid-unsafe mutants-paths nextest` (cargo-nextest, plus doctests) |
+| `rust` | `make fmt clippy forbid-unsafe mutants-paths`, then the tests (cargo-nextest, plus doctests): all of them on a push to `main` (`make nextest`), all but the red team's on a pull request (`make nextest-rest`), where `scripts/test-parts.sh` first shows that this list and the red team's are the whole list, no test in both |
+| `redteam` | the red-team tests, run by `redteam-part` in two jobs of about half each (`make redteam-part`, nextest's own partition) on both events. This job always runs, and is green only if both parts succeeded and ran `REDTEAM_COUNT` different tests together; a part that failed, was cancelled or was skipped makes it red |
 | `deny` | `cargo deny check` for the workspace and `fuzz/` |
 | `coverage` | `make coverage`: cargo-llvm-cov, `sally-core` ≥ 90 % lines; each of `sallyd/src/{egress,rpc,llm,approvals,tools}/` ≥ 85 % over its files together (lib tests, `scripts/coverage-gate.sh`) |
 | `fuzz` | 60 s per cargo-fuzz target on a pinned nightly |
@@ -2997,9 +2998,9 @@ runs its tests under nextest's `mutants` profile (`.config/nextest.toml`, 4 test
 test past the 30 s per-test limit is terminated and its mutant counts as caught, and the gate
 lists it in the job summary. A test that runs past the 7.5 s slow period in the unmutated
 baseline fails the gate, which keeps the limit at least 4x the slowest test that runs there. That
-profile leaves out four tests by name, RT-NET-15's with 1024 connections, which take a CI runner 12
-to 17 s; the `rust`, `redteam` and `coverage` jobs run them, and a mutant that only they would catch
-is reported as missed. Every test process
+profile leaves out four tests by name, RT-NET-15's with 1024 connections, which take a CI runner 7
+to 17 s; the `redteam-part` and `coverage` jobs run them, and the `rust` job does on a push to
+`main`, and a mutant that only they would catch is reported as missed. Every test process
 runs under `prlimit --data` (2 GiB, so at most 8 GiB across the 4 threads), so a mutant that
 allocates without end fails its own test instead of exhausting the runner; the gate lists those
 too (#82). A run in which no mutant was caught, missed or timed out fails the gate (an unviable

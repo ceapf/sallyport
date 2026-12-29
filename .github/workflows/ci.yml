@@ -21,8 +21,10 @@ env:
   ZIZMOR_VERSION: "1.32.0"
   FUZZ_NIGHTLY: "nightly-2026-11-01"
 jobs:
-  # The limit leaves room for a slow runner: the tests take 22 to 28 minutes, and what comes before
-  # them about 5 to 7, more with a slow package mirror. How the job should scale is open in #498.
+  # On a push to main every test; on a pull request every test but the red team's, which
+  # `redteam-part` runs beside it. The limit leaves room for a slow runner: the whole run's tests take
+  # 22 to 28 minutes, and what comes before them about 5 to 7, more with a slow package mirror. How
+  # the job should scale is open in #498.
   rust:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
@@ -40,7 +42,7 @@ jobs:
           df -h /
       # No caches at all: nothing restored from a cache (build output or tool binary) decides a
       # security gate. Tools are built from crates.io with --locked at a pinned version. In this job
-      # and `redteam`, cargo-nextest is the project's own release binary, checked against the sum
+      # and `redteam-part`, cargo-nextest is the project's own release binary, checked against the sum
       # above before it is opened: building it takes three minutes of each.
       - name: install cargo-nextest
         run: bash scripts/install-nextest.sh "$CARGO_NEXTEST_VERSION" "$CARGO_NEXTEST_SHA256" "${CARGO_HOME:-$HOME/.cargo}/bin"
@@ -70,13 +72,26 @@ jobs:
       - run: cargo nextest run --locked --workspace --no-run
       - name: disk space for container launches
         run: scripts/disk-check.sh target "$(podman info --format '{{.Store.GraphRoot}}')"
-      - run: make nextest shim-check
-  # The red-team rows implemented so far (`make redteam`); a required check from Task 6c on.
-  # The tests take 21 to 25 minutes. The limit leaves some room for a slow package mirror, but not for
-  # the slowest one seen, when the prerequisites step alone took 25.
-  redteam:
+      # Before it runs, the first shows that its list and the red team's are the whole list.
+      - if: github.event_name == 'pull_request'
+        run: make nextest-rest shim-check
+      - if: github.event_name != 'pull_request'
+        run: make nextest shim-check
+  # The red-team rows implemented so far, in two parts by nextest's own partition; `redteam` below
+  # joins them. All the red team's tests in one run took 20 to 25 minutes. The limit leaves room for a
+  # slow package mirror: the prerequisites step alone once took 25.
+  redteam-part:
+    strategy:
+      # A part goes on when the other has failed, so one run names every test that fails.
+      fail-fast: false
+      matrix:
+        part: [1, 2]
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    # Each part fills its own: the other's is empty there.
+    outputs:
+      ran_1: ${{ steps.ran.outputs.ran_1 }}
+      ran_2: ${{ steps.ran.outputs.ran_2 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -108,7 +123,38 @@ jobs:
       - run: cargo nextest run --locked --workspace --no-run
       - name: disk space for container launches
         run: scripts/disk-check.sh target "$(podman info --format '{{.Store.GraphRoot}}')"
-      - run: make redteam
+      - name: the part's red-team tests
+        env:
+          PART: ${{ matrix.part }}
+        run: make redteam-part PART="$PART"
+      - name: what this part ran
+        id: ran
+        env:
+          PART: ${{ matrix.part }}
+        run: |
+          {
+            echo "ran_$PART<<END"
+            cat target/redteam-lists/ran
+            echo END
+          } >>"$GITHUB_OUTPUT"
+  # The required check. It always runs: a skipped required check would count as passed. It is green
+  # only if both parts ended with success and together ran each red-team test once, REDTEAM_COUNT in
+  # all (scripts/test-parts.sh). A part that failed, was cancelled or was skipped makes it red.
+  redteam:
+    if: always()
+    needs: redteam-part
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: both parts succeeded and ran every red-team test
+        env:
+          RESULT: ${{ needs.redteam-part.result }}
+          RAN_1: ${{ needs.redteam-part.outputs.ran_1 }}
+          RAN_2: ${{ needs.redteam-part.outputs.ran_2 }}
+        run: make redteam-both
   coverage:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
