@@ -43,6 +43,7 @@ use super::super::line::InLine;
 use super::super::meter::{BoxError, Capped, Counts, Meter};
 use super::super::policy::Reason;
 use super::super::redact::{self, Ending, OnRedacted, Redacted};
+use super::super::response_head::HeadWatch;
 use super::super::rewrite;
 use super::super::tunnel::{Activity, End, Totals};
 use super::intercept_tls::HostTls;
@@ -59,7 +60,7 @@ pub const MAX_RESPONSE_HEAD: usize = 64 * 1024;
 /// Header lines a head may have, either way.
 const MAX_HEADERS: usize = 100;
 /// Most plaintext bytes hyper gets per read, client side and upstream side; hyper's head limit
-/// (`max_header_size`) is set this much below the bound. hyper 1.12 checks that limit on a
+/// (`max_header_size`) is set this much below the bound. hyper (1.13) checks that limit on a
 /// partial head and on a complete one, so the cut is exact: a request head passes iff it is at
 /// most `MAX_HEAD - REQUEST_READ` (7168) bytes, a response head iff at most
 /// `MAX_RESPONSE_HEAD - RESPONSE_READ` (61440). The read cap is defense in depth (Task
@@ -70,6 +71,9 @@ const RESPONSE_READ: usize = 4096;
 /// Largest request head an intercepted tunnel passes on (exact, see above): the `fetch` tool
 /// refuses at prepare a request whose head would not fit.
 pub const MAX_REQUEST_HEAD: usize = MAX_HEAD - REQUEST_READ;
+/// Largest response head that passes (exact, see above), for hyper's client and for the proxy's
+/// own look at the head's names.
+const RESPONSE_HEAD: usize = MAX_RESPONSE_HEAD - RESPONSE_READ;
 
 /// What an intercepted tunnel's `egress.close` adds: its requests and their status classes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -104,6 +108,8 @@ struct State {
     credentials: Arc<Credentials>,
     raw: Counts,
     plain: Counts,
+    /// Reads the names in the head of the response that is awaited.
+    head: HeadWatch,
     act: Arc<Activity>,
     busy: AtomicBool,
     /// Plaintext bytes read when the last exchange finished.
@@ -134,6 +140,7 @@ impl State {
             credentials,
             raw: Counts::default(),
             plain: Counts::default(),
+            head: HeadWatch::idle(RESPONSE_HEAD),
             act,
             busy: AtomicBool::new(false),
             mark: AtomicU64::new(0),
@@ -368,16 +375,16 @@ impl<R: Resolver, D: Dialer, H: HostAddrs> Proxy<R, D, H> {
             return End::ClientTlsFailed;
         };
         let plain = Meter::new(tls, Vec::new(), st.plain.clone(), None).max_read(REQUEST_READ);
-        let upstream =
-            Meter::new(upstream, Vec::new(), Counts::default(), None).max_read(RESPONSE_READ);
+        let upstream = Meter::new(upstream, Vec::new(), Counts::default(), None)
+            .max_read(RESPONSE_READ)
+            .watched(st.head.clone());
         let Ok((sender, conn)) = upstream_builder().handshake(TokioIo::new(upstream)).await else {
             return End::Error;
         };
         // Driven here, not spawned: the upstream connection and its TLS stream are dropped with
         // this future, so the tunnel's end closes them by ownership (9a-2 part 2).
-        // Dropped as soon as it completes, too: only then does `ready()` fail for a request read
-        // afterwards (an ended but kept connection future leaves it ready or pending; rust
-        // re-review H1).
+        // Dropped as soon as it completes, too: then `ready()` fails for every request read
+        // afterwards, whatever a finished connection that is kept would say (PROBE_NOTES).
         let mut conn = Some(Box::pin(conn));
         let sender = tokio::sync::Mutex::new(sender);
         let svc = service_fn(|req| self.exchange(req, st, &sender));
@@ -386,13 +393,20 @@ impl<R: Resolver, D: Dialer, H: HostAddrs> Proxy<R, D, H> {
         let idle = idle_out(&st.act, self.limits.idle, st);
         tokio::pin!(idle);
         loop {
+            // The idle limit before the bytes: in a fixed order they would come first every time.
+            // Then the upstream before the client: hyper says it is ready for the first request
+            // before this connection was ever polled, so a request beside a close that can be read
+            // by now would be audited and counted, and never sent. (A close that comes later, while
+            // the entry is written, still leaves such an entry: it is written before the request is
+            // sent.)
             tokio::select! {
-                r = &mut served => return self.served(r, st).await,
+                biased;
+                () = &mut idle => return End::IdleTimeout,
                 _ = async { conn.as_mut()?.await.ok() }, if conn.is_some() => {
                     conn = None;
                     served.as_mut().graceful_shutdown();
                 }
-                () = &mut idle => return End::IdleTimeout,
+                r = &mut served => return self.served(r, st).await,
             }
         }
     }
@@ -463,8 +477,8 @@ impl<R: Resolver, D: Dialer, H: HostAddrs> Proxy<R, D, H> {
     }
 
     /// Forwards a checked request. The sender lock is held from `ready()` to `send_request`: a
-    /// request is audited and counted only once the upstream connection is known to take it.
-    /// The grant headers are built before its `egress.request` entry
+    /// request is audited and counted only if the proxy had not seen the upstream connection end by
+    /// `ready()`. The grant headers are built before its `egress.request` entry
     /// (which names exactly them) and set only once that entry is written, right before the
     /// request is built; a failed append drops them unsent.
     async fn forward(
@@ -480,6 +494,9 @@ impl<R: Resolver, D: Dialer, H: HostAddrs> Proxy<R, D, H> {
         if let Some(reply) = self.upstream_ready(st, &mut sender).await {
             return reply;
         }
+        // From here on, whatever the upstream sends is this response, or hyper refuses it: bytes
+        // that come before the request is sent, or behind the last body, fail the connection.
+        st.head.arm();
         let grants = st.credentials.prepare(&st.auth.host);
         let audited = request_entry(
             self.entry("egress.request", Some("allow")),
@@ -578,7 +595,7 @@ impl<R: Resolver, D: Dialer, H: HostAddrs> Proxy<R, D, H> {
         target: &str,
     ) -> Result<Response<Out>, BoxError> {
         let (rp, body) = resp.into_parts();
-        let headers = match rewrite::response(rp.status, &rp.headers) {
+        let headers = match rewrite::response(rp.status, &rp.headers, st.head.names()) {
             Ok(h) => h,
             Err(reason) => return self.refuse_inside(st, reason, target, None).await,
         };

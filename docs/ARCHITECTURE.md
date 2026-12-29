@@ -1583,7 +1583,8 @@ nobody waits for any more closes its connection at once. What comes back is host
   and chunk framing included. A very long honest stream can reach that, since every chunk carries
   framing. An event's data is at most 1 MiB; an event, and a whole reply, is held to 64 levels,
   65 536 nodes and 8 192 objects before it is parsed. A 200 must mark its body's end: one
-  `Content-Length`, or `chunked` alone. A stream is `data` events and comments, nothing else.
+  `Content-Length`, or `chunked` alone; whether a head names both is read from its bytes, as on an
+  intercepted tunnel (§7), and a reply without a complete head there is refused. A stream is `data` events and comments, nothing else.
 - One whole reply costs the broker at most 4 × 16 MiB of memory while it is read, checked and
   written out (measured at most about 48 MiB, for a text that fills the cap, in a fresh process and
   in one that has held a buffer of that size before: `crates/sallyd/tests/llm_engine_peak.rs`). It
@@ -2287,8 +2288,8 @@ sallyport/
   long as it likes. What draws on the same budget in that turn waits too. A time limit around such a
   read is looked at without it: tokio's `timeout` is, and hyper is given a timer for a head that is
   (`intercept_parts.rs`). The idle limits and the stop do draw on it, each beside the read in a
-  `select!`, and hold by its order: the stop is looked at before the bytes, or no order is fixed, so
-  that the bytes do not come first every time.
+  `select!`, and hold by its order: the stop, and an intercepted tunnel's idle limit, are looked at
+  before the bytes; a spliced tunnel fixes no order, so that the bytes do not come first every time.
   A proxy that leaves is told apart from one that ended its sending half, and a client's read that
   failed reaches the proxy as an error, never as an end. The thread has `max_connections + 65`
   places, each taken before an accept and given back once that stream is closed, so clients that
@@ -2449,10 +2450,14 @@ sallyport/
   per tunnel, used for one request at a time, never pooled or replayed; an upstream close between
   requests ends the tunnel (`closed`). When the upstream connection ends, a response in flight is
   still delivered whole, then the tunnel closes (`closed`) without waiting for the client; a
-  request that arrives after the upstream closed is not forwarded and not counted: `egress.close
-  upstream-closed`, then 502 (from the 9a-2 review). A head that hyper refuses after the upstream ended
-  (too large, garbled, or stalled once started) is still audited and ends the tunnel `limit` or
-  `refused`, as it would with the upstream up (9a-2).
+  request that arrives after the proxy has read that close is not forwarded and not counted. If its
+  head was read by then, or a part of it and it is the tunnel's first, it gets `egress.close
+  upstream-closed`, then 502 (from the 9a-2 review); otherwise the tunnel closes with the request
+  unread and no reply. A request that the proxy took before it had read the upstream's close, or
+  whose entry was being written then, is audited and counted, though it may never be sent: the entry
+  comes first. A head that hyper refuses after the upstream ended (too large, garbled, or stalled
+  once started) is still audited and ends the tunnel `limit` or `refused`, as it would with the
+  upstream up (9a-2).
   - Request head rules, in order: (1) check as received — not `CONNECT`, HTTP/1.1, origin-form
     target only (absolute, authority and `*` forms are 400 `malformed`), exactly one `Host`,
     normalized like a CONNECT target and naming the CONNECT host (port omitted only when the
@@ -2481,7 +2486,11 @@ sallyport/
     `upstream-encoded` and the body is never forwarded; an unparsable head, a
     `Transfer-Encoding` beside a `Content-Length`, or a `Content-Length` other than one decimal
     value (two lines, or a list such as `6, 6`, which hyper's client accepts when the values agree)
-    is 502 `upstream-malformed`, body never forwarded (from the 9a-2 review). `Connection` and what it names, `Keep-Alive`, `Proxy-*`, `TE`,
+    is 502 `upstream-malformed`, body never forwarded (from the 9a-2 review). From 1.13 on, hyper's
+    client drops the `Content-Length` of a head that also has `Transfer-Encoding`. So the proxy
+    also reads each final response head itself, from the bytes it hands hyper, with the same
+    parser and bound, only to see whether both names are in it (`egress::response_head`). A
+    response for which it has no complete head is refused the same way. `Connection` and what it names, `Keep-Alive`, `Proxy-*`, `TE`,
     `Trailer`, `Transfer-Encoding` and `Upgrade` are dropped. Redirects are returned, never
     followed. Trailers are never forwarded in either direction. The client gets hyper's canonical
     reason phrase, never the upstream's.
@@ -2521,7 +2530,7 @@ sallyport/
     line included) passes iff it is at most 7168 bytes (7 KiB) and is refused from 7169 (431,
     `egress.limit head-too-large`); a response head passes iff at most 61440 bytes (60 KiB) and
     is refused from 61441 (502, `response-too-large`, `part: "head"`). The cut is hyper's
-    `max_header_size`, which hyper 1.12 checks on a partial head and on a complete one, so it
+    `max_header_size`, which hyper (1.13) checks on a partial head and on a complete one, so it
     holds wherever reads end. Its `max_buf_size` of 8 KiB / 64 KiB is the backstop: with the
     proxy handing hyper at most 1 KiB (client side) / 4 KiB (upstream side) per read, no head
     over 8 KiB / 64 KiB could pass even a hyper that checked only partial heads. So the in-tunnel

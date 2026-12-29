@@ -25,7 +25,7 @@ use crate::egress::redact::Redaction;
 use crate::egress::tunnel::End;
 use crate::sandbox::audit_place::PlacedLog;
 
-use super::{MAX_HEADERS, MAX_RESPONSE_HEAD, Out, REQUEST_READ, RESPONSE_READ, State};
+use super::{MAX_HEADERS, MAX_RESPONSE_HEAD, Out, REQUEST_READ, RESPONSE_HEAD, State};
 
 /// An `egress.limit` entry a body's end appends, at most once.
 type HeldEntry = Mutex<Option<(NewEntry, PlacedLog)>>;
@@ -129,14 +129,14 @@ pub(super) fn upstream_request(
     Ok(up)
 }
 
-/// hyper's client toward the upstream: response heads up to `MAX_RESPONSE_HEAD - RESPONSE_READ`
-/// bytes (exact) and `MAX_HEADERS` lines. The `fetch` tool parses with it too: on a spliced
-/// host it is the only parser of the upstream's bytes.
+/// hyper's client toward the upstream: response heads up to `RESPONSE_HEAD` bytes (exact) and
+/// `MAX_HEADERS` lines. The `fetch` tool parses with it too: on a spliced host it is the only
+/// parser of the upstream's bytes.
 #[must_use]
 pub fn upstream_builder() -> hyper::client::conn::http1::Builder {
     let mut b = hyper::client::conn::http1::Builder::new();
     b.max_buf_size(MAX_RESPONSE_HEAD)
-        .max_header_size(MAX_RESPONSE_HEAD - RESPONSE_READ)
+        .max_header_size(RESPONSE_HEAD)
         .max_headers(MAX_HEADERS);
     b
 }

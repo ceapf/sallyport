@@ -7,7 +7,9 @@
 //! framing headers (in fact neither: the proxy's client frames the body); never `TRACE` or
 //! `CONNECT`. An accepted response head has no hop-by-hop header, no `Proxy-*` and no framing
 //! header but at most one `Content-Length`, and its input was never framed two ways (`Content-
-//! Length` beside `Transfer-Encoding`, or a `Content-Length` other than one decimal value).
+//! Length` beside `Transfer-Encoding`, or a `Content-Length` other than one decimal value). What
+//! the proxy reads from a response head's bytes, whether they name both framing headers, is the
+//! answer of one pass over them, however they are cut; both names, or no answer, are refused.
 #![no_main]
 #![forbid(unsafe_code)]
 
@@ -15,6 +17,7 @@ use hyper::http::header::{HeaderMap, HeaderName, HeaderValue};
 use hyper::http::{Method, StatusCode, Uri, Version};
 use libfuzzer_sys::fuzz_target;
 use sallyd::egress::authority::{self, Authority};
+use sallyd::egress::response_head::{HeadWatch, Names};
 use sallyd::egress::rewrite;
 
 mod oracle;
@@ -100,7 +103,12 @@ fn check_response(data: &[u8]) {
     let Some(input) = headers(resp.headers) else {
         return;
     };
-    let Ok(out) = rewrite::response(status, &input) else {
+    // Without an answer from the head's bytes, or with both names in them, nothing passes, though
+    // the parsed head shows one framing only.
+    for seen in [None, Some(Names::Both)] {
+        assert!(rewrite::response(status, &input, seen).is_err(), "{seen:?} accepted");
+    }
+    let Ok(out) = rewrite::response(status, &input, Some(Names::NotBoth)) else {
         return;
     };
     assert_ne!(status, StatusCode::SWITCHING_PROTOCOLS);
@@ -125,6 +133,45 @@ fn check_response(data: &[u8]) {
     }
 }
 
+/// The bound on a head here: small, so that inputs get past it.
+const HEAD: usize = 512;
+
+/// Which framing names the final head in `data` has, read in one pass over all of it.
+fn names_at_once(mut data: &[u8]) -> Option<Names> {
+    loop {
+        let mut slots = [httparse::EMPTY_HEADER; 100];
+        let mut head = httparse::Response::new(&mut slots);
+        let Ok(httparse::Status::Complete(len)) = head.parse(data) else {
+            return None;
+        };
+        if len > HEAD {
+            return None;
+        }
+        let code = head.code?;
+        if code != 101 && (100..200).contains(&code) {
+            data = data.get(len..)?;
+            continue;
+        }
+        let has = |name: &str| head.headers.iter().any(|h| h.name.to_ascii_lowercase() == name);
+        let both = has("transfer-encoding") && has("content-length");
+        return Some(if both { Names::Both } else { Names::NotBoth });
+    }
+}
+
+/// The reader of a response head gives the one-pass answer, wherever the reads end.
+fn check_names(data: &[u8]) {
+    let wanted = names_at_once(data);
+    let last = data.last().map_or(0, |b| usize::from(*b));
+    for step in [data.len().max(1), 1 + last % 61, 1] {
+        let watch = HeadWatch::idle(HEAD);
+        watch.arm();
+        for piece in data.chunks(step) {
+            watch.push(piece);
+        }
+        assert_eq!(watch.names(), wanted, "in pieces of {step}");
+    }
+}
+
 fuzz_target!(|data: &[u8]| {
     let connect = Authority {
         host: "api.mock.test".to_owned(),
@@ -132,6 +179,7 @@ fuzz_target!(|data: &[u8]| {
     };
     check_request(data, &connect);
     check_response(data);
+    check_names(data);
     // The Host check on its own: never panics; an accepted value names the authority (the same
     // host after normalization, and the port rule), never a longer name.
     if authority::host_header(data, &connect).is_ok() {

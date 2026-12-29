@@ -39,6 +39,11 @@ fn req_with(method: &Method, pairs: &[(&str, &str)]) -> Result<Request, Reason> 
     )
 }
 
+/// The check of a response whose bytes did not name both framing headers.
+fn response(status: StatusCode, headers: &HeaderMap) -> Result<HeaderMap, Reason> {
+    super::response(status, headers, Some(Names::NotBoth))
+}
+
 fn names(h: &HeaderMap) -> Vec<&str> {
     h.keys().map(HeaderName::as_str).collect()
 }
@@ -322,6 +327,33 @@ fn ambiguous_response_framing_is_upstream_malformed() {
         ),
         Err(Reason::UpstreamEncoded)
     );
+}
+
+/// What the proxy read from the head's bytes counts even where the parsed head shows nothing: a
+/// head that named both framing headers, or one for which there is no answer, is refused, after
+/// the encoding.
+#[test]
+fn a_head_that_named_both_or_was_not_read_is_upstream_malformed() {
+    let shown: [&[(&str, &str)]; 3] = [
+        &[("transfer-encoding", "chunked")],
+        &[("content-length", "5")],
+        &[],
+    ];
+    for h in shown {
+        let h = heads(h);
+        assert!(response(StatusCode::OK, &h).is_ok(), "{h:?}");
+        for seen in [Some(Names::Both), None] {
+            let got = super::response(StatusCode::OK, &h, seen);
+            assert_eq!(got, Err(Reason::UpstreamMalformed), "{h:?} {seen:?}");
+            let switched = super::response(StatusCode::SWITCHING_PROTOCOLS, &h, seen);
+            assert_eq!(switched, Err(Reason::UpstreamEncoded), "{h:?} {seen:?}");
+        }
+    }
+    let encoded = heads(&[("content-encoding", "gzip")]);
+    for seen in [Some(Names::Both), None] {
+        let got = super::response(StatusCode::OK, &encoded, seen);
+        assert_eq!(got, Err(Reason::UpstreamEncoded), "{seen:?}");
+    }
 }
 
 /// Allow (decision 1 as relaxed): no `Content-Encoding`, or exactly one `identity` in any case,

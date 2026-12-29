@@ -1,6 +1,5 @@
 # Weekly dependency PRs (AMENDMENTS-01 §15): one grouped PR per ecosystem and directory per week,
-# all SemVer levels included but what an `ignore` below holds back. What a group's
-# `exclude-patterns` names comes as a PR of its own. Every PR still has to pass
+# all SemVer levels included but what an `ignore` below holds back. Every PR still has to pass
 # `cargo deny` and the full CI set; nothing auto-merges. Merge policy for these PRs:
 # CONTRIBUTING.md, "Public repository rules".
 version: 2
@@ -16,12 +15,8 @@ updates:
       - dependency-name: jiff
         update-types: ["version-update:semver-major"]
     groups:
-      # Both cargo groups leave hyper out, so that its update, which is known to fail, does not
-      # hold up the others: from 1.13 on its client hides a response framed two ways (#508). It
-      # has to move in both directories at once. Remove with #508.
       cargo:
         patterns: ["*"]
-        exclude-patterns: ["hyper"]
   - package-ecosystem: cargo
     directory: /fuzz
     schedule:
@@ -34,7 +29,6 @@ updates:
     groups:
       cargo-fuzz:
         patterns: ["*"]
-        exclude-patterns: ["hyper"]
   - package-ecosystem: github-actions
     directory: /
     schedule:

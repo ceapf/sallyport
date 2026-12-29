@@ -65,6 +65,32 @@ async fn max_read_hands_out_at_most_that_many_bytes_per_read() {
     assert_eq!(zero.max_read, Some(1));
 }
 
+/// The watch sees each new byte once, with a cap on a read and without, also when the reader's
+/// buffer already holds something. Replayed bytes are not shown to it.
+#[tokio::test]
+async fn a_watch_sees_what_was_read_from_the_stream() {
+    use crate::egress::response_head::Names;
+    let both = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 6\r\n\r\n";
+    for max in [None, Some(3)] {
+        let watch = HeadWatch::idle(both.len());
+        watch.arm();
+        let (inner, mut far) = duplex(256);
+        far.write_all(both).await.unwrap();
+        far.shutdown().await.unwrap();
+        let m = Meter::new(inner, b"no head\r\n\r\n".to_vec(), Counts::default(), None)
+            .watched(watch.clone());
+        let mut m = match max {
+            Some(n) => m.max_read(n),
+            None => m,
+        };
+        // One buffer for all of it, so that every read but the first finds bytes in it.
+        let mut got = Vec::with_capacity(1024);
+        while m.read_buf(&mut got).await.unwrap() > 0 {}
+        assert_eq!(got.len(), 11 + both.len(), "{max:?}");
+        assert_eq!(watch.names(), Some(Names::Both), "{max:?}");
+    }
+}
+
 #[derive(Default)]
 struct Record(Mutex<Vec<Option<BodyEnd>>>);
 

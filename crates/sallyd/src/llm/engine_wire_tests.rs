@@ -92,18 +92,55 @@ async fn any_final_status_is_given() {
 
 #[tokio::test]
 async fn a_200_without_one_clear_end_is_malformed() {
-    for framing in [
-        "",
-        "Content-Length: 2\r\nContent-Length: 2\r\n",
-        "Content-Length: 2\r\nContent-Length: 3\r\n",
-        "Content-Length: x\r\n",
-        "Content-Length: 2\r\nTransfer-Encoding: chunked\r\n",
-        "Transfer-Encoding: gzip\r\n",
-        "Transfer-Encoding: gzip, chunked\r\n",
-        "Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n",
+    // Where the last coding is `chunked`, the body is good chunks: only the head is wrong.
+    let chunks = "2\r\n{}\r\n0\r\n\r\n";
+    for (framing, body) in [
+        ("", "{}"),
+        ("Content-Length: 2\r\nContent-Length: 2\r\n", "{}"),
+        ("Content-Length: 2\r\nContent-Length: 3\r\n", "{}"),
+        ("Content-Length: x\r\n", "{}"),
+        (
+            "Content-Length: 2\r\nTransfer-Encoding: chunked\r\n",
+            chunks,
+        ),
+        (
+            "Transfer-Encoding: chunked\r\nContent-Length: 2\r\n",
+            chunks,
+        ),
+        ("Transfer-Encoding: gzip\r\n", "{}"),
+        ("Transfer-Encoding: gzip, chunked\r\n", chunks),
+        (
+            "Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n",
+            chunks,
+        ),
     ] {
-        let got = read(&format!("HTTP/1.1 200 OK\r\n{framing}\r\n{{}}")).await;
+        let got = read(&format!("HTTP/1.1 200 OK\r\n{framing}\r\n{body}")).await;
         assert_eq!(got, Err(WireFault::Malformed), "{framing:?}");
+    }
+}
+
+/// What the broker read from the head's bytes counts even where the parsed head shows nothing:
+/// both framing names refuse a 200 only, as the head itself would, and no answer refuses any.
+#[test]
+fn a_head_that_named_both_or_was_not_read_is_not_accepted() {
+    let mut chunked = HeaderMap::new();
+    chunked.insert(TRANSFER_ENCODING, "chunked".parse().unwrap());
+    let mut length = HeaderMap::new();
+    length.insert(CONTENT_LENGTH, "2".parse().unwrap());
+    let both = Some(Names::Both);
+    for shown in [&chunked, &length] {
+        for (status, names, wanted) in [
+            (200, Some(Names::NotBoth), true),
+            (200, both, false),
+            (200, None, false),
+            (400, Some(Names::NotBoth), true),
+            (400, both, true),
+            (400, None, false),
+        ] {
+            let code = StatusCode::from_u16(status).unwrap();
+            let got = accepted(Version::HTTP_11, code, shown, names);
+            assert_eq!(got, wanted, "{shown:?} {status} {names:?}");
+        }
     }
 }
 
@@ -307,6 +344,7 @@ async fn another_failed_write_is_the_exchange_s_failure() {
         let mut counted = Counted {
             inner: Closing::with(b"", io::ErrorKind::PermissionDenied, vectored),
             left: CAP,
+            head: HeadWatch::idle(MAX_HEAD),
         };
         let failed = if vectored {
             counted.write_vectored(&[io::IoSlice::new(b"x")]).await
@@ -324,6 +362,7 @@ async fn a_flush_and_a_shutdown_are_the_streams_own() {
     let mut counted = Counted {
         inner: tokio::io::BufWriter::new(broker),
         left: CAP,
+        head: HeadWatch::idle(MAX_HEAD),
     };
     let soon = Duration::from_secs(1);
     counted.write_all(b"head").await.unwrap();
@@ -348,6 +387,7 @@ async fn one_read_takes_no_more_than_its_share() {
     let mut counted = Counted {
         inner: broker,
         left: CAP,
+        head: HeadWatch::idle(MAX_HEAD),
     };
     let mut room = vec![0; 256 * 1024];
     assert_eq!(counted.read(&mut room).await.unwrap(), 16 * 1024);
@@ -361,6 +401,7 @@ async fn slices_are_written_together() {
     let mut counted = Counted {
         inner: broker,
         left: CAP,
+        head: HeadWatch::idle(MAX_HEAD),
     };
     assert!(counted.is_write_vectored());
     let slices = [io::IoSlice::new(b"head"), io::IoSlice::new(b"body")];
@@ -372,6 +413,7 @@ async fn slices_are_written_together() {
     let whole = Counted {
         inner: Closing::with(b"", io::ErrorKind::BrokenPipe, false),
         left: CAP,
+        head: HeadWatch::idle(MAX_HEAD),
     };
     assert!(!whole.is_write_vectored());
 }
