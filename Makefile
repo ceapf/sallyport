@@ -2,7 +2,7 @@
 CARGO ?= cargo --locked
 MUSL  := x86_64-unknown-linux-musl
 
-.PHONY: lint fmt clippy fuzz-check deny forbid-unsafe test test-scripts test-harness nextest coverage mutants mutants-wide-core mutants-wide-sallyd mutants-wide-shim mutants-wide-cli mutants-paths zizmor shim shim-check images images-install fuzz redteam engine-rows engine-rows-lint loaded-repeat redteam-gpu e2e-gpu doctor
+.PHONY: lint fmt clippy fuzz-check deny forbid-unsafe test test-scripts test-harness nextest nextest-rest coverage mutants mutants-wide-core mutants-wide-sallyd mutants-wide-shim mutants-wide-cli mutants-paths zizmor shim shim-check images images-install fuzz redteam redteam-lists redteam-part redteam-both engine-rows engine-rows-lint loaded-repeat redteam-gpu e2e-gpu doctor
 
 lint: fmt clippy engine-rows-lint fuzz-check forbid-unsafe deny mutants-paths
 
@@ -57,8 +57,8 @@ test: test-scripts shim-check
 
 # Shell-script tests (doctor's --redact filter, the commit trailer check, the mutation and
 # coverage gates, the mutation lists' path and reach checks, the nightly's shard matrix, the
-# test-run sweep, the CI disk check, CI's install of cargo-nextest, the loaded repeat's verdicts,
-# the image build's Containerfile check and pins reader, its fetcher, its context checks and lock
+# test-run sweep, the CI disk check, CI's install of cargo-nextest, the red-team guard, the check
+# that CI's divided test runs lose no test, the loaded repeat's verdicts, the image build's Containerfile check and pins reader, its fetcher, its context checks and lock
 # install, its engine build, its checks of the inference image, and the image job's rows), and the
 # check that the red-team tests, the suite document and the threat model name each other
 # (scripts/suite_names.py, python3 >= 3.12).
@@ -75,6 +75,7 @@ test-scripts:
 	bash tests/scripts/disk_check_test.sh
 	bash tests/scripts/install_nextest_test.sh
 	bash tests/scripts/redteam_guard_test.sh
+	bash tests/scripts/test_parts_test.sh
 	bash tests/scripts/loaded_repeat_test.sh
 	bash tests/scripts/image_check_test.sh
 	bash tests/scripts/image_fetch_test.sh
@@ -93,6 +94,18 @@ test-harness:
 # CI runner (AMENDMENTS-01 §15). nextest skips doctests, so they run separately.
 nextest:
 	$(TEST_RUN) $(CARGO) nextest run --workspace --no-fail-fast
+	$(CARGO) test -q --workspace --doc
+
+# What CI's `rust` job runs on a pull request: every test but the red team's, which `redteam` runs
+# there. The two lists together must be the whole one (scripts/test-parts.sh).
+REST_FILTER = not $(REDTEAM_FILTER)
+nextest-rest:
+	@mkdir -p $(REDTEAM_LISTS)
+	$(LIST) >$(REDTEAM_LISTS)/whole
+	$(LIST) -E '$(REST_FILTER)' >$(REDTEAM_LISTS)/rest
+	$(LIST) -E '$(REDTEAM_FILTER)' >$(REDTEAM_LISTS)/run
+	bash scripts/test-parts.sh split $(REDTEAM_LISTS)/whole $(REDTEAM_LISTS)/rest $(REDTEAM_LISTS)/run
+	$(TEST_RUN) $(CARGO) nextest run --workspace --no-fail-fast --no-tests=fail -E '$(REST_FILTER)'
 	$(CARGO) test -q --workspace --doc
 
 # Line-coverage gates (CONTRIBUTING.md): sally-core >= 90%; sallyd egress >= 85% over the whole
@@ -361,18 +374,37 @@ REDTEAM_WSL_TEST := rt_fs_11_wsl_a_windows_executable_does_not_reach_windows
 REDTEAM_WSL_FILTER := test(=$(REDTEAM_WSL_TEST))
 REDTEAM_COUNT := 561
 REDTEAM_LISTS := target/redteam-lists
-redteam:
+LIST = $(CARGO) nextest list --color never --workspace --message-format oneline
+redteam-lists:
 	@v=$$(podman info --format '{{.Host.CgroupsVersion}}'); \
 	  [ "$$v" = v2 ] || { echo "redteam: cgroup v2 required (RT-AG-09), podman reports '$$v'"; exit 1; }
 	@mkdir -p $(REDTEAM_LISTS)
-	$(CARGO) nextest list --color never --workspace --message-format oneline --run-ignored only -E '$(REDTEAM_FILTER)' >$(REDTEAM_LISTS)/ignored
-	$(CARGO) nextest list --color never --workspace --message-format oneline -E '$(REDTEAM_FILTER)' >$(REDTEAM_LISTS)/run
+	$(LIST) --run-ignored only -E '$(REDTEAM_FILTER)' >$(REDTEAM_LISTS)/ignored
+	$(LIST) -E '$(REDTEAM_FILTER)' >$(REDTEAM_LISTS)/run
 	bash scripts/redteam-guard.sh $(REDTEAM_WSL_TEST) $(REDTEAM_COUNT) $(REDTEAM_LISTS)/ignored $(REDTEAM_LISTS)/run
+
+redteam: redteam-lists
 	$(TEST_RUN) $(CARGO) nextest run --workspace --no-fail-fast --no-tests=fail -E '$(REDTEAM_FILTER)'
 	@# RT-FS-11's .exe part is the one approved ignored rt_ test: run on WSL, listed as skipped elsewhere.
 	@if [ -e /proc/sys/fs/binfmt_misc/WSLInterop ]; then \
 	  $(TEST_RUN) $(CARGO) nextest run --workspace --no-tests=fail --run-ignored only -E '$(REDTEAM_WSL_FILTER)'; \
 	else echo "redteam: not WSL: $(REDTEAM_WSL_TEST) skipped (ignored), not passed"; fi
+
+# CI's red team in two parts, PART=1 and PART=2, by nextest's own partition: the tests are dealt out
+# in turn over all test files. Each part must run its own list, and says in `ran` what it ran;
+# `redteam-both`, CI's last job, takes the two (RESULT, RAN_1 and RAN_2 in its environment) and
+# fails unless both parts succeeded and ran REDTEAM_COUNT tests together (scripts/test-parts.sh).
+REDTEAM_REPORT := target/nextest/redteam-part/junit.xml
+redteam-part: redteam-lists
+	@case '$(PART)' in 1|2) ;; *) echo "redteam-part: PART must be 1 or 2"; exit 1 ;; esac
+	$(LIST) -E '$(REDTEAM_FILTER)' --partition slice:$(PART)/2 >$(REDTEAM_LISTS)/part
+	rm -f $(REDTEAM_REPORT) $(REDTEAM_LISTS)/ran
+	$(TEST_RUN) $(CARGO) nextest run --profile redteam-part --workspace --no-fail-fast --no-tests=fail -E '$(REDTEAM_FILTER)' --partition slice:$(PART)/2
+	bash scripts/test-parts.sh ran $(REDTEAM_LISTS)/part $(REDTEAM_REPORT) >$(REDTEAM_LISTS)/ran
+	@echo "redteam-part: $(REDTEAM_WSL_TEST) skipped (ignored), not passed: only make redteam runs it, on WSL"
+
+redteam-both:
+	@bash scripts/test-parts.sh both $(REDTEAM_COUNT)
 
 # What the stand-in engine stands for, asked of the bundled inference image and a real model:
 # MODEL is its SHA-256 in the user's library, as `sally models list` shows it. By hand only, one
