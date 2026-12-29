@@ -6,7 +6,7 @@ use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::*;
-use crate::rpc::testkit::{Sink, mac, reach, recorder};
+use crate::rpc::testkit::{Sink, joined, mac, reach, recorder};
 
 const CONTEXT: u64 = 4096;
 
@@ -974,8 +974,10 @@ async fn a_decided_answer_is_sent_although_the_server_stops() {
         client.write_all(&post(&chat(json!({})))).await.unwrap();
         let entry = asked.recv().await.unwrap();
         Server::stop(&*llm);
-        // The stop is seen, and the entry is not written yet.
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        // The stop is seen, and the entry is not written yet: until it is, no byte is answered.
+        let mut first = [0u8; 1];
+        let early = tokio::time::timeout(Duration::from_millis(100), client.read(&mut first)).await;
+        assert!(early.is_err(), "answered before its entry: {early:?}");
         assert_eq!(sink.events(), ["llm.request"]);
         drop(entry);
         let mut got = String::new();
@@ -1202,6 +1204,7 @@ async fn rt_aud_02_a_flood_of_bad_heads_is_read_at_the_session_rate() {
 /// paused time does not advance while an append blocks, so the wait for silence would never end.
 #[tokio::test]
 async fn rt_aud_02_no_reply_leaves_llm_sock_before_its_entry() {
+    const STREAMED: &str = "a streamed chat";
     let (llm, _, sink) = setup();
     let mut early = Vec::new();
     for (case, raw, code, events) in [
@@ -1229,6 +1232,12 @@ async fn rt_aud_02_no_reply_leaves_llm_sock_before_its_entry() {
             200,
             &["llm.request", "llm.response"],
         ),
+        (
+            STREAMED,
+            post(&chat(json!({"stream": true}))),
+            200,
+            &["llm.request", "llm.response"],
+        ),
     ] {
         let r = exchange(&llm, &raw).await;
         assert_eq!(status(&r), code, "control: {case}: {r}");
@@ -1253,8 +1262,12 @@ async fn rt_aud_02_no_reply_leaves_llm_sock_before_its_entry() {
             .expect("no end of reply")
             .unwrap();
         assert_eq!(status(&got), code, "{case}: {got}");
+        // A stream's `llm.response` is written once it has ended, the others' before their reply.
+        let by_end = sink.events().len() - rows;
+        let due = if case == STREAMED { 1 } else { events.len() };
+        assert!(by_end >= due, "{case}: {by_end} entries by its end");
+        joined(task).await;
         assert_eq!(sink.events()[rows..], *events, "{case}");
-        task.await.unwrap();
     }
     assert!(
         early.is_empty(),

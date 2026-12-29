@@ -816,7 +816,11 @@ G7 Make the machine unusable
 │                                                    RT-INF-03, RT-INF-05; those two must be objects
 │                                                    of at most 64 KiB, 16 levels and 4,096 values each
 │                                                    and 256 KiB in one chat, and pass as
-│                                                    opaque JSON; OPEN (#55); an engine past
+│                                                    opaque JSON; OPEN (#55); a harness may repeat
+│                                                    requests: each is read at the session's rate on
+│                                                    `llm.sock` (5 a second, burst 10) and has its entry
+│                                                    before its reply → RT-AUD-02; the shipped harness
+│                                                    repeats none; an engine past
 │                                                    a bound or a time limit is lost and ends its session
 │                                                    → RT-INF-08; its processes and CPU are limited →
 │                                                    RT-INF-09; an instance belongs to one session, so a
