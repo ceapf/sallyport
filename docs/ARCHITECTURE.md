@@ -131,6 +131,8 @@ flowchart LR
                               # instance's among them (its socket is in a tmpfs in its container)
   sessions/<id>/stage/<n>/{upper,work}   # staged mount n: kept for `sally session changes`;
                                          # sandbox::staged_changes lists upper/ (RT-FS-15)
+  sessions/<id>/record        # 0600, only for `audit.record: conversation`: the locked recording
+                              # of its chats (§4.4); no container mounts it; kept after the stop
   sessions/<id>/git/<k>/{upper,work}     # .git overlays of rw mounts: discarded at teardown
   podman/                     # 0700: hermetic podman (#11, §3.5)
   podman/containers.conf      #   generated at startup; CONTAINERS_CONF of every podman call
@@ -152,7 +154,8 @@ $XDG_RUNTIME_DIR/sallyport/   # $XDG_RUNTIME_DIR must be ours and 0700 (checked 
 
 **Trusted files.** `config.toml` and `images.lock` are the user's own word, read through one
 reader (`sally_core::trusted`), `config.toml` by `sallyd` and the CLI, `images.lock` by `sallyd`,
-each once at start. The reader opens `/` and then each folder of the path in turn on descriptors,
+each once at start; `sallyd` reads `config.toml` once more for each create that is to be recorded,
+for `[recording]` alone, so that a key set up while it runs is the one it compares and logs. The reader opens `/` and then each folder of the path in turn on descriptors,
 following no link (`RESOLVE_NO_SYMLINKS`); each folder must be owned by root or the user and not
 writable by group or others, the owner and write rules of the folders above a configured binary.
 No link is followed anywhere on the path, a root-owned one included, which is stricter than a
@@ -1055,7 +1058,7 @@ peer to be its own uid, and it reads replies under the same 1 MiB cap
 | `jobs.list` / `jobs.cancel`; notification `job.progress` | long-running work; not built (#467) |
 | `infer.load` (model) / `infer.unload` / `infer.status` | inference lifecycle; not built |
 | `sessions.chat` (id, prompt); notification `session.reply` | one chat with a session's model |
-| `sessions.create` (manifest text; `model?: {kind: scripted, script, driven}` or `{kind: library, digest, templates}`; `harness?: {task}`, with a model of the library and `lifetime: "connection"` only; `lifetime?: "connection"`) / `sessions.list` / `sessions.stop` (id) / `sessions.changes` (id) / `sessions.drive` (id) / `sessions.attach` (id, argv, cwd?) / `sessions.input` (id, data, eof?); notifications `session.output`, `session.ended` | agent sessions |
+| `sessions.create` (manifest text; `model?: {kind: scripted, script, driven}` or `{kind: library, digest, templates}`; `harness?: {task}`, with a model of the library and `lifetime: "connection"` only; `recording?: {key, locked, public_key_sha256}`, with `audit.record: conversation` only; `lifetime?: "connection"`) / `sessions.list` / `sessions.stop` (id) / `sessions.changes` (id) / `sessions.drive` (id) / `sessions.attach` (id, argv, cwd?) / `sessions.input` (id, data, eof?); notifications `session.output`, `session.ended` | agent sessions |
 | `ui.send` (session, text) — user → harness; notification `ui.message` — harness → user | chat with an agent; not built |
 | `approvals.list` / `approvals.watch` / `approvals.decide` (id, approve\|deny\|deny_all_session, digest, full_shown?); notification `approval.requested` / `approval.flood` / `approval.closed` | gate |
 | `secrets.set` (name, value) / `secrets.list` (names only) / `secrets.remove` | store; values are write-only; not built (the CLI writes the store itself) |
@@ -1089,7 +1092,8 @@ refused, and so is one in the folder of `config.toml`), reads that file back and
 with it, and only then puts the public half into `config.toml` (§3.1, "Trusted files"). If a step up
 to that one fails the file is removed again, or named when it cannot be, so both halves stay or
 neither; a kill in between, Ctrl-C included, can leave the locked file alone, which nothing uses. It
-prints the public half's SHA-256. No session is recorded yet. `audit verify` exits 0 verified, 1 failed verification (a
+prints the public half's SHA-256. Only a session whose manifest asks for it is recorded (§4.4), and
+no command opens a recording yet. `audit verify` exits 0 verified, 1 failed verification (a
 log with no entries, or one entry and no head, too, unless `--allow-empty`), 2 unreadable; with 0
 it also names the sessions with no recorded end (§7). The
 `doctor.*`, `manifests.*`, `secrets.*` and `audit.*` methods above stay for the UI.
@@ -1159,6 +1163,19 @@ request is `-32000` with `data`
   `no-default-image`, a `session.refuse` before the model's file is read. `rpc.request` and
   `session.start` then carry `harness: true` and `task_bytes`, and `session.start` a `task_mac`,
   never the text.
+- `recording: {key, locked, public_key_sha256}`, for a manifest with `audit.record: conversation`
+  (§4.4): the session's key, 64 lowercase hex digits; that key locked for the owner, 1 to 4 096
+  bytes in hex; and the SHA-256 of the public key it was locked to, 64 lowercase hex digits. All
+  three are required; a part out of its form, a further member or an array is `-32602`.
+  `rpc.request` then has `recording_key: true`. Each of these is a `session.refuse`, before the
+  model is looked at and before anything of the session exists: the setting without a model of the
+  library (`recording-needs-model`) or without a key (`recording-needs-key`), a key without the
+  setting (`recording-not-asked`), a `config.toml` that cannot be read (`recording-config`) or has
+  no key (`recording-not-configured`), and one whose key is not the one that the client names
+  (`recording-key-differs`, both SHA-256 in `detail`). That finds two programs that read different
+  files; `sallyd` cannot see from the locked copy which key it is for. A recorded session is the
+  only one: beside another it is refused `recording-not-alone`, and any create beside it
+  `recorded-session-live`. `sally` sends a refused create once.
 - `{kind: "scripted", script, driven: true}`. `script` is JSON Lines text of at most 256 KiB
   (`sally_proto::MAX_SCRIPT_BYTES`; `sallyd` opens no file), parsed whole before anything
   launches: each line is exactly one of `{"content"}`, `{"tool_calls": [{name, arguments}]}`
@@ -1767,6 +1784,63 @@ nobody waits for any more closes its connection at once. What comes back is host
 These numbers are settings of the backend (`Limits`) with these defaults; no session and no
 manifest names one.
 
+**A recorded conversation** (`sallyd::recording`, `llm::engine_recorded`; the format is
+`sally_core::recording`). With `audit.record: conversation` each chat of the harness is written to
+`sessions/<id>/record`, where both doors to the engine meet. Nothing is added to a chat, and the
+engine and the harness get the same bytes as without it.
+
+- *The key.* `sally` draws 32 random bytes for the session, has `sally-keys` lock them for the
+  owner's public key, and sends both with the SHA-256 of that public key (§4.1). `sallyd` adds 32
+  random bytes of its own. The key of the frames is HKDF-SHA256 of the client's bytes, with
+  `sallyd`'s as the salt and the format's number and the session's id as the info. `sallyd` never
+  opens a recording: a test holds that its sources do not name the half that does.
+- *The file.* Every number is big-endian. A header, then frames:
+
+  | Header | Bytes |
+  |---|---|
+  | `sallyport recording`, a newline | 20 |
+  | the format's number, 1 | 2 |
+  | the session's id | its length (1), then 1 to 64 |
+  | the session's key, locked for the owner | its length (2), then 1 to 4 096 |
+  | `sallyd`'s random bytes | 32 |
+  | SHA-256 of all that | 32 |
+
+  | Frame | Bytes |
+  |---|---|
+  | its number, from 0 | 8 |
+  | its kind: 1 a request, 2 an answer, 3 an end | 1 |
+  | the length of its text | 4 |
+  | the text, sealed with ChaCha20-Poly1305 | that length, then a tag of 16 |
+  | SHA-256 of all that | 32 |
+
+  A frame's number is its nonce, used once under a key that is the session's alone; the header's
+  sum and the frame's number, kind and length are bound to its text. A request is the body as the
+  engine is sent it, without the fixed head, at most 5 MiB (a chat of 4 MiB grows a little when it
+  is written anew); an answer is the engine's whole reply as it came, its reasoning included, at
+  most 16 MiB; an end is one of `peer-gone`, `stopped`, `unreachable`, `early-end`, `malformed`,
+  `deadline`, `status <n>` and `broker`.
+- *The order.* A request is in the file, synced, before the engine is dialled; the answer, or the
+  chat's end, before the harness gets anything. The chat runs in a task of its own that holds the
+  engine's place, so one that is dropped still has its end written, and its `llm.response` waits
+  for that.
+- *The chain.* It begins as the SHA-256 of the locked key, which `session.start` has. Each step is
+  the SHA-256 of the value before it and the next sum, the header's first and then each frame's.
+  `llm.response` has the value with its chat's last frame, `session.stop` the last one. The sums
+  need no secret, so a changed frame can be named without the owner's key; the chain finds a file
+  that was written anew with right sums. Neither holds against someone who can write the log too.
+- *The file's care.* It is new, 0600, reached through no link, and synced with its folder and the
+  one above before `session.start`; a start that cannot make it fails. Before and after each frame
+  `sallyd` looks whether the name still leads to the file it holds, with one link and the length
+  it wrote. No container mounts it.
+- *When it cannot go on.* A frame that cannot be written, or a file that is not as it was written,
+  ends the session, `record-failed`; the chat is not sent to the engine, or its answer not to the
+  harness. Nothing is tried again: a number used for two texts would give both away. A chat is
+  begun only when the longest answer still fits in 64 MiB behind it, else the session ends
+  `record-full` and what was recorded before is whole.
+- *How a cut reads.* After a kill or a power loss the last chat can have its request alone, and
+  the last frame can be there in part. Without `session.stop`'s count nothing shows that the end
+  is missing.
+
 ## 5. Data flows
 
 ### 5.1 Pull a model from Hugging Face
@@ -2023,7 +2097,10 @@ further effect):
    session with a harness, that harness's end, `harness.exit` (§3.5), and, for one with an
    inference instance, its engine's end, `infer.unload` (§3.5), with the cause of
    a loss told by then, whatever ended the session. A refused one is an oplog line, and step 7 writes it.
-6. The seal, then the one `session.stop {reason, in_flight}`. The session's
+   A recorded session's recording is closed next (§4.4), on what is left of the stop's second
+   (below): no frame begins any more, one that is being written is waited for, and the file is
+   looked at once more. If that is late or fails, `session.stop` has no `recorded`.
+6. The seal, then the one `session.stop {reason, in_flight, recorded?}`. The session's
    audit handle (one per session, shared by its tools, approvals desk and agent server) stops
    admitting writes; writes already in flight get what is left of the same 5 s deadline, and no
    more than is left of the stop's second (below); then `session.stop` is written, and every later
@@ -2840,7 +2917,8 @@ sallyport/
     `sandbox.launch`.
   - `session.refuse` (actor `sallyd`, decision `refuse`): `{method, id?, reason, detail?,
     error?, cause?, client}`; reasons `unknown-session`, `listing-failed`, `shutting-down`,
-    `host-memory`, `stuck-threads`, `start-failed`, `launch-lost`, `stop-failed`. A `start-failed`
+    `host-memory`, `stuck-threads`, `start-failed`, `launch-lost`, `stop-failed`, and those of a
+    recording (§4.1). A `start-failed`
     carries `id` when the start had minted one, but for a start whose paths could not be made or whose own task was
     lost; and `cause: disconnect` when the client left before anything was launched. A `launch-lost` (a
     launch task that was lost) carries `id`.
@@ -2877,7 +2955,14 @@ sallyport/
     nothing gets its 502. A chat's answer that was ready before the stop is still sent. All this ends
     within the 2 s that the server's shutdown waits; a chat still there is aborted (one whose
     entry takes longer to write, or whose client does not read). A request cut before its
-    `llm.request` leaves no entry.
+    `llm.request` leaves no entry. A chat of a recorded session has `recorded: {request, answer?,
+    chain}` too, the numbers of its frames and the chain with the last of them, when a frame of it
+    was written; one that could not be recorded has the reason `record-failed` or `record-full`.
+  - `session.start` has `recording: {kind: "none"}`, or `{kind: "conversation",
+    locked_key_sha256, configured_key_sha256}`: the SHA-256 of the locked key in the file, where
+    the chain begins, and that of the owner's key as `sallyd` read it for this create.
+    `session.stop` has `recorded: {frames, chain}` when the recording was closed whole and in
+    time.
 - **Approval rendering** (`approvals::render`; Task 10): the broker builds
   the text from the action itself. Printable ASCII is shown as is except `\` (`\\`); every other
   ASCII byte is `\xNN` and every other character `\u{…}`, so controls, ESC/CSI/OSC, bidi and

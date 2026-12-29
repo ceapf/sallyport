@@ -428,5 +428,8 @@ mod library_model;
 #[path = "control/line.rs"]
 mod line;
 
+#[path = "control/recording.rs"]
+mod recording;
+
 #[path = "control/start_ends.rs"]
 mod start_ends;

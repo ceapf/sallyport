@@ -48,7 +48,7 @@ pub struct SessionKey(Box<[u8; KEY_BYTES]>);
 impl SessionKey {
     /// The key that `fill` writes into its place, over zeros; `None` when it says so, and what it
     /// wrote is wiped.
-    pub(crate) fn written(fill: impl FnOnce(&mut [u8; KEY_BYTES]) -> Option<()>) -> Option<Self> {
+    pub fn written(fill: impl FnOnce(&mut [u8; KEY_BYTES]) -> Option<()>) -> Option<Self> {
         let mut key = Self(Box::new([0; KEY_BYTES]));
         fill(&mut key.0)?;
         Some(key)

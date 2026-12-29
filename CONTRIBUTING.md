@@ -25,6 +25,7 @@ maintainer's decision.
   It lives only in the red-team test tree, is built at test time, is never linked into or shipped
   with any product binary or release image, and stays a single small file.
 - Never log a secret value, a full file body, or raw model output above 4 KiB. Use `Secret<T>` (redacted `Debug`).
+  A locked recording that the user turned on (`audit.record: conversation`) is no log in that sense.
 - Never introduce a dependency without checking `cargo deny check` passes and noting why it's needed. Prefer std / tokio / hyper / rustls / serde / rustix / rusqlite / clap / tracing / thiserror / anyhow / schemars / sha2 / zeroize / uuid / jiff.
 - Never run `podman` with `--privileged`, `--cap-add`, `--network=host|bridge|slirp4netns|pasta`, `--security-opt seccomp=unconfined`, `--userns=host`, `--device` other than `nvidia.com/gpu`, or `-v` of a denylisted path — not even in tests. The red-team harness greps the argv for these. A `run`, `create` or `build` without `--network=none` is on the default network and is forbidden too.
 - Never bind a TCP port on the host. All `sallyd` listeners are Unix sockets.

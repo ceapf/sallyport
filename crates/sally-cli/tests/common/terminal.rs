@@ -206,6 +206,12 @@ impl OnTerminal {
         [words.next().unwrap(), words.next().unwrap()]
     }
 
+    /// The binary's process (as for [`core_limits`](Self::core_limits)).
+    #[allow(dead_code)] // Not every test binary that includes this module asks.
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
     pub fn answer(&mut self, line: &str) {
         self.controller.write_all(line.as_bytes()).unwrap();
     }

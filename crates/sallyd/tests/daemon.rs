@@ -501,6 +501,87 @@ fn a_hard_core_limit_of_zero_refuses_the_start() {
     assert!(child.finish().status.success());
 }
 
+/// Whether `wanted` is in the writable memory of the process `pid`, as another process of the same
+/// user finds it: in the regions that `maps` lists, each read through `mem`.
+fn in_memory(pid: u32, wanted: &[u8]) -> std::io::Result<bool> {
+    use std::os::unix::fs::FileExt as _;
+    let maps = std::fs::read_to_string(format!("/proc/{pid}/maps"))?;
+    let mem = std::fs::File::open(format!("/proc/{pid}/mem"))?;
+    let regions = maps.lines().filter_map(|l| {
+        let (range, rest) = l.split_once(' ')?;
+        let (from, to) = range.split_once('-')?;
+        let number = |text| u64::from_str_radix(text, 16).ok();
+        rest.starts_with("rw")
+            .then_some((number(from)?, number(to)?))
+    });
+    for (from, to) in regions {
+        let mut held = vec![0; usize::try_from(to - from).unwrap()];
+        // A region that is gone by now has nothing.
+        if mem.read_exact_at(&mut held, from).is_ok()
+            && held.windows(wanted.len()).any(|w| w == wanted)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The key of a recording that a client is sending cannot be read from `sallyd`'s memory by another
+/// process of the user: the create's frame is there but for its end, so `sallyd` holds the key as
+/// it came. Control: the same reader finds it in a process that is not hardened and that was given
+/// the same bytes.
+#[test]
+fn rt_aud_08_a_recordings_key_cannot_be_read_from_sallyd() {
+    use std::io::{BufRead as _, Read as _, Write as _};
+    let env = Env::new();
+    let mut child = env.start();
+    let key = "5a17".repeat(16);
+    let params = serde_json::json!({
+        "manifest": "",
+        "recording": {"key": key, "locked": "00", "public_key_sha256": "0".repeat(64)},
+    });
+    let frame = serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "sessions.create", "params": params,
+    })
+    .to_string();
+    let sock = env.state().join("control.sock");
+    let mut client = std::os::unix::net::UnixStream::connect(sock).unwrap();
+    // In one write behind a whole request: once that is answered, `sallyd` has read both.
+    let first = r#"{"jsonrpc": "2.0", "id": 0, "method": "sessions.list", "params": {}}"#;
+    client
+        .write_all(format!("{first}\n{frame}").as_bytes())
+        .unwrap();
+    let mut from_sallyd = std::io::BufReader::new(client.try_clone().unwrap());
+    let mut reply = String::new();
+    from_sallyd.read_line(&mut reply).unwrap();
+    assert!(reply.contains("result"), "{reply}");
+    let refused = in_memory(child.id(), key.as_bytes()).unwrap_err();
+    assert_eq!(refused.kind(), std::io::ErrorKind::PermissionDenied);
+
+    let mut plain = Command::new("cat")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut given = plain.stdin.take().unwrap();
+    given.write_all(frame.as_bytes()).unwrap();
+    let mut back = vec![0; frame.len()];
+    let from = plain.stdout.as_mut().unwrap();
+    from.read_exact(&mut back).unwrap();
+    let found = in_memory(plain.id(), key.as_bytes());
+    drop(given);
+    plain.wait().unwrap();
+    assert!(found.unwrap(), "control: the reader finds nothing");
+
+    // It was a frame that `sallyd` takes: with its end it is answered, as a create.
+    client.write_all(b"\n").unwrap();
+    reply.clear();
+    from_sallyd.read_line(&mut reply).unwrap();
+    assert!(reply.contains("manifest-invalid"), "{reply}");
+    terminate(&mut child);
+    assert!(child.finish().status.success());
+}
+
 /// One `execve` of `sallyd`'s own, as strace writes it.
 #[derive(Debug)]
 struct Start {

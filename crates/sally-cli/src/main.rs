@@ -63,7 +63,8 @@ enum Cmd {
         #[command(subcommand)]
         cmd: SecretsCmd,
     },
-    /// Recording a session's conversation: the key for it. Nothing is recorded yet.
+    /// Recording a session's conversation: the key for it. A `sally run` is recorded when its
+    /// manifest has `audit.record: conversation`.
     Recording {
         #[command(subcommand)]
         cmd: RecordingCmd,
@@ -237,7 +238,8 @@ enum RecordingCmd {
     /// a lost key, or a lost passphrase, means lost recordings. Write down the public key's
     /// SHA-256 that is printed: a key that somebody else put into config.toml has another one.
     /// A key that is configured already is never replaced; the command then prints its SHA-256.
-    /// Nothing is recorded yet.
+    /// Only a session whose manifest has `audit.record: conversation` is recorded. No command opens
+    /// a recording yet.
     Setup {
         /// The new file for the private key. A name that exists is refused, and so is the folder of
         /// config.toml. Stopped half way (Ctrl-C), the command can leave the file: it is of no use.

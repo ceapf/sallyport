@@ -177,7 +177,7 @@ fn a_setup_leaves_a_pair_that_works() {
         &s.key().display().to_string(),
         "keep this file off this computer",
         "a lost key means lost recordings",
-        "Nothing is recorded yet",
+        "when its manifest has `audit.record: conversation`",
     ] {
         assert!(did.out.contains(said), "{said}: {}", did.out);
     }

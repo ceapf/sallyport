@@ -1,15 +1,21 @@
 //! `sally recording setup` through the binary, on a recorded terminal: which `sally-keys` it starts,
 //! and where the passphrase is and is not. A script stands in for that program, in a folder of its
 //! own beside a copy of the binary; the real one is behind the setup in `sally-keys`' own tests.
-#![allow(clippy::unwrap_used)]
+//!
+//! And the key of a recorded `sally run`: when it is drawn, what is sent, and who can read it.
+#![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
 mod common;
-use common::terminal::{Home, OnTerminal};
-use common::{Fake, stderr};
+use common::terminal::{Home, OnTerminal, WAIT};
+use common::{Fake, result, stderr};
 
-use std::os::unix::fs::PermissionsExt;
+use std::io::{Read as _, Write as _};
+use std::os::unix::fs::{FileExt as _, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use serde_json::json;
 
 const PASS: &str = "correct horse battery staple";
 const PROMPT: &str = "passphrase for the private key (not shown): ";
@@ -23,6 +29,7 @@ echo "$#:$*" >>"$d/args"
 /bin/cat /proc/$$/environ >>"$d/env"
 printf 'sally-keys 1\n'
 /bin/cat >"$d/$1"
+while [ -e "$d/hold" ]; do /bin/sleep 0.05; done
 case $1 in
 make) printf '\000\000\000\000\027age1pq1qpzry9x8gf2tvdw0\000\000\000\004file' ;;
 *) printf '\000\000\000\000\040'; /usr/bin/tail -c 32 "$d/$1" ;;
@@ -155,4 +162,137 @@ fn a_passphrase_is_not_read_from_a_pipe() {
     assert_eq!((code, screen.as_str()), (Some(1), ""), "{err}");
     assert!(err.contains("asked on a terminal"), "{err}");
     assert!(!bin.join("args").exists() && !h.join("owner.key").exists());
+}
+
+/// Whether `wanted` is in the writable memory of the process `pid`, as another process of the same
+/// user finds it: in the regions that `maps` lists, each read through `mem`.
+fn in_memory(pid: u32, wanted: &[u8]) -> std::io::Result<bool> {
+    let maps = std::fs::read_to_string(format!("/proc/{pid}/maps"))?;
+    let mem = std::fs::File::open(format!("/proc/{pid}/mem"))?;
+    let regions = maps.lines().filter_map(|l| {
+        let (range, rest) = l.split_once(' ')?;
+        let (from, to) = range.split_once('-')?;
+        let number = |text| u64::from_str_radix(text, 16).ok();
+        rest.starts_with("rw")
+            .then_some((number(from)?, number(to)?))
+    });
+    for (from, to) in regions {
+        let mut held = vec![0; usize::try_from(to - from).unwrap()];
+        // A region that is gone by now has nothing.
+        if mem.read_exact_at(&mut held, from).is_ok()
+            && held.windows(wanted.len()).any(|w| w == wanted)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// A `sallyd` with one model, `m.gguf`, that refuses every create over its recording.
+fn refusing(tag: &str) -> Fake {
+    let model = json!({"digest": "ab".repeat(32), "size": 42, "format": "gguf",
+                       "source_name": "m.gguf", "imported_at": "2026-12-08T18:00:00Z"});
+    Fake::new(tag, move |req| match req["method"].as_str().unwrap() {
+        "models.list" => result(
+            req,
+            json!({"models": [model], "complete": true, "total": 1}),
+        ),
+        "models.inspect" => result(
+            req,
+            json!({"model": model, "templates": [], "templates_sha256": "cd".repeat(32)}),
+        ),
+        _ => {
+            let data = json!({"reason": "recording-key-differs", "detail": "another key"});
+            let error = json!({"code": -32000, "message": "refused", "data": data});
+            let reply = json!({"jsonrpc": "2.0", "id": req["id"], "error": error});
+            format!("{reply}\n")
+        }
+    })
+}
+
+/// A run whose manifest asks for a recording draws a key and has it locked by the program beside
+/// the binary, once the launch was agreed to. `sallyd` is sent that key, what the program answered
+/// and the fingerprint of the key it locked to, once: a refused create is not tried again. While
+/// `sally` holds the key, no other process of the user can read it there. Control: the same reader
+/// finds it in a process that is not hardened and that was given the same bytes.
+#[test]
+fn rt_aud_08_a_recordings_key_cannot_be_read_from_the_client() {
+    const OWNER: &str = "age1pq1qpzry9x8gf2tvdw0";
+    let (f, h) = (refusing("rec-run"), Home::new("rec-run"));
+    let bin = stand_in(&h, "bin");
+    let folder = h.join(".config/sallyport");
+    std::fs::create_dir_all(&folder).unwrap();
+    for private in [h.join(".config"), folder] {
+        std::fs::set_permissions(private, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    std::fs::write(
+        config(&h),
+        format!("[recording]\npublic_key = \"{OWNER}\"\n"),
+    )
+    .unwrap();
+    std::fs::set_permissions(config(&h), std::fs::Permissions::from_mode(0o600)).unwrap();
+    let manifest = h.write(
+        "m.yaml",
+        "apiVersion: sallyport/v1\nkind: Manifest\nname: t\nmodel:\n  ref: any\n\
+         audit:\n  record: conversation\n",
+    );
+    let hold = h.write("bin/hold", "");
+    let manifest = manifest.to_str().unwrap();
+    let args = ["run", "--model", "m.gguf", "--manifest", manifest, "a task"];
+    let args = args.map(str::to_owned);
+    let mut run = OnTerminal::spawn_copy(&f, &h, &[&copy(&bin)], &args);
+    run.asked();
+    assert!(
+        !bin.join("args").exists(),
+        "a key was locked before the yes"
+    );
+    run.answer("yes\n");
+    // All that the program is given: the public key and the key, each behind its length.
+    let whole = 4 + OWNER.len() + 4 + 32;
+    let end = Instant::now() + WAIT;
+    let given = loop {
+        let given = std::fs::read(bin.join("lock")).unwrap_or_default();
+        if given.len() == whole {
+            break given;
+        }
+        assert!(Instant::now() < end, "{} bytes of {whole}", given.len());
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let key = &given[whole - 32..];
+    let refused = in_memory(run.pid(), key).unwrap_err();
+    assert_eq!(refused.kind(), std::io::ErrorKind::PermissionDenied);
+
+    let mut plain = Command::new("cat")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut to = plain.stdin.take().unwrap();
+    to.write_all(&given).unwrap();
+    let from = plain.stdout.as_mut().unwrap();
+    from.read_exact(&mut vec![0; whole]).unwrap();
+    let found = in_memory(plain.id(), key);
+    drop(to);
+    plain.wait().unwrap();
+    assert!(found.unwrap(), "control: the reader finds nothing");
+
+    std::fs::remove_file(hold).unwrap();
+    let (code, err, screen) = run.end_seen();
+    assert_ne!(code, Some(0), "{err}");
+    let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
+    let sent = f.requests.lock().unwrap().clone();
+    let creates: Vec<_> = sent
+        .iter()
+        .filter(|r| r["method"] == "sessions.create")
+        .map(|r| &r["params"]["recording"])
+        .collect();
+    let want = json!({
+        "key": hex,
+        "locked": hex,
+        "public_key_sha256": sally_core::config::recording_key_fingerprint(OWNER).as_hex(),
+    });
+    assert_eq!(creates, [&want]);
+    for said in [&err, &screen] {
+        assert!(!said.contains(&hex), "{said}");
+    }
 }
