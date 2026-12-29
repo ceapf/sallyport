@@ -189,6 +189,12 @@ image that a manifest names is not checked when the lock names none of its diges
 own entry. Both labels are the word of whoever built the image. They find a mix-up, not a forged
 image.
 
+The number goes up in two cases: when what `sallyd` expects of an image changes, and when a security
+fix changes what goes into an image. It is one number for all bundled images. After the second case
+too, `sallyd` refuses the images built before it until the user has rebuilt them. CI holds a pull
+request that changes what goes into an image until it raises the number or its description says why
+no security fix is in it (`scripts/image-contract.sh`).
+
 ### 3.2 `podman create` argv: common prologue (normative)
 Built by the pure `sallyd::sandbox::{workspace,harness,inference}_argv` (one container per role,
 AMENDMENTS-01 §2). The verb is `create`: the launcher checks the created container before it
@@ -3134,7 +3140,7 @@ binary, once its archive has the SHA-256 that `ci.yml` commits, and fails on any
 | `coverage` | `make coverage`: cargo-llvm-cov, `sally-core` ≥ 90 % lines; each of `sallyd/src/{egress,rpc,llm,approvals,tools}/` ≥ 85 % over its files together (lib tests, `scripts/coverage-gate.sh`) |
 | `fuzz` | 60 s per cargo-fuzz target on a pinned nightly, run by `fuzz-part` in two jobs with every second target each (`make fuzz-part`). This job always runs, and is green only if both parts succeeded and together ran every target of `fuzz/` once (`scripts/fuzz-parts.sh`); a part that failed, was cancelled or was skipped makes it red |
 | `zizmor` | GitHub Actions static analysis, offline, no findings at `low` or above |
-| `doctor-syntax` | `bash -n` over every script; `make test-scripts`; the pull request's commit trailers; `make test-harness`: the reference harness's tests, lint and type check, with the packages its image holds |
+| `doctor-syntax` | `bash -n` over every script; `make test-scripts`; the pull request's commit trailers; that a pull request which changes what goes into an image raises `images/contract` or says in its description why not (`scripts/image-contract.sh`); `make test-harness`: the reference harness's tests, lint and type check, with the packages its image holds |
 
 Nightly (`nightly.yml`): `make mutants`, cargo-mutants over the deny paths
 (`manifest::validate`, `paths`, `links`, `location`, `host`, `mountinfo`, `config`, `trusted` today;
