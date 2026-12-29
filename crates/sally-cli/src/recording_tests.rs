@@ -460,6 +460,19 @@ fn without_the_program_nothing_is_asked_and_nothing_is_made() {
     assert_eq!(s.names(), ["conf"]);
 }
 
+/// The `Debug` of a key file names it and says that more was left out: none of its bytes are there,
+/// as text or as numbers.
+#[test]
+fn a_key_files_bytes_are_not_in_its_debug() {
+    let s = Scratch::new("debug");
+    std::fs::write(s.key(), "zzzz").unwrap();
+    let read = KeyFile::read(&s.key()).unwrap();
+    assert_eq!(read.bytes, b"zzzz", "control");
+    let name = s.key().display().to_string();
+    let want = format!("KeyFile {{ name: {name:?}, .. }}");
+    assert_eq!(format!("{read:?}"), want);
+}
+
 /// What is wrong with the key file is said with its name, and what is wrong with something else
 /// without it. A missing file, one that is no regular file and one that is too large are refused
 /// before the program is started. The exit code is 1 for what does not fit together, and 2 for what
