@@ -5,8 +5,9 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use sally_core::config::{
-    Config, ConfigError, MAX_CONFIG_BYTES, Owner, ReadConfigError, RuntimeKind, check_binary,
-    check_runtime_binary, check_trusted_binary, default_runtime_path, parse_config, read_config,
+    Config, ConfigError, MAX_CONFIG_BYTES, MAX_RECORDING_KEY_BYTES, Owner, ReadConfigError,
+    RuntimeKind, check_binary, check_runtime_binary, check_trusted_binary, default_runtime_path,
+    parse_config, read_config, with_recording_key,
 };
 
 /// A scratch dir under the target dir (not /tmp: its ancestors must pass the runtime checks and
@@ -112,6 +113,83 @@ fn unknown_keys_and_bad_values_are_refused_with_the_field_named() {
         let e = parse_config(text).unwrap_err().to_string();
         assert!(e.contains(field), "{text:?}: {e}");
     }
+}
+
+/// A text in the form of a recording key (not one that a library would take).
+const KEY: &str = "age1pq1qpzry9x8gf2tvdw0";
+
+/// The key is read as it stands, and nothing else in its form is taken: another kind of key, a
+/// private one, a sign that could end the string or start another line.
+#[test]
+fn a_recording_key_is_read_and_its_form_is_checked() {
+    let with = |key: &str| parse_config(&format!("[recording]\npublic_key = \"{key}\"\n"));
+    assert_eq!(parse_config("").unwrap().recording.public_key, None);
+    assert_eq!(
+        with(KEY).unwrap().recording.public_key.as_deref(),
+        Some(KEY)
+    );
+    for bad in [
+        "",
+        "age1pq1",
+        "age1qpzry9x8gf2tvdw0",
+        "AGE1PQ1QPZRY9X8GF2TVDW0",
+        "AGE-SECRET-KEY-PQ-1QPZRY9X8GF2TVDW0",
+        "age1pq1qpzry9x8gf2tvdw0 ",
+        "age1pq1qpzry9x8gf2tvdw0\\n",
+        "age1pq1qpzry9x8gf2tvdw0\\\"",
+        "age1pq1qpzry9x8gf2tvdw0é",
+    ] {
+        let e = with(bad).unwrap_err().to_string();
+        assert_eq!(e, "recording.public_key: is not a recording key", "{bad}");
+    }
+    let long = |n: usize| format!("age1pq1{}", "q".repeat(n - 7));
+    assert!(with(&long(MAX_RECORDING_KEY_BYTES)).is_ok());
+    assert!(with(&long(MAX_RECORDING_KEY_BYTES + 1)).is_err());
+    let e = parse_config("[recording]\nprivate_key = \"x\"\n").unwrap_err();
+    assert!(e.to_string().contains("private_key"), "{e}");
+}
+
+/// The key goes in after the text that is there, which stays as it was, comments too; what the
+/// file set before is still set.
+#[test]
+fn a_recording_key_is_added_after_the_text_that_is_there() {
+    let table = format!("[recording]\npublic_key = \"{KEY}\"\n");
+    for (old, between) in [
+        ("", ""),
+        ("# mine\n", "\n"),
+        ("[sandbox]\nruntime_path = \"/opt/crun\" # mine", "\n\n"),
+        ("[sandbox]\nruntime_path = \"/opt/crun\"\n", "\n"),
+    ] {
+        let new = with_recording_key(old, KEY).unwrap();
+        assert_eq!(new, format!("{old}{between}{table}"));
+        let read = parse_config(&new).unwrap();
+        assert_eq!(read.recording.public_key.as_deref(), Some(KEY));
+        assert_eq!(read.sandbox, parse_config(old).unwrap().sandbox);
+    }
+}
+
+/// A key that is there is never replaced, by the same one neither; and a text that does not parse,
+/// a table that is there without a key, a key of another form and a text that grows past the bound
+/// give nothing.
+#[test]
+fn a_recording_key_is_never_replaced() {
+    let set = format!("[recording]\npublic_key = \"{KEY}\"\n");
+    for key in [KEY, "age1pq1qqqqqq"] {
+        let e = with_recording_key(&set, key).unwrap_err().to_string();
+        assert_eq!(e, "recording.public_key: is set already");
+    }
+    for (old, key) in [
+        ("[sandbx]\n", KEY),
+        ("[recording]\n", KEY),
+        ("", "x\"\n[sandbox]\nruntime_path = \"/x"),
+    ] {
+        assert!(with_recording_key(old, key).is_err(), "{old:?}");
+    }
+    let room = MAX_CONFIG_BYTES - set.len() - 1;
+    let full = |n: usize| format!("#{}\n", "x".repeat(n - 2));
+    assert!(with_recording_key(&full(room), KEY).is_ok());
+    let e = with_recording_key(&full(room + 1), KEY).unwrap_err();
+    assert!(matches!(e, ConfigError::TooLarge), "{e}");
 }
 
 #[test]
