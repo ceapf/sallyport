@@ -12,13 +12,17 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_DENY_VERSION: "0.20.2"
   CARGO_FUZZ_VERSION: "0.13.2"
+  # Another version changes this file, nightly.yml and images.yml, and the sum below: that of the
+  # project's release archive for x86-64 Linux (scripts/install-nextest.sh). Whoever reviews a new
+  # sum compares it with the release's own .sha256 file and with GitHub's digest of the archive.
   CARGO_NEXTEST_VERSION: "0.9.151"
+  CARGO_NEXTEST_SHA256: "1d4ce302b820c41f4b89c5fb9bce45f0f0c94882c1cf08fc360caf08be6e7df4"
   CARGO_LLVM_COV_VERSION: "0.9.1"
   ZIZMOR_VERSION: "1.32.0"
   FUZZ_NIGHTLY: "nightly-2026-11-01"
 jobs:
-  # The limit leaves room for a slow runner: installs, lint and the test build take 7 to 9 minutes,
-  # and the tests have taken 14 to more than 21. How the job should scale is open in #498.
+  # The limit leaves room for a slow runner: the tests take 22 to 28 minutes, and what comes before
+  # them about 5 to 7, more with a slow package mirror. How the job should scale is open in #498.
   rust:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
@@ -35,8 +39,11 @@ jobs:
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
           df -h /
       # No caches at all: nothing restored from a cache (build output or tool binary) decides a
-      # security gate. Tools are built from crates.io with --locked at a pinned version.
-      - run: cargo install cargo-nextest --locked --version "$CARGO_NEXTEST_VERSION"
+      # security gate. Tools are built from crates.io with --locked at a pinned version. In this job
+      # and `redteam`, cargo-nextest is the project's own release binary, checked against the sum
+      # above before it is opened: building it takes three minutes of each.
+      - name: install cargo-nextest
+        run: bash scripts/install-nextest.sh "$CARGO_NEXTEST_VERSION" "$CARGO_NEXTEST_SHA256" "${CARGO_HOME:-$HOME/.cargo}/bin"
       - name: verify cargo-nextest version
         run: cargo nextest --version | grep -Fw "$CARGO_NEXTEST_VERSION"
       # Container tests (crates/sallyd/tests/*.rs) need rootless podman, their base image pulled
@@ -65,8 +72,8 @@ jobs:
         run: scripts/disk-check.sh target "$(podman info --format '{{.Store.GraphRoot}}')"
       - run: make nextest shim-check
   # The red-team rows implemented so far (`make redteam`); a required check from Task 6c on.
-  # The limit leaves room for a slow package mirror: the prerequisites step alone has taken 25
-  # minutes, and the rest of the job up to 20.
+  # The tests take 21 to 25 minutes. The limit leaves some room for a slow package mirror, but not for
+  # the slowest one seen, when the prerequisites step alone took 25.
   redteam:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
@@ -80,7 +87,8 @@ jobs:
           df -h /
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
           df -h /
-      - run: cargo install cargo-nextest --locked --version "$CARGO_NEXTEST_VERSION"
+      - name: install cargo-nextest
+        run: bash scripts/install-nextest.sh "$CARGO_NEXTEST_VERSION" "$CARGO_NEXTEST_SHA256" "${CARGO_HOME:-$HOME/.cargo}/bin"
       - name: verify cargo-nextest version
         run: cargo nextest --version | grep -Fw "$CARGO_NEXTEST_VERSION"
       - name: red-team prerequisites

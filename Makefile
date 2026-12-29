@@ -57,11 +57,11 @@ test: test-scripts shim-check
 
 # Shell-script tests (doctor's --redact filter, the commit trailer check, the mutation and
 # coverage gates, the mutation lists' path and reach checks, the nightly's shard matrix, the
-# test-run sweep, the CI disk check, the loaded repeat's verdicts, the image build's Containerfile
-# check and pins reader, its fetcher, its context checks and lock install, its engine build, its
-# checks of the inference image, and the image job's rows), and the check that the red-team tests,
-# the suite document and the threat model name each other (scripts/suite_names.py,
-# python3 >= 3.12).
+# test-run sweep, the CI disk check, CI's install of cargo-nextest, the loaded repeat's verdicts,
+# the image build's Containerfile check and pins reader, its fetcher, its context checks and lock
+# install, its engine build, its checks of the inference image, and the image job's rows), and the
+# check that the red-team tests, the suite document and the threat model name each other
+# (scripts/suite_names.py, python3 >= 3.12).
 test-scripts:
 	bash tests/scripts/redact_test.sh
 	bash tests/scripts/check_trailers_test.sh
@@ -73,6 +73,7 @@ test-scripts:
 	bash tests/scripts/test_run_test.sh
 	bash tests/scripts/disk_lock_test.sh
 	bash tests/scripts/disk_check_test.sh
+	bash tests/scripts/install_nextest_test.sh
 	bash tests/scripts/redteam_guard_test.sh
 	bash tests/scripts/loaded_repeat_test.sh
 	bash tests/scripts/image_check_test.sh

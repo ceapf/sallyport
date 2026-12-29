@@ -2912,8 +2912,9 @@ sallyport/
 Required on every PR (`.github/workflows/ci.yml`; every action pinned by commit SHA, default
 `permissions: contents: read`, **no caches**: no build output or tool binary restored from a
 cache decides a gate, because a poisoned cache entry would print whatever version it is asked for.
-Tools are built with `cargo install --locked --version <pinned>`; a later speed-up may switch to
-upstream release binaries checked against committed SHA-256 sums):
+Tools are built with `cargo install --locked --version <pinned>`, but for cargo-nextest in the
+`rust` and `redteam` jobs: there `scripts/install-nextest.sh` takes the project's own release
+binary, once its archive has the SHA-256 that `ci.yml` commits, and fails on any other sum):
 
 | Job | Gate |
 |---|---|
