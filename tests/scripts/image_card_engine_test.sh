@@ -168,6 +168,12 @@ reset
 printf '%s %s\n' "$name" "$image" >"$tmp/mounted"
 refused "a mount left behind" "an image mount remains"
 
+# An input is compared with the card's own pins file, and the refusal names that one.
+reset
+printf 'tarbalL' >"$inputs/engine-source"
+refused "an input that differs from its pin" "engine-source differs from images/pins-gpu"
+printf 'tarball' >"$inputs/engine-source"
+
 if [ "$fail" -ne 0 ]; then
   exit 1
 fi

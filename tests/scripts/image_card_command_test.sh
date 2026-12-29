@@ -87,13 +87,17 @@ check "gpu-build: the pins compared, then the same without the fetch: $steps" \
   '[ "$rc" -eq 0 ] && [ "$steps" = "$first
 $both" ]'
 
-# Each of the two folders alone has too little room, by a df that knows one of them as full.
+# Each of the two folders alone has too little room, by a df that knows one of them as full: the one
+# that the build writes to, which may be on another disk than the checkout and is made first, and
+# sallyd's.
 CARD_ROOM_BYTES=1000
 df() {
+  [ -d "${!#}" ] || return 1
   echo Avail
   if [ "${!#}" = "$(cat "$tmp/full")" ]; then echo 999; else echo 1000; fi
 }
-for full in "$repo" "$tmp/data/sallyport"; do
+rm -rf "$repo/target/images"
+for full in "$repo/target/images" "$tmp/data/sallyport"; do
   echo "$full" >"$tmp/full"
   for word in gpu gpu-build; do
     run "$word"

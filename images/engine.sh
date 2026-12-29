@@ -43,7 +43,7 @@ engine_commit() {
     fi
   done
   if [[ -z "$commit" ]]; then
-    echo "images: engine: images/pins has no engine-source at one commit of ggml-org/llama.cpp" >&2
+    echo "images: engine: no engine-source at one commit of ggml-org/llama.cpp is pinned" >&2
     return 1
   fi
   while IFS= read -r line || [[ -n "$line" ]]; do
@@ -213,7 +213,7 @@ elf_needs() {
   fi
   if ! grep -Eq "^ *Type: +DYN \\($type file\\)\$" "$1" ||
     ! grep -Eq '^Dynamic section at offset 0x[0-9a-f]+ contains [0-9]+ entr(y|ies):$' "$1"; then
-    echo "images: inference: $what was not read as a position-independent $as" >&2
+    echo "images: $what was not read as a position-independent $as" >&2
     return 1
   fi
   found="$(grep -aE "\\(($entries)\\)|^ *INTERP |program interpreter" "$1")" || rc=$?
@@ -223,7 +223,7 @@ elf_needs() {
     1) found=none rc=0 ;;
   esac
   if [[ "$rc" -ne 0 ]]; then
-    echo "images: inference: what the engine would load was not read" >&2
+    echo "images: what $what would load was not read" >&2
     return 1
   fi
   printf '%s\n' "$found"

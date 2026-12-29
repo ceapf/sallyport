@@ -43,7 +43,8 @@ stand_in() {
   done <"$1"
 }
 
-# with <dir>: images/ as it is, with a pins file of the card's in any case.
+# with <dir>: images/ as it is, but for the card's pins file: one line stands in for it, as none of
+# the four may read it.
 with() {
   cp -r "$root/images" "$1"
   printf 'file cuda-nvcc https://files.example/cuda-nvcc %s 5 engine-gpu\n' "$sha" >"$1/pins-gpu"

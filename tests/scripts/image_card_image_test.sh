@@ -82,7 +82,7 @@ printf 'file cmake https://files.example/cmake %s 5 engine\n' "$some" >"$pins"
 printf 'file cmake https://files.example/cmake %s 5 engine-gpu\nfile cuda-nvcc %s %s 5 engine-gpu\n' \
   "$some" https://files.example/cuda-nvcc "$some" >"$pins-gpu"
 # The two files of pins are compared in tests of their own.
-card_pins_agree() { [ ! -e "$tmp/pins-differ" ]; }
+card_pins_agree() { [ ! -e "$tmp/pins-differ" ] || { echo "the pins disagree" >&2 && return 1; }; }
 
 cat >"$tmp/helper" <<EOF
 #!/bin/sh
@@ -266,7 +266,7 @@ differs "a card's engine of another commit" \
   'sed -i "s/^engine $commit /engine $moved /" "$out/engine-gpu/record" &&
    sed -i "s/$commit/$moved/" "$tmp/card-labels"' "one engine commit"
 differs "no record of the card's engine" 'rm "$out/engine-gpu/record"' "with its record"
-differs "pins that disagree" ': >"$tmp/pins-differ"' ""
+differs "pins that disagree" ': >"$tmp/pins-differ"' "the pins disagree"
 
 if [ "$fail" -ne 0 ]; then
   exit 1

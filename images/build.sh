@@ -529,7 +529,7 @@ assemble() (
       _input_ok "$name" "$file" || exit 1
       got="$(_sha "$file")" || exit 1
       if [[ "$got" != "$want" ]]; then
-        echo "images: $img: $name differs from images/pins" >&2
+        echo "images: $img: $name differs from images/${pins##*/}" >&2
         exit 1
       fi
     elif [[ ! -f "$file" || -L "$file" ]]; then
@@ -1067,7 +1067,9 @@ main() {
     gpu | gpu-build)
       images+=(inference-gpu)
       _state_dir_ok "$state" || exit 1
-      card_room "$CARD_ROOM_BYTES" "$root" "$state" || exit 1
+      # The folder that is written to: it may be on another disk than the checkout.
+      mkdir -p "$out" || exit 1
+      card_room "$CARD_ROOM_BYTES" "$out" "$state" || exit 1
       ;;
     *)
       echo "usage: build.sh [all|fetch|build|gpu|gpu-build|install]" >&2
