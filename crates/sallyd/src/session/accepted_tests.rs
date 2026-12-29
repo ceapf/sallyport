@@ -126,20 +126,22 @@ fn a_start_names_its_task_by_size_and_key_alone() {
     let (_, record) = recorder("s-1");
     let model = json!({"kind": "library"});
     let task = Task::parse("sort the pears").unwrap();
-    let e = started(&record, "m", "sp-s-1", &model, Some(&task));
+    let kept = json!({"kind": "conversation"});
+    let e = started(&record, "m", "sp-s-1", &model, &kept, Some(&task));
     assert_eq!(e.event(), "session.start");
     assert_eq!(e.decision_value(), Some("allow"));
     assert_eq!(
         *e.arguments(),
         json!({
-            "manifest": "m", "container": "sp-s-1", "model": model, "harness": true,
-            "task_bytes": 14, "task_mac": mac(b"sort the pears"),
+            "manifest": "m", "container": "sp-s-1", "model": model, "recording": kept,
+            "harness": true, "task_bytes": 14, "task_mac": mac(b"sort the pears"),
         })
     );
-    let e = started(&record, "m", "sp-s-1", &json!({"kind": "none"}), None);
+    let none = json!({"kind": "none"});
+    let e = started(&record, "m", "sp-s-1", &none, &none, None);
     assert_eq!(
         *e.arguments(),
-        json!({"manifest": "m", "container": "sp-s-1", "model": {"kind": "none"}})
+        json!({"manifest": "m", "container": "sp-s-1", "model": none, "recording": none})
     );
 }
 

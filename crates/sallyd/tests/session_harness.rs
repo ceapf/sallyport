@@ -55,6 +55,7 @@ fn model(x: &Lx, mode: &str) -> ModelStart {
         cpus: Cpus::from_millis(1000),
         limits: Limits::default(),
         harness: Some(HarnessStart::of(common::task()).0),
+        recording: None,
     }
 }
 

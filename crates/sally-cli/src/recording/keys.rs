@@ -5,12 +5,10 @@
 use std::fmt;
 
 use rustix::rand::{GetRandomFlags, getrandom};
-use sally_core::config::is_recording_key;
+use sally_core::config::{is_recording_key, recording_key_fingerprint};
 use sally_core::model::hash::Digest;
 use sally_core::secrets::Secret;
 use zeroize::Zeroizing;
-
-use crate::consent::digest;
 
 /// The length of a session's key.
 pub const SESSION_KEY_BYTES: usize = 32;
@@ -35,7 +33,7 @@ impl PublicKey {
     /// The SHA-256 of the text.
     #[must_use]
     pub fn fingerprint(&self) -> Digest {
-        digest(&self.0)
+        recording_key_fingerprint(&self.0)
     }
 }
 

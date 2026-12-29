@@ -35,9 +35,10 @@ use std::path::Path;
 
 use sally_core::model::hash::Digest;
 use sally_proto::{
-    Changes, MAX_TASK_BYTES, Session, SessionEnded, Source, Stream, is_task, method, notification,
+    Changes, MAX_TASK_BYTES, RecordingParams, Session, SessionEnded, Source, Stream, is_task,
+    method, notification,
 };
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use crate::approve::Tty;
 use crate::client::{Client, Decoded, Error};
@@ -48,6 +49,7 @@ use crate::consent::{
 use crate::local::{Files, review, unshowable, validated};
 use crate::marked::check_width;
 use crate::pick::{Chosen, STARTING, asked_for, choose, say_context};
+use crate::recording::session::{FindProgram, Locks, locks_for};
 use crate::streams::{NOT_CLEAN, OwnLines, Shown, Sizes, Streams};
 use crate::{EXIT_FAILED, EXIT_OK, EXIT_REFUSED, clean};
 
@@ -73,6 +75,8 @@ pub struct Ask<'a, 't, 's> {
     pub task: &'a str,
     /// What the validation of the manifest reads.
     pub files: Files<'a>,
+    /// What finds `sally-keys`, for a manifest that asks for a recording.
+    pub keys: FindProgram<'a>,
     /// The terminal the question is asked on, when stdin is one and `/dev/tty` opened.
     pub terminal: Option<&'a mut Tty<'t>>,
     /// The sizes of `sally`'s two streams.
@@ -101,6 +105,9 @@ fn launched(
     let wanted = &read.valid.manifest.manifest().model;
     let asked = asked_for(&wanted.reference, ask.model)
         .map_err(|why| refused(&format!("{why}; not started"), o))?;
+    // Before the question: a run that cannot be recorded is not asked about.
+    let locks = locks_for(read.valid.manifest.manifest(), ask.files.config, ask.keys)
+        .map_err(|why| not_recorded(&why, o))?;
     let mut c = connect().map_err(|e| failed(&e, &mut *o.err))?;
     let model = choose(&mut c, &asked, o)?;
     let covers = Covers::Model {
@@ -115,7 +122,9 @@ fn launched(
         ask.terminal,
         o.err,
     )?;
-    let session = start(&mut c, &read.text, &model, ask.task, o)?;
+    let recording = locks.as_ref().map(Locks::member).transpose();
+    let recording = recording.map_err(|why| not_recorded(&why, o))?;
+    let session = start(&mut c, &read.text, &model, ask.task, recording, o)?;
     say_context(&session, wanted.context, o);
     Ok(follow(&mut c, &session.id, ask.sizes, o))
 }
@@ -124,6 +133,12 @@ fn launched(
 fn refused(why: &str, o: &mut Out<'_>) -> u8 {
     let _ = writeln!(o.err, "sally: {why}");
     EXIT_REFUSED
+}
+
+/// Says `why` the run cannot be recorded on `o`: the exit code of a run that failed.
+fn not_recorded(why: &str, o: &mut Out<'_>) -> u8 {
+    let _ = writeln!(o.err, "sally: {}; not started", clean::line(why).text);
+    EXIT_FAILED
 }
 
 /// Whether `task` is one that `sallyd` gives a harness; if not, says so on `o`, with the exit code.
@@ -154,21 +169,34 @@ fn besides(model: &Chosen) -> Vec<String> {
     lines
 }
 
-/// Starts the session of the manifest `text` with `model`, and its harness with `task`.
+/// Starts the session of the manifest `text` with `model`, and its harness with `task`; with what
+/// its `recording` needs, if it is recorded.
 fn start(
     c: &mut Client,
     text: &str,
     model: &Chosen,
     task: &str,
+    recording: Option<RecordingParams>,
     o: &mut Out<'_>,
 ) -> Result<Session, u8> {
     let _ = writeln!(o.err, "{STARTING}");
-    let params = json!({
+    let mut params = json!({
         "manifest": text,
         "lifetime": "connection",
         "model": model.params(),
         "harness": { "task": task },
     });
+    if let Some(r) = recording {
+        // Moved, not copied: the request wipes each text of its parameters.
+        params["recording"] = Value::Object(Map::from_iter([
+            ("key".to_owned(), Value::String(r.key)),
+            ("locked".to_owned(), Value::String(r.locked)),
+            (
+                "public_key_sha256".to_owned(),
+                Value::String(r.public_key_sha256),
+            ),
+        ]));
+    }
     call(c, method::SESSIONS_CREATE, params).map_err(|e| failed(&e, &mut *o.err))
 }
 

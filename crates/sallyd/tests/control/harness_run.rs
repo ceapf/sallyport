@@ -211,6 +211,7 @@ fn rt_cli_01_sally_run_prints_what_its_harness_wrote_escaped() {
             accept: Some(accept),
             task: &task,
             files,
+            keys: &|| unreachable!("nothing is recorded here"),
             terminal: None,
             sizes: sally_cli::streams::Sizes::default(),
         };

@@ -140,6 +140,35 @@ pub struct CreateParams {
     /// picks its image.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub harness: Option<HarnessParams>,
+    /// What the recording of the session's conversation needs, for a manifest whose `audit.record`
+    /// is `conversation`, and for no other; absent (or null) means none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recording: Option<RecordingParams>,
+}
+
+/// The recording of a `sessions.create`: a key drawn for this one session, and that key locked for
+/// the owner of the recordings. The type reads an array of its members too, as serde does for a
+/// struct; `sallyd` refuses one before it reads the type. Its `Debug` has no part of the key;
+/// whoever takes the key out of it wipes the text.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecordingParams {
+    /// The session's key: 32 bytes as 64 lowercase hex digits. A secret.
+    pub key: String,
+    /// That key locked for the owner's public key, 1 to 4096 bytes, as lowercase hex digits.
+    pub locked: String,
+    /// The SHA-256 of that public key's text, 64 lowercase hex digits. `sallyd` refuses a create
+    /// that names another key than the one its own `config.toml` has. It cannot see from `locked`
+    /// which key that is for.
+    pub public_key_sha256: String,
+}
+
+impl std::fmt::Debug for RecordingParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RecordingParams")
+            .field("public_key_sha256", &self.public_key_sha256)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The harness of a `sessions.create`. The type reads an array of its members too, as serde does

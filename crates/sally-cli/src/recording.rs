@@ -23,6 +23,7 @@ use crate::{EXIT_FAILED, EXIT_OK, EXIT_REFUSED, clean};
 
 pub mod keys;
 pub mod program;
+pub mod session;
 
 use keys::{PublicKey, SessionKey};
 use program::{MAX_FILE_BYTES, Pair, Program, ProgramError};
@@ -359,4 +360,4 @@ fn read_key_file(path: &Path) -> Result<Vec<u8>, String> {
 
 #[cfg(test)]
 #[path = "recording_tests.rs"]
-mod tests;
+pub(crate) mod tests;

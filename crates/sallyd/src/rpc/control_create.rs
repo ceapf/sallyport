@@ -21,6 +21,7 @@ use super::control_methods::{
     DETAIL_CHARS, Done, NotAdmitted, SessionSet, blocking, error_lines, params_of, refusal,
     session, value,
 };
+use super::control_recording::RecordingCall;
 use super::control_run::Run;
 use crate::approvals::Client;
 use crate::approvals::action::hex;
@@ -38,6 +39,8 @@ pub struct CreateCall {
     pub model: Option<ModelCall>,
     /// What the session lives as long as.
     pub lifetime: Option<Lifetime>,
+    /// What the recording of its conversation needs.
+    pub recording: Option<RecordingCall>,
 }
 
 /// The model of an admitted create.
@@ -65,16 +68,19 @@ impl CreateCall {
     /// The call for the `params` of a [`CreateParams`].
     ///
     /// # Errors
-    /// [`NotAdmitted::InvalidParams`] for any other params, a `model` or a `harness` given as an
-    /// array of its members (serde would take one), a digest that is not 64 lowercase hex digits,
-    /// a `harness` whose task [`is_task`](sally_proto::is_task) refuses, one without a model of
-    /// the library, or one in a session not bound to its connection.
+    /// [`NotAdmitted::InvalidParams`] for any other params, a `model`, a `harness` or a `recording`
+    /// given as an array of its members (serde would take one), a digest that is not 64 lowercase
+    /// hex digits, a `recording` with a part that is not in its form, a `harness` whose task
+    /// [`is_task`](sally_proto::is_task) refuses, one without a model of the library, or one in a
+    /// session not bound to its connection.
     pub fn admit(params: Map<String, Value>) -> Result<Self, NotAdmitted> {
         let array = |member: &str| params.get(member).is_some_and(Value::is_array);
-        if array("model") || array("harness") {
+        if array("model") || array("harness") || array("recording") {
             return Err(NotAdmitted::InvalidParams);
         }
         let p: CreateParams = params_of(params)?;
+        // First: from here on the key is in the one type that wipes it.
+        let recording = p.recording.map(RecordingCall::admit).transpose()?;
         let harness = match p.harness {
             None => None,
             // Bound, so that a harness runs only while its client is there.
@@ -106,6 +112,7 @@ impl CreateCall {
             manifest: p.manifest,
             model,
             lifetime: p.lifetime,
+            recording,
         })
     }
 
@@ -122,7 +129,8 @@ impl CreateCall {
 
     /// What `rpc.request` records: the manifest's size and hash, and a script's, never a text;
     /// the two hashes of a library's model, and that a harness is asked for with it, with its
-    /// task's size; and the lifetime, when one is given.
+    /// task's size; that a key for a recording was there, and nothing of it; and the lifetime, when
+    /// one is given.
     pub(crate) fn request_args(&self, m: &mut Map<String, Value>) {
         let sha = |text: &str| Value::from(hex(&Sha256::digest(text.as_bytes())));
         m.insert("manifest_bytes".into(), Value::from(self.manifest.len()));
@@ -144,6 +152,9 @@ impl CreateCall {
                     task.record(m);
                 }
             }
+        }
+        if self.recording.is_some() {
+            m.insert("recording_key".into(), Value::from(true));
         }
         if let Some(l) = self.lifetime {
             m.insert("lifetime".into(), json!(l));
@@ -266,6 +277,15 @@ impl<S: SessionSet> Control<S> {
             }
             None => return Done::Close,
         };
+        // Before the model is hashed, and before a session has an id.
+        let record = validated.manifest.manifest().audit.record;
+        let recording = match self
+            .recording_of(record, p.recording, library.is_some(), client)
+            .await
+        {
+            Ok(recording) => recording,
+            Err(done) => return done,
+        };
         // What the session's harness writes, for this connection; dropped with a start that fails.
         let mut run = None;
         let source = match library {
@@ -280,6 +300,7 @@ impl<S: SessionSet> Control<S> {
                     digest: &digest,
                     templates,
                     harness,
+                    recording,
                     manifest: validated.manifest.manifest(),
                 };
                 match self.engine_of(asked, client, left).await {
@@ -377,12 +398,15 @@ fn refused_start_id(e: &StartError) -> Option<&str> {
         | StartError::Engine { id, .. }
         | StartError::ModelSocket { id, .. }
         | StartError::Output { id, .. }
+        | StartError::Recording { id, .. }
         | StartError::Stopped { id }
         | StartError::Left { id, .. } => Some(id),
         StartError::Unwanted { id } => id.as_deref(),
         StartError::ShuttingDown
         | StartError::HostMemory(_)
         | StartError::StuckThreads(_)
+        | StartError::Alone(_)
+        | StartError::NotAsked
         | StartError::Id(_)
         | StartError::Key(_)
         | StartError::Paths(_)
@@ -398,8 +422,11 @@ fn start_reason(e: &StartError) -> &'static str {
         StartError::ShuttingDown => "shutting-down",
         StartError::HostMemory(_) => "host-memory",
         StartError::StuckThreads(_) => "stuck-threads",
+        StartError::Alone(refused) => refused.reason(),
         StartError::Launch(l) => l.reason(),
-        StartError::Id(_)
+        StartError::NotAsked
+        | StartError::Recording { .. }
+        | StartError::Id(_)
         | StartError::Key(_)
         | StartError::Paths(_)
         | StartError::Exited { .. }

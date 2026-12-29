@@ -50,16 +50,20 @@ pub fn entries(session: &str, v: &Validated) -> Vec<NewEntry> {
 const TASK_MAC: &str = "task_mac";
 
 /// `session.start` of the session `record` writes for: the manifest's name, the workspace's
-/// container, what is recorded of the `model`, and of a harness that there is one, with its task's
-/// size and value under the session's key, never the text or a plain hash of it (RT-SEC-07).
+/// container, what is recorded of the `model`, whether the conversation is and for whose key
+/// (`recording`), and of a harness that there is one, with its task's size and value under the
+/// session's key, never the text or a plain hash of it (RT-SEC-07).
 pub(crate) fn started(
     record: &Recorder,
     manifest: &str,
     container: &str,
     model: &Value,
+    recording: &Value,
     task: Option<&Task>,
 ) -> NewEntry {
-    let mut args = json!({"manifest": manifest, "container": container, "model": model});
+    let mut args = json!({
+        "manifest": manifest, "container": container, "model": model, "recording": recording,
+    });
     if let (Some(task), Some(a)) = (task, args.as_object_mut()) {
         task.record(a);
         record.name_content(&mut args, TASK_MAC, task.text().as_bytes());

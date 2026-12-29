@@ -49,7 +49,7 @@ fn a_public_key_is_a_text_in_its_form() {
     let text = "age1pq1qpzry9x8gf2tvdw0";
     let key = PublicKey::parse(text).unwrap();
     assert_eq!((key.as_str(), key.to_string().as_str()), (text, text));
-    assert_eq!(key.fingerprint(), digest(text));
+    assert_eq!(key.fingerprint(), crate::consent::digest(text));
     for bad in ["", "age1pq1", "age1qpzry9", "age1pq1qpzry9\n"] {
         assert_eq!(PublicKey::parse(bad), None, "{bad:?}");
     }

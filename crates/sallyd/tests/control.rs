@@ -99,6 +99,8 @@ fn control(
         hub: Arc::clone(hub),
         sessions_dir: Arc::new(open_sessions(&x.f.root.join(DATA)).unwrap()),
         env: Arc::new(x.f.env.clone()),
+        // The tests of a recording write it; the others have none.
+        config: Arc::new(x.f.root.join("config/config.toml")),
         // The store the fixture's egress reads its values from (`common::egress::canary_store`).
         secrets: Arc::new(x.f.root.join("egress-secrets/secrets.toml")),
         crash: sallyd::daemon::crash::CrashReporter::channel().0,

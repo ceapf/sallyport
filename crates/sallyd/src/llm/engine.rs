@@ -27,6 +27,7 @@ use tokio::time::{Instant, sleep, timeout_at};
 
 use super::body::{Chat, LeftOut};
 use super::engine_events::{Frame, Lines};
+use super::engine_recorded::RecordedChat;
 use super::engine_reply::{self, Chunks, Event, Fault};
 use super::engine_wire::{self, Exchange, MAX_HEAD, WireFault};
 use super::request::EngineRequest;
@@ -34,9 +35,10 @@ use super::server::{
     BACKEND_ERROR, Backend, BackendError, ENGINE_ERROR, MAX_RESPONSE, Reply, StreamItem,
 };
 use crate::daemon::crash::CrashReporter;
+use crate::recording::Recording;
 
 /// The engine's chat route.
-const CHAT: &str = "/v1/chat/completions";
+pub(super) const CHAT: &str = "/v1/chat/completions";
 /// The engine's readiness route.
 // TODO(#53): stand-in: confirm against the bundled engine.
 const HEALTH: &str = "/health";
@@ -51,7 +53,9 @@ const RELAY_TASK: &str = "engine.reply";
 const OWN_FAULT: BackendError = BackendError::Failed(BACKEND_ERROR);
 /// The broker's own fault too, named apart: a chat that passed the check could not be written as
 /// a request, so the two disagree.
-const UNWRITTEN: BackendError = BackendError::Failed("request-not-written");
+pub(super) const UNWRITTEN: BackendError = BackendError::Failed("request-not-written");
+/// A stream in a recorded session: the check of the body refuses one before it gets here.
+const UNRECORDED: BackendError = BackendError::Failed("stream-not-recorded");
 
 /// Opens a checked connection to the engine's socket. Dropping the future gives it up.
 pub trait Dial: Send + Sync + 'static {
@@ -141,7 +145,7 @@ impl Default for Limits {
 
 /// Why a chat did not go on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Stopped {
+pub(super) enum Stopped {
     /// The engine is lost.
     Lost(Loss),
     /// This chat alone.
@@ -169,14 +173,16 @@ impl From<Fault> for Stopped {
 /// The backend of one instance.
 pub struct Engine<D>(Arc<Inner<D>>);
 
-struct Inner<D> {
+pub(super) struct Inner<D> {
     dial: D,
-    model: String,
-    limits: Limits,
+    pub(super) model: String,
+    pub(super) limits: Limits,
     /// The engine's one place; closed once the engine is lost.
     place: Arc<Semaphore>,
     lost: mpsc::Sender<Loss>,
-    crash: CrashReporter,
+    pub(super) crash: CrashReporter,
+    /// The session's recording, if it has one: then no chat reaches the engine past it.
+    recording: Option<Recording>,
 }
 
 impl<D: Dial> Engine<D> {
@@ -189,6 +195,19 @@ impl<D: Dial> Engine<D> {
         limits: Limits,
         crash: CrashReporter,
     ) -> (Self, mpsc::Receiver<Loss>) {
+        Self::begin_recorded(dial, model, limits, crash, None)
+    }
+
+    /// [`begin`](Self::begin) of a backend that writes each chat to `recording`, if there is one,
+    /// and then answers whole replies only.
+    #[must_use]
+    pub fn begin_recorded(
+        dial: D,
+        model: String,
+        limits: Limits,
+        crash: CrashReporter,
+        recording: Option<Recording>,
+    ) -> (Self, mpsc::Receiver<Loss>) {
         let (lost, told) = mpsc::channel(1);
         let inner = Inner {
             dial,
@@ -197,6 +216,7 @@ impl<D: Dial> Engine<D> {
             place: Arc::new(Semaphore::new(1)),
             lost,
             crash,
+            recording,
         };
         (Self(Arc::new(inner)), told)
     }
@@ -232,8 +252,22 @@ impl<D: Dial> Backend for Engine<D> {
     async fn complete(&self, chat: Chat) -> Result<Reply, BackendError> {
         let me = &self.0;
         let (streamed, left_out) = (chat.stream, chat.left_out.clone());
+        let recorded = chat.recorded.clone();
+        if streamed && me.recording.is_some() {
+            return Err(UNRECORDED);
+        }
         let request = EngineRequest::from_chat(chat).map_err(|_| UNWRITTEN)?;
         let request = serde_json::to_vec(&request).map_err(|_| UNWRITTEN)?;
+        if let Some(recording) = &me.recording {
+            let place = me.place().await?;
+            let chat = RecordedChat {
+                recording: recording.clone(),
+                request,
+                left_out,
+                writing: recorded.begin(),
+            };
+            return me.recorded(chat, place).await;
+        }
         let request = engine_wire::post(CHAT, request).map_err(|_| UNWRITTEN)?;
         // Held until a loss has been told, which closes the place for good: nobody who waits for
         // it is let near a lost engine.
@@ -267,7 +301,7 @@ impl<D: Dial> Inner<D> {
     }
 
     /// Tells of a loss, the first one only, and lets no chat near the engine again.
-    fn stopped(&self, s: Stopped) -> BackendError {
+    pub(super) fn stopped(&self, s: Stopped) -> BackendError {
         match s {
             Stopped::Chat(e) => e,
             Stopped::Lost(loss) => {
@@ -338,13 +372,23 @@ impl<D: Dial> Inner<D> {
         end: Instant,
         left_out: &LeftOut,
     ) -> Result<Value, Stopped> {
+        let raw = self.raw(request, end).await?;
+        Ok(engine_reply::whole(&raw, &self.model, left_out)?)
+    }
+
+    /// The engine's whole answer to `request`, as it came. Its connection is given up.
+    pub(super) async fn raw(
+        &self,
+        request: Request<http_body_util::Full<Bytes>>,
+        end: Instant,
+    ) -> Result<Bytes, Stopped> {
         let stream = self.connect(end).await?;
         let mut x = self.exchange(stream, request, end).await?;
         let mut raw = Vec::new();
         while let Some(bytes) = timeout_at(end, x.next()).await.map_err(|_| DEADLINE)?? {
             raw.extend_from_slice(&bytes);
         }
-        Ok(engine_reply::whole(&raw, &self.model, left_out)?)
+        Ok(raw.into())
     }
 
     /// A stream whose head has been read.

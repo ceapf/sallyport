@@ -8,7 +8,8 @@ use super::*;
 use crate::approve::{GUTTER, Size, layout};
 use crate::consent::{QUESTION, digest};
 use crate::marked::SizeOf;
-use crate::testkit::{Fake, noting};
+use crate::recording::tests::Scratch;
+use crate::testkit::{Fake, STAND_IN_KEY, noting};
 
 type Reply = (Vec<Value>, Result<Value, Value>);
 
@@ -124,6 +125,8 @@ struct On<'a> {
     columns: [Option<u16>; 2],
     /// The bytes standard output and standard error take.
     room: [usize; 2],
+    /// Where `config.toml` and `sally-keys` are; `None`: there is neither.
+    keys: Option<&'a Scratch>,
 }
 
 /// Both streams on one terminal of 80 columns.
@@ -139,6 +142,7 @@ impl Default for On<'_> {
             typed: Some(("yes\n", 80)),
             columns: [None; 2],
             room: [usize::MAX; 2],
+            keys: None,
         }
     }
 }
@@ -227,6 +231,10 @@ fn ran(tag: &str, replies: Vec<Reply>, on: &On<'_>) -> Ran {
             err: on.columns[1].map(|_| b),
         };
         let digest = model_digest();
+        let config = on
+            .keys
+            .map_or("/nonexistent/config.toml".into(), Scratch::config);
+        let keys = || Ok(on.keys.expect("asked for the program").program());
         let ask = Ask {
             manifest: &file.0,
             model: on
@@ -236,8 +244,9 @@ fn ran(tag: &str, replies: Vec<Reply>, on: &On<'_>) -> Ran {
             task: on.task,
             files: Files {
                 store: Path::new("/nonexistent/secrets.toml"),
-                config: Path::new("/nonexistent/config.toml"),
+                config: &config,
             },
+            keys: &keys,
             terminal: on.typed.map(|_| &mut terminal),
             sizes,
         };
@@ -287,6 +296,65 @@ fn accepted(text: &str) -> String {
     accept_value(text, &parse(&model_digest()), &parse(&templates()))
         .as_hex()
         .to_owned()
+}
+
+// ---- a run that is recorded ----------------------------------------------------------------------
+
+/// A manifest that asks for a recording has its create bring a session's key, once the launch was
+/// agreed to; its member has the three parts and no other. Control: [`a_run_sends_what_it_showed`],
+/// whose create has no such member.
+#[test]
+fn a_recorded_run_sends_a_locked_key() {
+    let s = Scratch::new("agent-recorded");
+    s.configure(STAND_IN_KEY);
+    let text = format!("{OPEN}audit:\n  record: conversation\n");
+    let on = On {
+        text: &text,
+        keys: Some(&s),
+        ..On::default()
+    };
+    let r = followed("a-recorded", vec![finished()], vec![changes(&[], 0)], &on);
+    assert_eq!(r.code, EXIT_OK, "{}", r.err);
+    assert!(r.tty.contains("records its conversation"), "{}", r.tty);
+    let recording = r.requests[1]["params"]["recording"].as_object().unwrap();
+    let names: Vec<_> = recording.keys().map(String::as_str).collect();
+    assert_eq!(names, ["key", "locked", "public_key_sha256"]);
+    let fingerprint = digest(STAND_IN_KEY);
+    assert_eq!(recording["public_key_sha256"], fingerprint.as_hex());
+    // The stand-in locks a key to itself.
+    assert_eq!(recording["locked"], recording["key"]);
+    let key = recording["key"].as_str().unwrap();
+    assert!(!(r.screen + &r.tty).contains(key));
+
+    let no = On {
+        typed: Some(("no\n", 80)),
+        ..on
+    };
+    let steps = s.steps();
+    let r = ran("a-recorded-no", vec![inspected()], &no);
+    assert_eq!(
+        (r.code, r.methods()),
+        (EXIT_REFUSED, vec!["models.inspect"])
+    );
+    assert_eq!(s.steps(), steps, "a refused launch makes no key");
+}
+
+/// Without a key for recordings the run is not asked about, and `sallyd` is not called.
+#[test]
+fn a_run_that_cannot_be_recorded_is_not_asked_about() {
+    let s = Scratch::new("agent-no-key");
+    let text = format!("{OPEN}audit:\n  record: conversation\n");
+    let on = On {
+        text: &text,
+        keys: Some(&s),
+        ..On::default()
+    };
+    let r = ran("a-no-key", vec![inspected()], &on);
+    assert_eq!(
+        (r.code, r.connected, r.tty.as_str()),
+        (EXIT_FAILED, false, "")
+    );
+    assert!(r.err.contains("sally recording setup"), "{}", r.err);
 }
 
 // ---- what is asked, shown and sent ---------------------------------------------------------------

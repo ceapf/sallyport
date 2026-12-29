@@ -55,12 +55,13 @@ pub(super) fn get(path: &'static str) -> Result<Request<Full<Bytes>>, hyper::htt
 /// As [`get`].
 pub(super) fn post(
     path: &'static str,
-    body: Vec<u8>,
+    body: impl Into<Bytes>,
 ) -> Result<Request<Full<Bytes>>, hyper::http::Error> {
+    let body = body.into();
     fixed(Method::POST, path)
         .header(CONTENT_TYPE, "application/json")
         .header(CONTENT_LENGTH, body.len())
-        .body(Full::from(body))
+        .body(Full::new(body))
 }
 
 fn fixed(method: Method, path: &'static str) -> hyper::http::request::Builder {

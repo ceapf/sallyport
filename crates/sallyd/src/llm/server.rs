@@ -214,7 +214,7 @@ impl std::error::Error for Closed {}
 /// One session's `llm.sock` server.
 pub struct Llm<B> {
     pub(super) backend: Arc<B>,
-    door: Door,
+    pub(super) door: Door,
     pub(super) settings: Settings,
     rate: Mutex<Rate>,
     pub(super) stop: watch::Sender<bool>,

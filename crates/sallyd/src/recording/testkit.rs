@@ -1,0 +1,101 @@
+//! A recording in a folder of its own, for tests: made with a known key, and opened with it.
+#![allow(clippy::unwrap_used)]
+
+use std::path::PathBuf;
+use std::sync::atomic::AtomicUsize;
+use std::thread::JoinHandle;
+
+use sally_core::recording::open;
+
+use super::*;
+use crate::egress::scratch::{Scratch, scratch};
+
+/// The session's key of every recording here.
+pub(crate) const KEY: [u8; KEY_BYTES] = [7; KEY_BYTES];
+/// What stands for its locked copy.
+pub(crate) const LOCKED: &[u8] = b"a locked key";
+
+/// What a create would bring.
+pub(crate) fn start() -> RecordingStart {
+    RecordingStart {
+        key: SessionKey::written(|key| {
+            *key = KEY;
+            Some(())
+        })
+        .unwrap(),
+        locked: LOCKED.to_vec(),
+        configured: Digest::parse(&"c".repeat(64)).unwrap(),
+    }
+}
+
+pub(crate) struct Kept {
+    pub(crate) recording: Recording,
+    pub(crate) fault: mpsc::Receiver<RecordFault>,
+    pub(crate) path: PathBuf,
+    _folder: Scratch,
+}
+
+/// The recording of session `s-1`, in a folder of its own that is named after `name`.
+pub(crate) async fn kept(name: &str) -> Kept {
+    static MADE: AtomicUsize = AtomicUsize::new(0);
+    let name = format!("{name}-{}", MADE.fetch_add(1, Ordering::Relaxed));
+    let folder = scratch("recording-tests", &name);
+    let session = folder.join("s-1");
+    std::fs::create_dir(&session).unwrap();
+    let log = Oplog::new(std::io::sink());
+    let begun = Recording::begin(session.clone(), "s-1".to_owned(), start(), log).await;
+    let (recording, fault) = begun.unwrap();
+    Kept {
+        recording,
+        fault,
+        path: session.join(file::FILE),
+        _folder: folder,
+    }
+}
+
+impl Kept {
+    /// The file's frames, each whole, in order and opened with [`KEY`].
+    pub(crate) fn frames(&self) -> Vec<(Kind, Vec<u8>)> {
+        let bytes = std::fs::read(&self.path).unwrap();
+        let file = open::Recording::parse(&bytes).unwrap();
+        let opener = file.opener(&KEY).unwrap();
+        let frames = file.frames().map(Result::unwrap);
+        frames
+            .map(|f| (f.kind, opener.open(&f).unwrap().to_vec()))
+            .collect()
+    }
+
+    /// The chain with each frame, as the file has it.
+    pub(crate) fn chains(&self) -> Vec<Chain> {
+        let bytes = std::fs::read(&self.path).unwrap();
+        let file = open::Recording::parse(&bytes).unwrap();
+        file.frames().map(|f| f.unwrap().chain).collect()
+    }
+}
+
+/// While this lives, a frame that is written hangs, and so does the close.
+pub(crate) struct Hangs(Option<(std::sync::mpsc::Sender<()>, JoinHandle<()>)>);
+
+impl Drop for Hangs {
+    fn drop(&mut self) {
+        let (end, thread) = self.0.take().unwrap();
+        drop(end);
+        thread.join().unwrap();
+    }
+}
+
+impl Recording {
+    /// See [`Hangs`].
+    pub(crate) fn hangs(&self) -> Hangs {
+        let (end, ended) = std::sync::mpsc::channel();
+        let (holds, held) = std::sync::mpsc::channel();
+        let recording = self.clone();
+        let thread = std::thread::spawn(move || {
+            let _open = recording.0.open.lock().unwrap();
+            holds.send(()).unwrap();
+            let _ = ended.recv();
+        });
+        held.recv().unwrap();
+        Hangs(Some((end, thread)))
+    }
+}

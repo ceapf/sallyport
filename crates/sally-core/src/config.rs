@@ -13,6 +13,8 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
+use crate::model::hash::{Digest, Hasher};
+
 /// Largest accepted `config.toml`.
 pub const MAX_CONFIG_BYTES: usize = 64 * 1024;
 /// The field an error about the runtime binary names.
@@ -181,6 +183,15 @@ pub fn is_recording_key(key: &str) -> bool {
                     .bytes()
                     .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
         })
+}
+
+/// The fingerprint of the public key `key`: the SHA-256 of its text as `config.toml` has it.
+/// `sally recording setup` prints it, a create names it, and `session.start` has it.
+#[must_use]
+pub fn recording_key_fingerprint(key: &str) -> Digest {
+    let mut h = Hasher::default();
+    h.update(key.as_bytes());
+    h.finish()
 }
 
 /// Why `config.toml` could not be read: the file and what is wrong.

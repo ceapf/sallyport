@@ -8,6 +8,7 @@ pub mod egress;
 pub mod hf;
 pub mod llm;
 pub mod oplog;
+pub mod recording;
 pub mod rpc;
 pub mod sandbox;
 pub mod session;

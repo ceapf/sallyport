@@ -333,6 +333,8 @@ fn fx_of(
         hub: Arc::clone(&hub),
         sessions_dir: Arc::new(sessions_dir),
         env: Arc::new(env()),
+        // No file: no key for recordings.
+        config: Arc::new("/nonexistent/config.toml".into()),
         secrets: Arc::new(secrets),
         crash: crate::daemon::crash::CrashReporter::channel().0,
         library: Arc::new(std::sync::Mutex::new(library)),

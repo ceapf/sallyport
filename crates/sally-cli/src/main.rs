@@ -455,6 +455,7 @@ fn run_agent(
                 store: &store,
                 config: &config,
             },
+            keys: &recording::program::Program::beside_sally,
             terminal,
             sizes: sizes(),
         };

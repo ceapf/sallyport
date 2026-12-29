@@ -27,6 +27,7 @@ use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::sync::{Semaphore, watch};
+use zeroize::Zeroizing;
 
 use super::agent::{WRITE_TIMEOUT, error_object, failure, line, success};
 use super::control_chat::{Chat, ChatEvent};
@@ -73,6 +74,10 @@ pub struct ControlParts<S> {
     pub sessions_dir: Arc<OwnedFd>,
     /// The host facts a manifest is validated against, read once at start.
     pub env: Arc<HostEnv>,
+    /// `config.toml`. Read again for a create that is to be recorded, for the owner's public key
+    /// alone, so that a key made since `sallyd`'s start counts; everything else of it stays as it
+    /// was at the start.
+    pub config: Arc<PathBuf>,
     /// The secrets store file: the names a manifest may grant are read from it afresh for each
     /// validation (`StoreNames`), and the Hub's token for each pull that asks for it, so a
     /// `sally secrets set|rm` counts from the next `sessions.create` or `models.pull` on.
@@ -246,7 +251,7 @@ impl<S: SessionSet> Control<S> {
                 }
             };
             let reply = match frame {
-                Ok(Frame::Line(l)) => match self.handle(&l, conn, &mut reader).await {
+                Ok(Frame::Line(l)) => match self.handle(l.into(), conn, &mut reader).await {
                     Some(reply) => reply,
                     None => break,
                 },
@@ -274,14 +279,17 @@ impl<S: SessionSet> Control<S> {
 
     /// The reply to one frame (empty for none); `None` closes the connection. `reader` is the
     /// connection's, only watched while a create or a drive step (for its end) or a pull (for
-    /// anything) runs.
+    /// anything) runs. A create's frame may hold the key of a recording: it is wiped once it is
+    /// read, before anything is waited for.
     async fn handle<R: AsyncBufRead + Unpin>(
         &self,
-        frame: &[u8],
+        frame: Zeroizing<Vec<u8>>,
         conn: &mut Conn,
         reader: &mut R,
     ) -> Option<Vec<u8>> {
-        let (id, method, params) = match message::parse(frame) {
+        let parsed = message::parse(&frame);
+        drop(frame);
+        let (id, method, params) = match parsed {
             Err(r) => {
                 let reply = failure(
                     r.id.as_ref(),

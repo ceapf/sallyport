@@ -12,6 +12,7 @@ use std::sync::atomic::Ordering;
 
 use hyper::body::Bytes;
 use sally_core::audit::{Actor, Detail, NewEntry};
+use sally_core::recording::End;
 use sally_proto::method;
 use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
@@ -21,6 +22,7 @@ use super::reply;
 use super::server::{BACKEND_ERROR, Backend, BackendError, Llm, MAX_RESPONSE, Reply, StreamItem};
 use crate::approvals::Client;
 use crate::approvals::queue::who;
+use crate::recording::Recorded;
 use crate::rpc::listen::until_true;
 use crate::rpc::record::{CONTENT_MAC, Recorder};
 use crate::tools::ops::Op;
@@ -41,6 +43,8 @@ pub(crate) struct Door {
     op: Option<Arc<Op>>,
     /// What the backend leaves out of the reply, for the door of one chat.
     left_out: Option<LeftOut>,
+    /// The frames that have that chat in the session's recording.
+    recorded: Option<Recorded>,
 }
 
 impl Door {
@@ -52,6 +56,7 @@ impl Door {
             host: None,
             op: None,
             left_out: None,
+            recorded: None,
         }
     }
 
@@ -64,6 +69,7 @@ impl Door {
             host: Some(client),
             op: None,
             left_out: None,
+            recorded: None,
         }
     }
 
@@ -75,10 +81,12 @@ impl Door {
         }
     }
 
-    /// This door for `chat` alone: its `llm.response` says how much reasoning its reply lost.
+    /// This door for `chat` alone: its `llm.response` says how much reasoning its reply lost, and
+    /// which frames of the session's recording have it.
     pub(super) fn of(&self, chat: &Chat) -> Self {
         Self {
             left_out: Some(chat.left_out.clone()),
+            recorded: Some(chat.recorded.clone()),
             ..self.clone()
         }
     }
@@ -132,6 +140,10 @@ impl Door {
         if let (Some(bytes), Some(o)) = (self.reasoning_bytes(), summary.as_object_mut()) {
             o.insert("reasoning_bytes".into(), Value::from(bytes));
         }
+        let recorded = self.recorded.as_ref().and_then(Recorded::told);
+        if let (Some(frames), Some(o)) = (recorded, summary.as_object_mut()) {
+            o.insert("recorded".into(), frames);
+        }
         self.record
             .entry(Actor::Sallyd, "llm.response", None)
             .args(self.marked(summary))
@@ -160,16 +172,38 @@ impl<B: Backend> Llm<B> {
     /// Asks the backend, whose work is dropped when the server stops first, or once `gone`
     /// resolves: nobody waits for the answer any more. A server that is stopped already asks
     /// nothing: the stop did not wait for a chat that only waited for its entry.
+    ///
+    /// A recorded chat whose work is dropped is answered here once its end is recorded, so that its
+    /// entry names that frame: the stop waits for it as for an entry of its own, and no longer.
     pub(super) async fn ask(&self, chat: Chat, gone: impl Future<Output = ()>) -> Asked {
         let stopped = *self.stop.borrow();
-        tokio::select! {
+        let recorded = chat.recorded.clone();
+        // Said before the work is dropped, which the drop alone does not tell.
+        let gone = async {
+            gone.await;
+            recorded.cut_by(End::PeerGone);
+        };
+        let stop = async {
+            until_true(self.stop.subscribe()).await;
+            recorded.cut_by(End::Stopped);
+        };
+        let asked = tokio::select! {
             biased;
             () = gone => Asked::Gone,
             () = std::future::ready(()), if stopped => Asked::Stopped,
             // Before the stop: a chat that waited has the backend's word on a loss by then.
-            answer = self.backend.complete(chat) => Asked::Answered(answer),
-            () = until_true(self.stop.subscribe()) => Asked::Stopped,
+            answer = self.backend.complete(chat) => return Asked::Answered(answer),
+            () = stop => Asked::Stopped,
+        };
+        tokio::select! {
+            biased;
+            () = recorded.settled() => {}
+            () = async {
+                until_true(self.stop.subscribe()).await;
+                let _ = self.door.record().within(recorded.settled()).await;
+            } => {}
         }
+        asked
     }
 
     /// Resolves once the server is stopped, with what a stream it cuts then says.
