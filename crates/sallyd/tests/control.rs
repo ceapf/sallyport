@@ -14,7 +14,7 @@ use sallyd::daemon::bundled::EngineImage;
 use sallyd::rpc::control::{Control, ControlParts};
 use sallyd::rpc::listen::Peer;
 use sallyd::rpc::record::Recorder;
-use sallyd::sandbox::{AuditSink, open_sessions};
+use sallyd::sandbox::{AuditSink, ImageRef, open_sessions};
 use sallyd::session::{AGENT_SOCK, Registry};
 use serde_json::{Value, json};
 use tokio::io::{
@@ -43,11 +43,13 @@ fn cx() -> Cx {
 /// [`cx`] whose sessions' models run in `engine`; `prepare` is given `sallyd`'s data directory
 /// before the library in it is opened.
 fn cx_with(engine: Option<EngineImage>, prepare: impl FnOnce(&Path)) -> Cx {
-    cx_logging(|x| x.events.clone(), engine, prepare)
+    cx_logging(test_image(), |x| x.events.clone(), engine, prepare)
 }
 
-/// [`cx_with`] whose sessions' entries go to what `log` makes of the fixture.
+/// [`cx_with`] whose workspaces run `image`, and whose sessions' entries go to what `log` makes of
+/// the fixture.
 fn cx_logging(
+    image: ImageRef,
     log: impl FnOnce(&Lx) -> Arc<dyn AuditSink>,
     engine: Option<EngineImage>,
     prepare: impl FnOnce(&Path),
@@ -59,7 +61,7 @@ fn cx_logging(
     let oplog = sallyd::oplog::Oplog::new(log.clone());
     let reg = x.registry_hub(
         Arc::clone(&audit),
-        Some(test_image()),
+        Some(image),
         oplog.clone(),
         Arc::clone(&hub),
     );

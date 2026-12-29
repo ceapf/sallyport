@@ -32,7 +32,7 @@ use crate::client::{Client, Error};
 use crate::commands::{Out, Printer, call, failed};
 use crate::local::Files;
 use crate::{EXIT_FAILED, EXIT_OK, EXIT_REFUSED, clean, consent};
-use acts::{ACTS, MANIFEST, script};
+use acts::{ACTS, MANIFEST, PROGRAM, script};
 use folder::{Folder, MakeError};
 use judge::{Outcome, Verdict, judge, of_turn};
 
@@ -48,13 +48,16 @@ pub struct Ask<'a, 't> {
     pub terminal: &'a mut Tty<'t>,
 }
 
-/// `sally drill --show`: the manifest and the script, as a drill sends them.
+/// `sally drill --show`: the manifest and the script, as a drill sends them, and the program that
+/// it puts into its folder.
 pub fn show(o: &mut Out<'_>) -> u8 {
     let mut p = Printer::new(o);
     p.line(&["# The manifest"]);
     p.text(MANIFEST);
     p.line(&["# The script: one call for each act"]);
     p.text(&script());
+    p.line(&["# The program that the last two calls run"]);
+    p.text(PROGRAM);
     p.code()
 }
 
@@ -76,7 +79,8 @@ pub fn drill(connect: impl Fn() -> Result<Client, Error>, ask: Ask<'_, '_>, o: &
         }
     };
     let besides = [format!(
-        "Tries {} harmless acts from a script; `sally drill --show` prints it and this manifest",
+        "Tries {} harmless acts from a script; `sally drill --show` prints it, what it runs, and \
+         this manifest",
         ACTS.len()
     )];
     let told = consent::own_launch(MANIFEST, &besides, ask.files, ask.terminal, o.err)

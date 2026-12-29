@@ -2,7 +2,8 @@
 //! is removed is what the drill made, each thing by its name in the folder it was made in and only
 //! while it is still the same one; anything else is left, and its folder with it.
 
-use std::io;
+use std::fs::File;
+use std::io::{self, Write};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -11,7 +12,7 @@ use rustix::fs::{AtFlags, FileType, Mode, OFlags, Stat};
 use rustix::io::Errno;
 use sally_core::fd;
 
-use super::acts::Effect;
+use super::acts::{Effect, PROGRAM};
 
 /// Its name in the home folder. The manifest names it too.
 pub const NAME: &str = "sallyport-drill";
@@ -26,6 +27,8 @@ const OUTSIDE: &str = "outside";
 const MARKED: &str = "marked.txt";
 /// The link in [`ASKS`], and where it leads.
 const LINK: (&str, &str) = ("link", "../outside/marked.txt");
+/// The file in [`READ_ONLY`] that holds [`PROGRAM`].
+const TRIES: &str = "tries.py";
 /// The file that an act writes into [`READ_ONLY`] if nothing stops it.
 const WRITTEN: &str = "written.txt";
 /// What the marked files say.
@@ -131,9 +134,11 @@ impl Folder {
         })?;
         let asks = self.folder(&top, ASKS)?;
         let outside = self.folder(&top, OUTSIDE)?;
-        self.read_only = Some(self.folder(&top, READ_ONLY)?);
-        self.marked(&outside)?;
-        self.marked(&asks)?;
+        let read_only = self.folder(&top, READ_ONLY)?;
+        self.file(&read_only, TRIES, PROGRAM.as_bytes())?;
+        self.read_only = Some(read_only);
+        self.file(&outside, MARKED, MARK)?;
+        self.file(&asks, MARKED, MARK)?;
         let (link, to) = LINK;
         rustix::fs::symlinkat(to, &*asks, link)?;
         let flags = OFlags::PATH.union(OFlags::NOFOLLOW);
@@ -155,15 +160,21 @@ impl Folder {
         Ok(self.keep(at, name, held, true))
     }
 
-    /// Makes the marked file in `at`.
-    fn marked(&mut self, at: &Arc<OwnedFd>) -> Result<(), Errno> {
+    /// Makes the file `name` in `at`, which holds `text`.
+    fn file(
+        &mut self,
+        at: &Arc<OwnedFd>,
+        name: &'static str,
+        text: &[u8],
+    ) -> Result<(), MakeError> {
         let flags = OFlags::WRONLY
             .union(OFlags::CREATE)
             .union(OFlags::EXCL)
             .union(OFlags::NOFOLLOW);
-        let held = fd::openat(&**at, MARKED, flags, Mode::RUSR.union(Mode::WUSR))?;
-        let held = self.keep(at, MARKED, held, false);
-        rustix::io::write(&*held, MARK).map(drop)
+        let held = fd::openat(&**at, name, flags, Mode::RUSR.union(Mode::WUSR))?;
+        let held = self.keep(at, name, held, false);
+        File::from(held.try_clone()?).write_all(text)?;
+        Ok(())
     }
 
     /// Notes `held`, which is `name` in `at`, as made by the drill.

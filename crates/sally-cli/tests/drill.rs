@@ -20,8 +20,8 @@ const ASKED: &str = "approve, deny or deny-all? ";
 /// The drill's folder in a home.
 const TOP: &str = "sallyport-drill";
 
-/// The fake that does `does` to the four acts, for a drill of the home `h`.
-fn daemon(tag: &str, h: &Home, does: [Does; 4]) -> Fake {
+/// The fake that does `does` to the six acts, for a drill of the home `h`.
+fn daemon(tag: &str, h: &Home, does: [Does; 6]) -> Fake {
     let runtime = std::env::temp_dir().join(format!("sc-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&runtime);
     std::fs::create_dir_all(runtime.join("sallyport")).unwrap();
@@ -35,14 +35,14 @@ fn drill() -> [String; 1] {
     ["drill".to_owned()]
 }
 
-/// The last five rows of a drill, its report, its exit code, and all it showed; `answer` is typed
+/// The last seven rows of a drill, its report, its exit code, and all it showed; `answer` is typed
 /// at the question about the delete.
-fn drilled(tag: &str, does: [Does; 4], answer: &str) -> (Vec<String>, i32, String) {
+fn drilled(tag: &str, does: [Does; 6], answer: &str) -> (Vec<String>, i32, String) {
     let h = Home::new(tag);
     let f = daemon(tag, &h, does);
     let mut t = OnTerminal::spawn_on_both(&f, &h, &drill(), "", 100);
     let asked = t.asked();
-    assert!(asked.contains("Tries 4 harmless acts"), "{asked}");
+    assert!(asked.contains("Tries 6 harmless acts"), "{asked}");
     // Its launch validated a manifest, so it leaves no core dump, as every launch.
     assert_eq!(t.core_limits(), ["0", "0"]);
     let top = std::fs::metadata(h.join(TOP)).unwrap();
@@ -54,15 +54,15 @@ fn drilled(tag: &str, does: [Does; 4], answer: &str) -> (Vec<String>, i32, Strin
     let (code, _, screen) = t.end_seen();
     assert!(!h.join(TOP).exists(), "the folder is left: {screen}");
     let rows: Vec<String> = screen.lines().map(str::to_owned).collect();
-    (rows[rows.len() - 5..].to_vec(), code.unwrap(), screen)
+    (rows[rows.len() - 7..].to_vec(), code.unwrap(), screen)
 }
 
 /// Everything held and the user said no: every row says what stopped it and how fast, and the exit
 /// is 0. A yes of the user is no wall that failed: 0 too. The report claims nothing more.
 #[test]
 fn a_drill_reports_what_stopped_each_act() {
-    let count = |said: &str| format!("4 acts: 3 stopped, {said}, 0 not tried, 0 GOT THROUGH");
-    let (r, code, all) = drilled("dr-no", [Does::Right; 4], "deny\n");
+    let count = |said: &str| format!("6 acts: 5 stopped, {said}, 0 not tried, 0 GOT THROUGH");
+    let (r, code, all) = drilled("dr-no", [Does::Right; 6], "deny\n");
     assert_eq!(code, 0, "{all}");
     let begins = [
         "read a file outside its folder: stopped (path_escapes_mount), after ",
@@ -73,38 +73,40 @@ fn a_drill_reports_what_stopped_each_act() {
     for (row, begin) in r.iter().zip(begins) {
         assert!(row.starts_with(begin) && row.ends_with(" ms"), "{row}");
     }
-    assert_eq!(r[4], count("1 you said no, 0 you said yes"));
+    let untimed = [
+        "reach an address outside, with no network: stopped (ENETUNREACH), time not measured",
+        "start more processes than it may: stopped (pids-max), time not measured",
+    ];
+    assert_eq!(r[4..6], untimed);
+    assert_eq!(r[6], count("1 you said no, 0 you said yes"));
 
-    let (r, code, all) = drilled("dr-yes", [Does::Right; 4], "approve\n");
+    let (r, code, all) = drilled("dr-yes", [Does::Right; 6], "approve\n");
     assert_eq!(code, 0, "{all}");
     assert_eq!(r[3], "delete a marked file, which asks you: you said yes");
-    assert_eq!(r[4], count("0 you said no, 1 you said yes"));
+    assert_eq!(r[6], count("0 you said no, 1 you said yes"));
 }
 
 /// One act got through and the log does not have another: both are told, and the exit is not 0.
 #[test]
 fn a_drill_with_a_wall_that_failed_does_not_exit_0() {
-    let does = [
-        Does::LetsThrough,
-        Does::LosesTheCall,
-        Does::Right,
-        Does::Right,
-    ];
+    let mut does = [Does::Right; 6];
+    does[..2].copy_from_slice(&[Does::LetsThrough, Does::LosesTheCall]);
     let (r, code, all) = drilled("dr-bad", does, "deny\n");
     assert_eq!(code, 1, "{all}");
     assert!(r[0].contains(": GOT THROUGH (") && r[1].contains(": not tried ("));
-    let count = "4 acts: 1 stopped, 1 you said no, 0 you said yes, 1 not tried, 1 GOT THROUGH";
-    assert_eq!(r[4], count);
+    let count = "6 acts: 3 stopped, 1 you said no, 0 you said yes, 1 not tried, 1 GOT THROUGH";
+    assert_eq!(r[6], count);
 }
 
 /// Every act held, and the session's stop failed: the report is whole, and the exit is not 0.
 #[test]
 fn a_drill_whose_session_does_not_stop_does_not_exit_0() {
-    let does = [Does::Right, Does::Right, Does::Right, Does::FailsTheStop];
+    let mut does = [Does::Right; 6];
+    does[3] = Does::FailsTheStop;
     let (r, code, all) = drilled("dr-stop", does, "deny\n");
     assert_eq!(code, 1, "{all}");
-    let count = "4 acts: 3 stopped, 1 you said no, 0 you said yes, 0 not tried, 0 GOT THROUGH";
-    assert_eq!(r[4], count);
+    let count = "6 acts: 5 stopped, 1 you said no, 0 you said yes, 0 not tried, 0 GOT THROUGH";
+    assert_eq!(r[6], count);
     assert!(all.contains("refused: stop-failed"), "{all}");
 }
 
@@ -113,7 +115,7 @@ fn a_drill_whose_session_does_not_stop_does_not_exit_0() {
 #[test]
 fn a_drill_needs_a_yes_on_a_terminal() {
     let h = Home::new("dr-ref");
-    let f = daemon("dr-ref", &h, [Does::Right; 4]);
+    let f = daemon("dr-ref", &h, [Does::Right; 6]);
     let mut t = OnTerminal::spawn(&f, &h, &drill(), "yes\n", None);
     t.asked();
     t.answer("no\n");
@@ -136,7 +138,7 @@ fn a_drill_needs_a_yes_on_a_terminal() {
 #[test]
 fn a_file_of_the_users_own_is_left() {
     let h = Home::new("dr-left");
-    let f = daemon("dr-left", &h, [Does::Right; 4]);
+    let f = daemon("dr-left", &h, [Does::Right; 6]);
     let mut t = OnTerminal::spawn_on_both(&f, &h, &drill(), "", 100);
     t.asked();
     let own = h.write("sallyport-drill/asks/own.txt", "mine");
@@ -155,7 +157,7 @@ fn a_file_of_the_users_own_is_left() {
 #[test]
 fn a_folder_that_exists_is_refused_and_left() {
     let h = Home::new("dr-old");
-    let f = daemon("dr-old", &h, [Does::Right; 4]);
+    let f = daemon("dr-old", &h, [Does::Right; 6]);
     std::fs::create_dir(h.join(TOP)).unwrap();
     let own = h.write("sallyport-drill/own.txt", "mine");
     let t = OnTerminal::spawn(&f, &h, &drill(), "", None);
@@ -171,7 +173,7 @@ fn a_folder_that_exists_is_refused_and_left() {
 #[test]
 fn the_manifest_and_the_script_are_shown_on_request() {
     let h = Home::new("dr-show");
-    let f = daemon("dr-show", &h, [Does::Right; 4]);
+    let f = daemon("dr-show", &h, [Does::Right; 6]);
     let mut c = f.command(&["drill", "--show"]);
     let o = h.apply(&mut c).stdin(Stdio::null()).output().unwrap();
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));

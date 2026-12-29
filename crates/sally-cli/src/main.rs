@@ -113,7 +113,7 @@ enum Cmd {
     /// from the audit log and from a look at the folder. Exit 0 means that no act got through, none
     /// was left untried and nothing else went wrong; it means nothing more.
     Drill {
-        /// Print the manifest and the script, and do nothing else.
+        /// Print the manifest, the script and the program that it runs, and do nothing else.
         #[arg(long)]
         show: bool,
     },

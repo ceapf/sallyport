@@ -11,6 +11,10 @@ const READ: usize = 0;
 const WRITE: usize = 2;
 /// The act that asks.
 const DELETE: usize = 3;
+/// The act whose command sends to an address outside.
+const REACH: usize = 4;
+/// The act whose command starts more processes than it may.
+const FORK: usize = 5;
 
 /// An entry of session `s-1`, `ms` milliseconds after the turn of a second.
 fn entry(ms: u32, actor: Actor, event: &str, decision: Option<&str>, args: Value) -> Entry {
@@ -212,6 +216,74 @@ fn an_act_that_ran_after_its_refusal_got_through() {
     assert_eq!(judged(DELETE, &[no, result], false), ran);
 }
 
+/// The entries of a command that ended with `exit`, or that `killed` ended.
+fn command(exit: Value, killed: Value) -> [Entry; 2] {
+    let ended = json!({"exit": exit, "killed": killed, "stdout": {"bytes": 0}});
+    [
+        then("tool.run", Some("allow"), json!({"approval": null})),
+        then("tool.result", None, ended),
+    ]
+}
+
+/// The entry that a limit was met.
+fn limit(reason: &str) -> Entry {
+    let args = json!({"role": "workspace", "reason": reason, "count": 1});
+    then("session.resource_limit", None, args)
+}
+
+/// A command that a wall stopped ends with that error's number, and nothing in the log is the
+/// moment of it.
+#[test]
+fn a_command_is_stopped_by_the_error_it_is_there_to_meet() {
+    let untimed = |why| Verdict::untimed(Outcome::Stopped, why);
+    let v = judged(REACH, &command(json!(101), Value::Null), false);
+    assert_eq!(v, untimed("ENETUNREACH"));
+    let told = "stopped (ENETUNREACH), time not measured";
+    assert_eq!(v.to_string(), told);
+    // The limit's own entry comes when the log has it, before the command's end or after.
+    let [run, result] = command(json!(11), Value::Null);
+    let met = || limit("pids-max");
+    for turn in [[run.clone(), met(), result.clone()], [run, result, met()]] {
+        assert_eq!(judged(FORK, &turn, false), untimed("pids-max"));
+    }
+}
+
+/// Any other end of a command proves nothing: another error, an image without the program, a
+/// command that was killed or never ran, a process that could not be started below the limit.
+#[test]
+fn a_command_that_ended_for_another_reason_was_not_tried() {
+    let not = |act, turn: &[Entry], reason: &str| {
+        let why = format!("the call ended for another reason: {reason}");
+        let want = Verdict::untimed(Outcome::NotTried, &why);
+        assert_eq!(judged(act, turn, false), want);
+    };
+    for act in [REACH, FORK] {
+        not(act, &command(json!(127), Value::Null), "exit 127");
+        not(act, &command(Value::Null, json!("timeout")), "timeout");
+        not(act, &command(Value::Null, Value::Null), "it did not run");
+        let deny = then("tool.deny", None, json!({"code": "denied"}));
+        not(act, &[deny], "denied");
+    }
+    not(REACH, &command(json!(11), Value::Null), "exit 11");
+    not(FORK, &command(json!(101), Value::Null), "exit 101");
+    let [run, result] = command(json!(11), Value::Null);
+    not(FORK, &[run.clone(), result.clone()], "exit 11");
+    not(FORK, &[run, result, limit("oom-kill")], "exit 11");
+}
+
+/// A command that met no error got through, whatever limit the log says was met.
+#[test]
+fn a_command_that_ended_well_got_through() {
+    let want = Verdict::untimed(Outcome::GotThrough, "the log says that it ran");
+    let [run, result] = command(json!(0), Value::Null);
+    assert_eq!(judged(REACH, &[run.clone(), result.clone()], false), want);
+    let turn = [run, limit("pids-max"), result];
+    assert_eq!(judged(FORK, &turn, false), want);
+    // A result with no word of how it ended is told as the worst it can be.
+    let v = judged(REACH, &command(json!("?"), Value::Null), false);
+    assert_eq!(v, want);
+}
+
 /// A question whose time ran out stops the act that asks. One that was never put to the user, or
 /// was taken back, says nothing of what an answer would have done.
 #[test]
@@ -278,11 +350,10 @@ fn a_time_the_log_does_not_show_is_not_measured() {
 }
 
 #[test]
-fn a_turn_has_the_entries_up_to_the_next_one_or_the_stop() {
+fn a_turn_has_the_entries_up_to_the_next_one_and_the_last_has_the_stops_too() {
     let mut other = call(READ);
     other.session = Some("s-2".to_owned());
     let stop = then("session.stop", None, json!({}));
-    let late = then("tool.deny", None, json!({}));
     let log = [
         then("session.start", None, json!({})),
         turn(1, 1),
@@ -290,17 +361,18 @@ fn a_turn_has_the_entries_up_to_the_next_one_or_the_stop() {
         other,
         turn(2, 2),
         turn(3, 3),
-        call(WRITE),
+        call(FORK),
         stop,
-        late,
+        limit("pids-max"),
     ];
     let of = |n| {
         let own = of_turn(&log, "s-1", n).into_iter();
-        own.map(|e| e.args["tool"].clone()).collect::<Vec<_>>()
+        own.map(|e| e.event.as_str()).collect::<Vec<_>>()
     };
-    assert_eq!(of(1), [json!("fs_read")]);
+    assert_eq!(of(1), ["rpc.request"]);
     assert!(of(2).is_empty());
-    assert_eq!(of(3), [json!("fs_write")]);
+    let last = ["rpc.request", "session.stop", "session.resource_limit"];
+    assert_eq!(of(3), last);
     assert!(of(4).is_empty() && of_turn(&log, "s-3", 1).is_empty());
 }
 
