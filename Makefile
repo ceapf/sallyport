@@ -2,7 +2,7 @@
 CARGO ?= cargo --locked
 MUSL  := x86_64-unknown-linux-musl
 
-.PHONY: lint fmt clippy fuzz-check deny forbid-unsafe test test-scripts test-harness nextest nextest-rest coverage mutants mutants-wide-core mutants-wide-sallyd mutants-wide-shim mutants-wide-cli mutants-wide-keys mutants-paths zizmor shim shim-check images images-install fuzz fuzz-part fuzz-joined redteam redteam-lists redteam-part redteam-joined engine-rows engine-rows-lint loaded-repeat redteam-gpu e2e-gpu doctor
+.PHONY: lint fmt clippy fuzz-check deny forbid-unsafe test test-scripts test-harness nextest nextest-rest coverage mutants mutants-wide-core mutants-wide-sallyd mutants-wide-shim mutants-wide-cli mutants-wide-keys mutants-paths zizmor shim shim-check images images-gpu images-install fuzz fuzz-part fuzz-joined redteam redteam-lists redteam-part redteam-joined engine-rows engine-rows-lint loaded-repeat redteam-gpu e2e-gpu doctor
 
 lint: fmt clippy engine-rows-lint fuzz-check forbid-unsafe deny mutants-paths
 
@@ -90,6 +90,7 @@ test-scripts:
 	bash tests/scripts/image_card_fetch_test.sh
 	bash tests/scripts/image_card_engine_test.sh
 	bash tests/scripts/image_card_image_test.sh
+	bash tests/scripts/image_card_command_test.sh
 	bash tests/scripts/image_job_rows_test.sh
 	bash tests/scripts/suite_names_test.sh
 
@@ -356,6 +357,14 @@ shim:
 images: shim
 	$(CARGO) build -q -p sallyd --example build_podman
 	bash images/build.sh all
+
+# What `images` builds and the engine image for the graphics card besides (images/card.sh), with one
+# lock at the end that names all four. It downloads 1 GB more, under NVIDIA's licence, and CI does
+# not run it: whoever moves the compiler's pin or the engine's runs it. No launch uses that image,
+# and an image built here is not to be passed on.
+images-gpu: shim
+	$(CARGO) build -q -p sallyd --example build_podman
+	bash images/build.sh gpu
 
 # Copies target/images/images.lock, re-checked, into sallyd's state directory (the data home's
 # sallyport/, which must already exist: start sallyd once), 0600, by rename. sallyd reads it at

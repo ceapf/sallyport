@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# images/build.sh [all|fetch|build|install]: the image build behind `make images` (all) and
-# `make images-install` (install). Run as a script, or sourced for its functions (the tests); every
+# images/build.sh [all|fetch|build|gpu|gpu-build|install]: the image build behind `make images`
+# (all), `make images-gpu` (gpu) and `make images-install` (install). Run as a script, or sourced for its functions (the tests); every
 # seam is a function argument that main wires once, never a variable read from the environment
 # (env_state_dir, which main calls, is its one read of XDG_DATA_HOME and HOME). The tools the
 # script runs itself (sha256sum, tar, stat, cp, mv, the context check's find, ...) are found on
@@ -1029,10 +1029,13 @@ install_lock() (
     "at its next start"
 )
 
-# main [all|fetch|build|install]: the checkout's paths, wired once.
+# main [all|fetch|build|gpu|gpu-build|install]: the checkout's paths, wired once. `gpu` is `all` with
+# the graphics card's engine image besides (images/card.sh), and `gpu-build` the same without the
+# fetch.
 main() {
   set -euo pipefail
-  local root out helper_bin pstate shim h state inputs
+  local root out helper_bin pstate shim h state inputs word="${1:-all}"
+  local images=(workspace harness inference)
   root="$(cd "$IMAGES_SRC/.." && pwd)"
   out="$root/target/images"
   helper_bin="$root/target/debug/examples/build_podman"
@@ -1041,14 +1044,18 @@ main() {
   h="$out/helper"
   state="$(env_state_dir)"
   inputs="$state/$INPUTS_DIR"
-  case "${1:-all}" in
+  case "$word" in
     install)
       install_lock "$out/images.lock" "$state"
       return
       ;;
     fetch | build | all) ;;
+    gpu | gpu-build)
+      images+=(inference-gpu)
+      card_room "$CARD_ROOM_BYTES" "$root" "$state" || exit 1
+      ;;
     *)
-      echo "usage: build.sh [all|fetch|build|install]" >&2
+      echo "usage: build.sh [all|fetch|build|gpu|gpu-build|install]" >&2
       exit 2
       ;;
   esac
@@ -1061,15 +1068,29 @@ main() {
   printf '#!/usr/bin/env bash\nexec %q %q "$@"\n' "$helper_bin" "$pstate" >"$h.tmp"
   chmod 755 "$h.tmp"
   mv -f -T -- "$h.tmp" "$h"
-  if [[ "${1:-all}" != build ]]; then
-    fetch_inputs "$IMAGES_SRC/pins" "$out" "$state" "$h" "$FETCH_CURL" "$FETCH_MAX_BYTES" \
-      "$FETCH_TIMEOUT"
-  fi
-  if [[ "${1:-all}" != fetch ]]; then
+  # Each step's failure is checked explicitly, as in the functions: a caller's `||` turns off
+  # `set -e` in here.
+  case "$word" in
+    fetch | all)
+      fetch_inputs "$IMAGES_SRC/pins" "$out" "$state" "$h" "$FETCH_CURL" "$FETCH_MAX_BYTES" \
+        "$FETCH_TIMEOUT" || exit 1
+      ;;
+    gpu)
+      fetch_card "$IMAGES_SRC/pins" "$out" "$state" "$h" "$FETCH_CURL" "$FETCH_MAX_BYTES" \
+        "$FETCH_TIMEOUT" || exit 1
+      ;;
+  esac
+  [[ "$word" != fetch ]] || return 0
+  build_engine "$IMAGES_SRC/pins" "$IMAGES_SRC" "$out" "$inputs" "$h" "$pstate/mounts.conf" \
+    "$root/crates/sally-core/src/model/mod.rs" 'localhost/sallyport-{}' '' || exit 1
+  if [[ "$word" == gpu* ]]; then
     build_engine "$IMAGES_SRC/pins" "$IMAGES_SRC" "$out" "$inputs" "$h" "$pstate/mounts.conf" \
-      "$root/crates/sally-core/src/model/mod.rs" 'localhost/sallyport-{}' ''
-    build_images "$IMAGES_SRC/pins" "$IMAGES_SRC" "$out" "$inputs" "$h" \
-      "$pstate/mounts.conf" "$shim" 'localhost/sallyport-{}' '' workspace harness inference
+      "$root/crates/sally-core/src/model/mod.rs" 'localhost/sallyport-{}' '' engine-gpu || exit 1
+  fi
+  build_images "$IMAGES_SRC/pins" "$IMAGES_SRC" "$out" "$inputs" "$h" "$pstate/mounts.conf" \
+    "$shim" 'localhost/sallyport-{}' '' "${images[@]}" || exit 1
+  if [[ "$word" != gpu* ]]; then
+    echo "images: the lock has no engine image for a graphics card; make images-gpu builds one"
   fi
 }
 

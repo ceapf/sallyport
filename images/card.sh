@@ -23,6 +23,26 @@ CARD_FILE_MAX_BYTES=536870912
 CARD_LABEL=sallyport.engine-kind
 CARD_KIND=card
 
+# What a build of the card's image needs free, in bytes: the archives, their copy in the build's
+# context, the compile image and the finished one.
+CARD_ROOM_BYTES=21474836480
+
+# card_room <bytes> <dir>...: each folder's filesystem has that much free, else one line that names
+# the first that has not. The image store lies beside sallyd's state directory.
+card_room() {
+  local need="$1" dir free
+  shift
+  for dir in "$@"; do
+    free="$(df --output=avail -B1 -- "$dir" | tail -n 1)" || return 1
+    free="${free//[[:space:]]/}"
+    if [[ ! "$free" =~ ^[0-9]+$ ]] || ((free < need)); then
+      echo "images: the graphics card's engine image needs $((need >> 30)) GiB free at $dir," \
+        "which has ${free:-an unknown number of} bytes" >&2
+      return 1
+    fi
+  done
+}
+
 # card_libs_at: "name path" lines: where the card's image holds the loader and the libraries: the
 # path that programs name for the loader, and a folder it searches by itself.
 card_libs_at() {
