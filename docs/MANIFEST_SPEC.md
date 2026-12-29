@@ -457,8 +457,8 @@ that refuse to start without a token proceed; the proxy overwrites the header. T
 `FILE`, `PATH`, `DIR`, `CONFIG`, `CREDENTIALS` or `HOME` (a repo could ship a file named after the
 placeholder and have it loaded as credentials); it may not start with `NPM_CONFIG_`, `GIT_` or
 `SSH_`, and may not be a reserved variable (below). Two different secrets may not expose the same
-name. `basic_user` and `format` are refused (without echo) if they contain a known credential
-prefix.
+name. `basic_user` and `format` are refused (without echo) if a word in them starts with a known
+credential prefix (the word rule of McpServer, below).
 
 ### McpServer
 ```yaml
@@ -480,7 +480,8 @@ working directory and is allowed; so are `AUTHOR_NAME` and `KEYBOARD_LAYOUT`. A 
 MCP `command` element, with any word (split at every character but ASCII letters, digits, `_` and
 `-`) starting `ghp_`/`github_pat_`/`glpat-`/`sk-`/`xox`/`AKIA`/`ASIA`/`hf_` … is refused and
 never echoed. The prefixes are short, so an ordinary word that starts with one is refused too;
-the error names the element.
+the error names the element. A token joined to the text before it by a letter, a digit, `_` or `-`
+(`-p<token>`) is not seen: the rule catches a credential pasted by mistake and is no boundary.
 
 **Reserved variables** (MCP `env` and `expose_env`, case-insensitive) change how the workspace
 loads code, finds sockets or verifies TLS, and Sallyport sets the relevant ones itself: prefixes
