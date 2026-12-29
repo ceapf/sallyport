@@ -2932,7 +2932,9 @@ the egress, rpc, llm, approvals and tools modules run in the wide job, `make mut
 **zero-survivor gate**: a surviving mutant in a deny path is an untested control. cargo-mutants
 runs with `TMPDIR` under `target/` because `/tmp` is denylisted. Both jobs run in round-robin
 shards (`MUTANTS_SHARD=k/n`), each sized to finish within about two-thirds of its job's time limit;
-a set that outgrows that gets more shards, and no mutant is dropped. `scripts/nightly-shards.sh`
+a set that outgrows that gets more shards, and no mutant is dropped. `max-parallel` in both keeps the
+whole nightly at 12 runners at most, so that a pull request's checks get theirs while it runs; the
+other shards wait, and all of them take about 12 hours. `scripts/nightly-shards.sh`
 (in `make test-scripts`) fails when a set's matrix rows do not list every shard once, or when a
 job's `make` line runs another target than its rows name. It also fails when such a job could be
 skipped or narrowed: by an `if` other than `always()`, a `needs`, an `exclude` in its matrix, or
