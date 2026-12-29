@@ -203,6 +203,56 @@ fn snapshot_harness_default_and_custom_image() {
     assert!(a.contains(&format!("ghcr.io/x/h@sha256:{D2}")), "{a:?}");
 }
 
+/// What a bundled image must hold, beside the number that stands for it: the commands of the relay
+/// and the harness's two clients, written by hand. The engine's command is not here: an engine
+/// image is held to the engine's commit as well.
+#[test]
+fn the_contract_number_stands_for_these_commands_and_clients() {
+    const CHANGED: &str = "what a bundled image must hold has changed: raise images/contract, \
+                           then write the number and the new words here";
+    let f = Fx::new();
+    let after = |argv: &[String], image: &ImageRef| {
+        let at = argv.iter().position(|a| a == image.as_str()).unwrap();
+        argv[at + 1..].join(" ")
+    };
+    let workspace = |network: &str| {
+        let v = f.load(network);
+        let image = ws_image();
+        let a = workspace_argv(&f.common, &f.paths, &v, &f.scan(&v), Some(&image)).unwrap();
+        after(&a, &image)
+    };
+    let harness = {
+        let image = image("harness", D0);
+        let a = harness_argv(&f.common, &f.paths, &f.load(""), &image, &task()).unwrap();
+        after(&a, &image)
+    };
+    let pins = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../images/pins");
+    let pins = std::fs::read_to_string(pins).unwrap();
+    let client = |key: &str| {
+        let line = pins.lines().find_map(|l| l.strip_prefix(key)).unwrap();
+        let url = line.split(' ').next().unwrap();
+        url.rsplit('/').next().unwrap().to_owned()
+    };
+    let holds = [
+        sally_core::image_contract::IMAGE_CONTRACT.to_string(),
+        workspace(""),
+        workspace(PROXY),
+        harness,
+        client("file wheel-openai "),
+        client("file wheel-mcp "),
+    ];
+    let written = [
+        "2",
+        "/opt/sallyport/sally-shim idle",
+        "/opt/sallyport/sally-shim idle --listen 127.0.0.1:3128=/run/sallyport/net.sock",
+        "/opt/sallyport/sally-shim run --listen 127.0.0.1:8080=/run/sallyport/llm.sock \
+         -- /opt/sallyport/harness",
+        "openai-3.66.0-py3-none-any.whl",
+        "mcp-2.3.0-py3-none-any.whl",
+    ];
+    assert_eq!(holds, written, "{CHANGED}");
+}
+
 /// The engine's memory limit in these tests, and the total memory of their host.
 const ENGINE_MEMORY: u64 = 8 << 30;
 const HOST_MEMORY: u64 = 16 << 30;

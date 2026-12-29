@@ -281,7 +281,8 @@ echo "exit: $?"
 It shows what the manifest grants, the model with its SHA-256 and that of its chat templates, and
 asks for a `yes`. What the harness prints comes on marked rows, as in section 8. Each command that
 the model asks for waits in terminal 2 until you answer it there. The run ends with how the harness
-ended and with what it staged:
+ended and with what it staged. This is an example of the form; a real model may do the task in other
+steps, or not at all:
 
 ```text
 sally: the harness reported that it is done (session <id>)

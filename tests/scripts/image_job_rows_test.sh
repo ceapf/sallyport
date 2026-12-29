@@ -241,10 +241,25 @@ while read -r file; do
   done <<<"$parents"
 done < <(grep -rlE '^ *#\[ignore = "(image job only|needs the built (engine|workspace image))' \
   "$tests" | sort)
-# The drill's test on the built image runs the client's own acts and judges them.
-for file in acts.rs folder.rs judge.rs tries.py; do
-  needed+=("$root/crates/sally-cli/src/drill/$file")
+# The drill's test on the built image runs the client's own drill: its session, acts and judging.
+for file in drill.rs drill/acts.rs drill/folder.rs drill/judge.rs drill/tries.py; do
+  needed+=("$root/crates/sally-cli/src/$file")
 done
+# And the file of each test binary the job names whole, by its plain name only: another form would
+# name a file that is not looked for here.
+named="$(grep -oE 'binary(_id)?\([^)]*\)?' "$wf" | sort -u)" || true
+if [ -z "$named" ]; then
+  echo "FAIL: images.yml names no test binary" >&2
+  fail=1
+fi
+while read -r b; do
+  if [[ "$b" =~ ^binary\(([A-Za-z0-9_-]+)\)$ ]]; then
+    needed+=("$tests/${BASH_REMATCH[1]}.rs")
+  elif [ -n "$b" ]; then
+    echo "FAIL: images.yml names a test binary as $b, not as binary(<name>)" >&2
+    fail=1
+  fi
+done <<<"$named"
 while read -r file; do
   n="$(grep -cFx -- "      - \"${file#"$root/"}\"" "$wf")" || true
   if [ "$n" -ne 2 ]; then
