@@ -11,6 +11,7 @@ mod audit_log;
 pub(crate) mod audit_place;
 mod binaries;
 pub mod budget;
+pub mod card;
 mod cgroup;
 mod changes;
 mod check;

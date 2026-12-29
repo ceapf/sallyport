@@ -1457,6 +1457,9 @@ By listing only; no program of the card was run (2026-12-29, WSL2, kernel 6.18).
   by this table. What they load by themselves while running is not in it.
 - `/usr/lib/wsl/drivers` is a 9p mount, `ro,nosuid,nodev`. `/usr/lib/wsl/lib` is an overlay,
   `rw,nosuid,nodev`, with an upper folder of its own.
+- The folders above the files are root's: `/`, `/usr`, `/usr/lib`, `/usr/lib/wsl` and
+  `/usr/lib/wsl/lib` of mode 755, `/usr/lib/wsl/drivers` and every folder in it 555. It has 969
+  entries, 848 of them folders and none a link, and a user can look into each of them.
 - `/dev/dxg` is a character device, 10:258, root's, mode 666.
 - What answers a call to `/dev/dxg`, by reading the public source of the kernel
   (microsoft/WSL2-Linux-Kernel, the tag of the kernel in use, `include/uapi/misc/d3dkmthk.h` and

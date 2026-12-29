@@ -98,7 +98,7 @@ mutant that only they would catch is reported as missed. A new file that fits th
   `sandbox/{argv,audit_log,audit_place,check,types,profiles,overlap,scan,images,
   changes,cgroup,dirs,podman,binaries,disk,stage,ending,budget,orphans,mount_probe,entries,storage,
   hermetic,unload,harness_exit,harness_output,harness_report,patience,unwaited,limit,connect,
-  infer_socket,infer_thread,engine,task,threads,floor,floor_threads,freezer,gauge}.rs`,
+  infer_socket,infer_thread,engine,task,threads,floor,floor_threads,freezer,gauge,card}.rs`,
   `sandbox/launch/{error,parts,unconfirmed}.rs`,
   `sandbox/oci/{mod,config,facts,intent,linux,mounts,process,seccomp}.rs`,
   `daemon/{mod,crash,startup,stale,install,bundled,library,unaudited}.rs`,

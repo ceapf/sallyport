@@ -372,6 +372,25 @@ three download options, measured, make no request (`--model-url`, `--hf-repo`, `
 does not stop every one); the seccomp filter, which allows Unix sockets only; and no network.
 The engine is built without TLS, so an `https` download fails.
 
+**What the graphics card would add of the host** (`sandbox/card.rs`; no launch uses it, #116) is one
+device, `/dev/dxg`, and five files of the driver, each by itself and never a folder:
+`libdxcore.so` and `libcuda.so.1` from `/usr/lib/wsl/lib`, and `libcuda.so.1.1`,
+`libnvdxgdmal.so.1` and `nvcubins.bin` from the one folder under `/usr/lib/wsl/drivers` that holds
+all three. The list was measured and is a constant. `find_card` finds and checks them:
+- Both places are mounts of their own, with another mount id than `/usr/lib/wsl`, and of the type
+  that WSL gives them: `overlay` and `9p`, the part before the first dot in the mount table. Every
+  other type is refused; `virtiofs` too, because nobody has measured it. A host that lacks the
+  device or one of the mounts is `gpu-unsupported`. That is what Linux without WSL gets; the host's
+  name decides nothing.
+- The driver's folder changes its name with every driver. None, or two, that hold the three names is
+  `gpu-driver`, and so is a folder that cannot be looked into (it could be the second), a name other
+  than 1 to 128 letters, digits, `.`, `_` and `-`, and more than 16,384 entries. The refusal says to
+  restart WSL after a driver update and names what was found, eight folders at most.
+- Every folder from `/` down and every file is root's and not writable by group or others, each
+  opened beneath the one before with no link followed. A file is a regular one of at most 256 MiB,
+  opened on its folder's mount and hashed. On the `9p` mount the owner and mode are no defence:
+  Windows decides what is behind it. The files are trusted as the kernel is.
+
 The CPU image holds the engine as one static executable and nothing else, each path, variable,
 label and library compared with a committed list by the build. The engine is compiled for x86-64
 processors with SSE4.2, AVX, AVX2, FMA, F16C and BMI2, each named in the build; on a processor

@@ -1,0 +1,555 @@
+//! The card's device, mounts, folders and files, each decision with what it lets through. None of it
+//! needs a card or WSL: a folder of the test's own stands in for the driver's, `/dev/null` for the
+//! device, `/proc` and `/sys` for the two mounts.
+#![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+
+use std::ffi::CString;
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
+
+use super::*;
+use crate::egress::scratch::{Scratch, scratch};
+
+/// A fresh folder and its real path.
+fn place(name: &str) -> (Scratch, PathBuf) {
+    let s = scratch("card-unit", name);
+    let real = std::fs::canonicalize(&*s).unwrap();
+    (s, real)
+}
+
+fn us() -> [u32; 2] {
+    [0, rustix::process::geteuid().as_raw()]
+}
+
+fn chmod(path: &Path, mode: u32) {
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+/// The folder `name` in `dir` with `files`, each holding its own name.
+fn folder(dir: &Path, name: &str, files: &[&str]) -> PathBuf {
+    let at = dir.join(name);
+    std::fs::create_dir(&at).unwrap();
+    for f in files {
+        std::fs::write(at.join(f), f).unwrap();
+        chmod(&at.join(f), 0o444);
+    }
+    chmod(&at, 0o755);
+    at
+}
+
+/// A stand-in for both mounts: `lib` with its two files, `drivers` with one whole folder `drv.1`.
+fn host(root: &Path) -> (PathBuf, PathBuf) {
+    let lib = folder(root, "lib", &LIB_FILES);
+    let drivers = folder(root, "drivers", &["drv.1.ini"]);
+    folder(&drivers, "drv.1", &DRIVER_FILES);
+    (lib, drivers)
+}
+
+fn driver_at(root: &Path, owners: &[u32]) -> Result<(String, Vec<DriverFile>), CardError> {
+    let at = |n: &str| walk(&root.join(n)).unwrap();
+    driver(&at("lib"), &at("drivers"), owners)
+}
+
+/// The text of a `gpu-driver` refusal, without the fixed words before it.
+fn driver_said<T: std::fmt::Debug>(r: Result<T, CardError>) -> String {
+    match r.unwrap_err() {
+        CardError::Driver(why) => why,
+        e @ CardError::Unsupported(_) => panic!("{e:?}"),
+    }
+}
+
+/// The same for `gpu-unsupported`.
+fn unsupported_said<T: std::fmt::Debug>(r: Result<T, CardError>) -> String {
+    match r.unwrap_err() {
+        CardError::Unsupported(why) => why,
+        e @ CardError::Driver(_) => panic!("{e:?}"),
+    }
+}
+
+fn sha(text: &str) -> Digest {
+    let mut h = Hasher::default();
+    h.update(text.as_bytes());
+    h.finish()
+}
+
+fn found(name: &str, lacks: &[&'static str]) -> Found {
+    Found {
+        name: name.as_bytes().to_vec(),
+        lacks: lacks.to_vec(),
+    }
+}
+
+#[test]
+fn the_list_and_the_places_are_these() {
+    assert_eq!(LIB_FILES, ["libdxcore.so", "libcuda.so.1"]);
+    assert_eq!(
+        DRIVER_FILES,
+        ["libcuda.so.1.1", "libnvdxgdmal.so.1", "nvcubins.bin"]
+    );
+    assert_eq!(first_file(), "libcuda.so.1.1");
+    let want = Places {
+        device: Path::new("/dev/dxg"),
+        lib: Folder {
+            path: "/usr/lib/wsl/lib",
+            mount: "overlay",
+        },
+        drivers: Folder {
+            path: "/usr/lib/wsl/drivers",
+            mount: "9p",
+        },
+        owners: &[0],
+    };
+    assert_eq!(wsl(), want);
+    assert_eq!(
+        (MAX_ENTRIES, MAX_FILE, MAX_NAME, MAX_SHOWN, OTHERS_WRITE),
+        (16_384, 256 * 1024 * 1024, 128, 8, 0o022)
+    );
+}
+
+#[test]
+fn each_refusal_has_its_reason_and_says_what_to_do_first() {
+    let e = CardError::Unsupported("x".to_owned());
+    assert_eq!(e.reason(), "gpu-unsupported");
+    assert_eq!(
+        e.to_string(),
+        "gpu: the graphics card is used only as WSL gives it: x"
+    );
+    let e = CardError::Driver("x".to_owned());
+    assert_eq!(e.reason(), "gpu-driver");
+    assert_eq!(
+        e.to_string(),
+        "gpu: restart WSL after an update of the graphics driver: x"
+    );
+}
+
+#[test]
+fn the_device_is_a_character_device_reached_by_no_link() {
+    let null = Path::new("/dev/null");
+    let st = std::fs::metadata(null).unwrap();
+    let want = DevicePin {
+        dev: st.dev(),
+        ino: st.ino(),
+        rdev: st.rdev(),
+    };
+    assert_eq!(pin_device(null), Ok(want));
+
+    let (_s, root) = place("device");
+    let said = |p: &Path| unsupported_said(pin_device(p));
+    let file = root.join("file");
+    std::fs::write(&file, "").unwrap();
+    assert!(said(&file).ends_with("/file: not a character device"));
+    assert!(said(&root.join("none")).contains("/none: No such file"));
+    symlink(null, root.join("link")).unwrap();
+    // The link itself is what is opened, and it is no device.
+    assert!(said(&root.join("link")).ends_with("/link: not a character device"));
+    symlink("/dev", root.join("dev")).unwrap();
+    assert!(said(&root.join("dev/null")).contains("symbolic links"));
+}
+
+#[test]
+fn a_walk_holds_every_folder_and_follows_no_link() {
+    let (_s, root) = place("walk");
+    folder(&root, "a", &["file"]);
+    folder(&root.join("a"), "b", &[]);
+    let w = walk(&root.join("a/b")).unwrap();
+    assert_eq!(w.last.path, root.join("a/b"));
+    let above: Vec<&Path> = w.above.iter().map(|s| s.path.as_path()).collect();
+    let mut want: Vec<&Path> = w.last.path.ancestors().skip(1).collect();
+    want.reverse();
+    assert_eq!(above, want);
+    for step in w.above.iter().chain([&w.last]) {
+        let st = rustix::fs::fstat(&step.fd).unwrap();
+        let there = std::fs::symlink_metadata(&step.path).unwrap();
+        assert_eq!((st.st_dev, st.st_ino), (there.dev(), there.ino()));
+    }
+
+    let said = |p: &str| unsupported_said(walk(&root.join(p)));
+    assert!(said("a/none/b").contains("/a/none: No such file"));
+    assert!(said("a/file").contains("/a/file: Not a directory"));
+    symlink("a", root.join("link")).unwrap();
+    assert!(said("link").contains("/link: "));
+    assert!(said("link/b").contains("/link: "));
+    assert!(said("a/../a").contains("Invalid argument"));
+}
+
+#[test]
+fn a_mount_is_one_of_its_own_and_of_the_type_wanted() {
+    let proc = walk(Path::new("/proc")).unwrap();
+    assert_eq!(own_mount(&proc, "proc"), Ok(()));
+    assert_eq!(
+        unsupported_said(own_mount(&proc, "9p")),
+        "/proc: a mount of type proc, and 9p is wanted"
+    );
+    // A plain folder whose file system has the wanted type is no mount.
+    let (_s, root) = place("mount");
+    let plain = walk(&root).unwrap();
+    let ty = mounted_fs_type(plain.last.fd.as_fd()).unwrap();
+    assert!(unsupported_said(own_mount(&plain, &ty)).contains("no mount of its own, and one of"));
+    let top = walk(Path::new("/")).unwrap();
+    assert_eq!(
+        unsupported_said(own_mount(&top, &ty)),
+        "/: no folder is above it"
+    );
+}
+
+#[test]
+fn only_an_owner_named_may_own_it_and_nobody_else_write_it() {
+    let (_s, root) = place("owned");
+    let mut st = rustix::fs::stat(&root).unwrap();
+    st.st_uid = 0;
+    for mode in [0o555, 0o755, 0o700, 0o4755] {
+        st.st_mode = mode;
+        assert_eq!(owned(&st, &[0]), Ok(()), "{mode:o}");
+    }
+    for mode in [0o775, 0o757, 0o777] {
+        st.st_mode = mode;
+        assert_eq!(owned(&st, &[0]), Err("writable by group or others"));
+    }
+    st.st_mode = 0o555;
+    st.st_uid = 1000;
+    assert_eq!(owned(&st, &[0]), Err("not owned by root"));
+    assert_eq!(owned(&st, &[0, 1000]), Ok(()));
+}
+
+#[test]
+fn a_whole_host_gives_its_five_files_in_order() {
+    let (_s, root) = place("whole");
+    let (lib, drivers) = host(&root);
+    let (name, files) = driver_at(&root, &us()).unwrap();
+    assert_eq!(name, "drv.1");
+    let want = LIB_FILES.iter().map(|f| (lib.join(f), *f)).chain(
+        DRIVER_FILES
+            .iter()
+            .map(|f| (drivers.join("drv.1").join(f), *f)),
+    );
+    assert_eq!(files.len(), 5);
+    for (file, (path, text)) in files.iter().zip(want) {
+        let st = std::fs::metadata(&path).unwrap();
+        assert_eq!(
+            *file,
+            DriverFile {
+                dev: st.dev(),
+                ino: st.ino(),
+                digest: sha(text),
+                path,
+            }
+        );
+    }
+}
+
+/// Every folder from `/` down is looked at before anything in the driver's folder is.
+#[test]
+fn a_folder_above_that_others_own_or_write_is_refused() {
+    let (_s, root) = place("above");
+    let (lib, drivers) = host(&root);
+    std::fs::remove_file(lib.join(LIB_FILES[0])).unwrap();
+    // Under root alone the first folder of ours is named, not the missing file.
+    let first = root
+        .ancestors()
+        .filter(|p| std::fs::metadata(p).unwrap().uid() != 0)
+        .last()
+        .unwrap();
+    assert_eq!(
+        driver_said(driver_at(&root, &[0])),
+        format!("{}: not owned by root", first.display())
+    );
+    for at in [&root, &lib, &drivers, &drivers.join("drv.1")] {
+        chmod(at, 0o775);
+        assert_eq!(
+            driver_said(driver_at(&root, &us())),
+            format!("{}: writable by group or others", at.display())
+        );
+        chmod(at, 0o755);
+    }
+    assert!(driver_said(driver_at(&root, &us())).contains("/lib/libdxcore.so: No such file"));
+}
+
+#[test]
+fn each_of_the_five_files_is_required() {
+    for name in LIB_FILES {
+        let (_s, root) = place("less-lib");
+        let (lib, _) = host(&root);
+        std::fs::remove_file(lib.join(name)).unwrap();
+        let said = driver_said(driver_at(&root, &us()));
+        assert!(
+            said.contains(&format!("/lib/{name}: No such file")),
+            "{said}"
+        );
+    }
+    for name in DRIVER_FILES {
+        let (_s, root) = place("less-driver");
+        let (_, drivers) = host(&root);
+        std::fs::remove_file(drivers.join("drv.1").join(name)).unwrap();
+        let said = driver_said(driver_at(&root, &us()));
+        let want = if name == DRIVER_FILES[0] {
+            "/drivers: no folder holds libcuda.so.1.1".to_owned()
+        } else {
+            format!("/drivers: no folder holds all of the driver's files: drv.1 lacks {name}")
+        };
+        assert!(said.ends_with(&want), "{said}");
+    }
+}
+
+/// The loader that the engine never opens is not asked for, and a folder with other files is one.
+#[test]
+fn other_files_and_folders_do_not_matter() {
+    let (_s, root) = place("others");
+    let (_, drivers) = host(&root);
+    folder(&drivers, "other", &["nvcubins.bin", "libnvdxgdmal.so.1"]);
+    folder(&drivers, "half", &["libcuda.so.1.1", "libcuda_loader.so"]);
+    symlink("drv.1", drivers.join("link")).unwrap();
+    std::fs::write(drivers.join("drv.1/more"), "x").unwrap();
+    assert_eq!(driver_at(&root, &us()).unwrap().0, "drv.1");
+}
+
+#[test]
+fn two_whole_folders_are_refused_also_when_one_has_a_bad_name() {
+    for second in ["drv.2", "drv 2"] {
+        let (_s, root) = place("two");
+        let (_, drivers) = host(&root);
+        folder(&drivers, second, &DRIVER_FILES);
+        let said = driver_said(driver_at(&root, &us()));
+        assert!(
+            said.contains("2 folders hold all of the driver's files: ")
+                && said.contains("drv.1")
+                && said.contains(second),
+            "{said}"
+        );
+    }
+}
+
+/// A name that is a link counts: the folder is whole, and the file is refused for what it is.
+#[test]
+fn a_link_among_the_files_counts_and_is_refused() {
+    let (_s, root) = place("link");
+    let (_, drivers) = host(&root);
+    let bins = drivers.join("drv.1/nvcubins.bin");
+    std::fs::remove_file(&bins).unwrap();
+    symlink("libcuda.so.1.1", &bins).unwrap();
+    let said = driver_said(driver_at(&root, &us()));
+    assert!(
+        said.contains("/drv.1/nvcubins.bin: Too many levels of symbolic links"),
+        "{said}"
+    );
+    folder(&drivers, "drv.2", &DRIVER_FILES);
+    assert!(driver_said(driver_at(&root, &us())).contains("2 folders hold all"));
+}
+
+/// A folder that cannot be looked into could be a second whole one.
+#[test]
+fn a_folder_that_cannot_be_looked_into_is_refused() {
+    let (_s, root) = place("closed");
+    let (_, drivers) = host(&root);
+    let closed = folder(&drivers, "closed", &[]);
+    chmod(&closed, 0o000);
+    let said = driver_said(driver_at(&root, &us()));
+    chmod(&closed, 0o755);
+    assert!(
+        said.contains("/drivers/closed: Permission denied"),
+        "{said}"
+    );
+    assert!(driver_at(&root, &us()).is_ok());
+}
+
+/// What is no folder and a link is passed over; gone, or another mount, is an error.
+#[test]
+fn an_entry_is_passed_over_only_as_no_folder_or_a_link() {
+    let (_s, root) = place("entry");
+    folder(&root, "whole", &DRIVER_FILES);
+    folder(&root, "two", &DRIVER_FILES[..2]);
+    folder(&root, "one", &DRIVER_FILES[..1]);
+    folder(&root, "rest", &DRIVER_FILES[1..]);
+    std::fs::write(root.join("file"), "").unwrap();
+    symlink("whole", root.join("link")).unwrap();
+    let dir = walk(&root).unwrap().last.fd;
+    let of = |name: &str| lacks(&dir, &CString::new(name).unwrap());
+    assert_eq!(of("whole"), Ok(Some(vec![])));
+    assert_eq!(of("two"), Ok(Some(vec!["nvcubins.bin"])));
+    assert_eq!(
+        of("one"),
+        Ok(Some(vec!["libnvdxgdmal.so.1", "nvcubins.bin"]))
+    );
+    for name in ["rest", "file", "link", ".", ".."] {
+        assert_eq!(of(name), Ok(None), "{name}");
+    }
+    assert_eq!(of("gone"), Err(Errno::NOENT));
+    let dev = walk(Path::new("/dev")).unwrap().last.fd;
+    assert_eq!(lacks(&dev, c"pts"), Err(Errno::XDEV));
+}
+
+#[test]
+fn a_folder_with_too_many_entries_is_refused_and_not_cut() {
+    let (_s, root) = place("many");
+    // `.` and `..` are entries too.
+    for n in 2..MAX_ENTRIES {
+        std::fs::write(root.join(n.to_string()), "").unwrap();
+    }
+    let drivers = walk(&root).unwrap().last;
+    assert_eq!(with_first(&drivers), Ok(vec![]));
+    std::fs::write(root.join("more"), "").unwrap();
+    let said = driver_said(with_first(&drivers));
+    assert!(said.ends_with(": more than 16384 entries"), "{said}");
+}
+
+#[test]
+fn the_one_whole_folder_is_picked_by_a_plain_name() {
+    let part = found("part", &["nvcubins.bin"]);
+    let long = "n".repeat(128);
+    for name in ["nv_dispi.inf_amd64_0-a", long.as_str()] {
+        assert_eq!(pick(&[part.clone(), found(name, &[])]), Ok(name.to_owned()));
+    }
+    let longer = "n".repeat(129);
+    for name in ["", "a b", "a/b", "a\n", "\u{e4}", longer.as_str()] {
+        let said = pick(&[found(name, &[])]).unwrap_err();
+        assert_eq!(
+            said,
+            format!(
+                "a driver's folder is named with 1 to 128 letters, digits, '.', '_' and '-', and \
+                 this one is not: {name}"
+            )
+        );
+    }
+    let raw = Found {
+        name: vec![b'a', 0xff],
+        lacks: vec![],
+    };
+    assert!(pick(&[raw]).unwrap_err().ends_with(": a\u{fffd}"));
+}
+
+#[test]
+fn a_refusal_names_eight_folders_and_counts_the_rest() {
+    let all = ["libnvdxgdmal.so.1", "nvcubins.bin"];
+    assert_eq!(
+        pick(&[found("a", &all), found("b", &all[1..])]).unwrap_err(),
+        "no folder holds all of the driver's files: a lacks libnvdxgdmal.so.1 and nvcubins.bin, \
+         b lacks nvcubins.bin"
+    );
+    let whole = |n: usize| -> Vec<Found> { (0..n).map(|i| found(&format!("d{i}"), &[])).collect() };
+    assert_eq!(
+        pick(&whole(8)).unwrap_err(),
+        "8 folders hold all of the driver's files: d0, d1, d2, d3, d4, d5, d6, d7"
+    );
+    assert_eq!(
+        pick(&whole(10)).unwrap_err(),
+        "10 folders hold all of the driver's files: d0, d1, d2, d3, d4, d5, d6, d7, and 2 more"
+    );
+}
+
+#[test]
+fn a_file_is_regular_readable_and_nobody_else_s_to_write() {
+    let (_s, root) = place("take");
+    let here = walk(&root).unwrap().last;
+    let said = |name: &str| driver_said(take(&here, name, &us()));
+    std::fs::write(root.join("f"), "text").unwrap();
+    chmod(&root.join("f"), 0o444);
+    assert_eq!(take(&here, "f", &us()).unwrap().digest, sha("text"));
+    assert!(driver_said(take(&here, "f", &[0])).ends_with("/f: not owned by root"));
+    chmod(&root.join("f"), 0o464);
+    assert!(said("f").ends_with("/f: writable by group or others"));
+    chmod(&root.join("f"), 0o000);
+    assert!(said("f").contains("/f: Permission denied"));
+    std::fs::create_dir(root.join("d")).unwrap();
+    assert!(said("d").ends_with("/d: not a regular file"));
+    let fifo = root.join("p");
+    rustix::fs::mknodat(
+        rustix::fs::CWD,
+        &fifo,
+        FileType::Fifo,
+        Mode::from_raw_mode(0o600),
+        0,
+    )
+    .unwrap();
+    assert!(said("p").ends_with("/p: not a regular file"));
+}
+
+#[test]
+fn a_file_is_hashed_up_to_the_cap() {
+    let (_s, root) = place("size");
+    let file = root.join("f");
+    std::fs::write(&file, "").unwrap();
+    let mut st = rustix::fs::stat(&file).unwrap();
+    assert_eq!(file_size(&st), Ok(0));
+    st.st_size = 268_435_456;
+    assert_eq!(file_size(&st), Ok(268_435_456));
+    let refused = Err("larger than 268435456 bytes".to_owned());
+    st.st_size = 268_435_457;
+    assert_eq!(file_size(&st), refused);
+    st.st_size = -1;
+    assert_eq!(file_size(&st), refused);
+}
+
+/// A file longer than one read is hashed whole; one that grew or shrank since it was judged is
+/// refused, and of one that grew a single byte more is read.
+#[test]
+fn a_file_that_changes_while_it_is_read_is_refused() {
+    let (_s, root) = place("hash");
+    let file = root.join("f");
+    let text = "0123456789abcdef".repeat(CHUNK / 16 + 1);
+    std::fs::write(&file, &text).unwrap();
+    let size = text.len() as u64;
+    let open = || std::fs::File::open(&file).unwrap();
+    assert_eq!(hash(open(), size), Ok(sha(&text)));
+    let changed = Err("changed while it was read".to_owned());
+    assert_eq!(hash(open(), size - 1), changed);
+    assert_eq!(hash(open(), size + 1), changed);
+    use std::io::Seek as _;
+    let mut held = open();
+    assert_eq!(hash(held.try_clone().unwrap(), 10), changed);
+    assert_eq!(held.stream_position().unwrap(), 11);
+}
+
+/// The order: the device, the first mount, the second, then what is behind them.
+#[test]
+fn what_leaves_wsl_unproven_is_named_before_the_driver() {
+    let good = Places {
+        device: Path::new("/dev/null"),
+        lib: Folder {
+            path: "/proc",
+            mount: "proc",
+        },
+        drivers: Folder {
+            path: "/sys",
+            mount: "sysfs",
+        },
+        owners: &[0],
+    };
+    assert_eq!(
+        driver_said(find(good)),
+        "/sys: no folder holds libcuda.so.1.1"
+    );
+    let none = Folder {
+        path: "/none",
+        mount: "9p",
+    };
+    let drivers = Places {
+        drivers: none,
+        ..good
+    };
+    assert!(unsupported_said(find(drivers)).contains("/none: No such file"));
+    let lib = Places {
+        lib: Folder {
+            path: "/proc",
+            mount: "overlay",
+        },
+        ..drivers
+    };
+    assert_eq!(
+        unsupported_said(find(lib)),
+        "/proc: a mount of type proc, and overlay is wanted"
+    );
+    let device = Places {
+        device: Path::new("/dev/none"),
+        ..lib
+    };
+    assert!(unsupported_said(find(device)).contains("/dev/none: No such file"));
+    let type_of_drivers = Places {
+        drivers: Folder {
+            path: "/sys",
+            mount: "9p",
+        },
+        ..good
+    };
+    assert_eq!(
+        unsupported_said(find(type_of_drivers)),
+        "/sys: a mount of type sysfs, and 9p is wanted"
+    );
+}

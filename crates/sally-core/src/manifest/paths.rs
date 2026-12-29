@@ -1073,6 +1073,27 @@ fn root_kind(
     Ok(refused.iter().copied().find(|k| k.name == name))
 }
 
+/// The filesystem type of the mount `fd` is on, as this process's mount table gives it: the part
+/// before the first `.` (`9p`, `overlay`, `fuse`). Performs blocking I/O.
+///
+/// # Errors
+/// What could not be read, as a text: every failure is one, never another type.
+pub fn mounted_fs_type(fd: rustix::fd::BorrowedFd<'_>) -> Result<String, String> {
+    mounted_type(fd, Path::new(MOUNT_TABLE)).map_err(|(_, why)| why)
+}
+
+/// The id of the mount `fd` is on, the one the mount table's first field gives. While both are
+/// open, two descriptors with different ids are on different mounts.
+///
+/// # Errors
+/// The kernel's error, or that it gave no id, as a text.
+pub fn mount_id_of(fd: rustix::fd::BorrowedFd<'_>) -> Result<u64, String> {
+    use rustix::fs::{AtFlags, StatxFlags};
+    let st = rustix::fs::statx(fd, "", AtFlags::EMPTY_PATH, StatxFlags::MNT_ID)
+        .map_err(|e| e.to_string())?;
+    mount_id(st.stx_mask, st.stx_mnt_id).ok_or_else(|| "the kernel gives no mount id".to_owned())
+}
+
 /// The filesystem type the mount table at `table` gives the mount `fd` is on.
 ///
 /// RT-FS-11: the mount id is `statx`'s `STATX_MNT_ID`, the id the table's first field gives
@@ -1080,12 +1101,8 @@ fn root_kind(
 /// so the id cannot pass to another mount before the table is parsed, and a mount detached
 /// meanwhile has no line and is refused (docs/dev/PROBE_NOTES.md).
 fn mounted_type(fd: rustix::fd::BorrowedFd<'_>, table: &Path) -> Result<String, (Code, String)> {
-    use rustix::fs::{AtFlags, StatxFlags};
     let inspect = |why: String| (Code::NotFound, format!("cannot be inspected: {why}"));
-    let st = rustix::fs::statx(fd, "", AtFlags::EMPTY_PATH, StatxFlags::MNT_ID)
-        .map_err(|e| inspect(e.to_string()))?;
-    let mnt = mount_id(st.stx_mask, st.stx_mnt_id)
-        .ok_or_else(|| inspect("the kernel gives no mount id".to_owned()))?;
+    let mnt = mount_id_of(fd).map_err(inspect)?;
     let bytes = read_mount_table(table).map_err(inspect)?;
     let name = mountinfo::mount_fs_type(&bytes, mnt).map_err(|e| inspect(e.to_string()))?;
     Ok(name.to_owned())
@@ -2190,6 +2207,26 @@ mod tests {
         let e = root_kind(&here, id, &[own_type(&here)], &absent).unwrap_err();
         assert_eq!(e.0, Code::NotFound);
         assert!(e.1.ends_with("has no entry for the mount"), "{}", e.1);
+    }
+
+    /// The type is that of the mount a descriptor is on, by this process's own table: `/proc` and
+    /// a folder on the disk have different ones.
+    #[test]
+    fn a_descriptor_s_mount_gives_its_type() {
+        let flags = rustix::fs::OFlags::PATH | rustix::fs::OFlags::DIRECTORY;
+        let of = |p: &Path| {
+            let fd = crate::fd::open(p, flags, rustix::fs::Mode::empty()).unwrap();
+            mounted_fs_type(rustix::fd::AsFd::as_fd(&fd)).unwrap()
+        };
+        assert_eq!(of(Path::new("/proc")), "proc");
+        let here = Path::new(env!("CARGO_MANIFEST_DIR"));
+        assert_eq!(of(here), own_type(here).name);
+        let id = |p: &str| {
+            let fd = crate::fd::open(p, flags, rustix::fs::Mode::empty()).unwrap();
+            mount_id_of(rustix::fd::AsFd::as_fd(&fd)).unwrap()
+        };
+        assert_eq!(id("/proc"), id("/proc/self"));
+        assert_ne!(id("/proc"), id("/"));
     }
 
     #[test]

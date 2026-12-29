@@ -1,0 +1,520 @@
+//! What an engine on the graphics card is given of the host, found and checked: the one device and
+//! five files of the driver, as WSL mounts them. No launch uses it yet (TODO(#116)).
+//!
+//! - **The list is a constant** ([`LIB_FILES`], [`DRIVER_FILES`]): measured, all of it required.
+//!   Each file is handed over by itself, never a folder.
+//! - **The two mounts.** [`LIB_DIR`] and [`DRIVERS_DIR`] are each a mount of its own (another mount
+//!   id than the folder above), of the type WSL gives it: `overlay` and `9p`, the part before the
+//!   first dot of the mount table's type. Every other type is refused, `virtiofs` too: nobody has
+//!   measured it. A type alone would prove nothing where the root itself is an overlay.
+//! - **The driver's folder** changes its name with every driver. It is the one folder under
+//!   [`DRIVERS_DIR`] that holds all of [`DRIVER_FILES`]. A folder holds a name when an entry of that
+//!   name is there, whatever it is. What is no folder, and a link, is passed over; a folder that
+//!   cannot be looked into could be the second one, so it is refused.
+//! - **The files** are regular, root's and not writable by group or others, and so is every folder
+//!   from `/` down to them. Each is opened beneath its folder's descriptor, on its mount and through
+//!   no link, and hashed, so that a launch can say which driver ran and compare it later.
+//! - **The device** is looked at and never opened. Its owner and mode are not checked: the mode
+//!   measured is 666, and only root can put another device there.
+//!
+//! These files are trusted as the kernel is. Their owner and mode are what the mount shows; on the
+//! `9p` mount Windows decides what is behind it, so there they are no defence.
+//!
+//! What is refused, in the order it is looked at:
+//!
+//! | What | Reason |
+//! |---|---|
+//! | the device: missing, a link on its path, no character device, any other error | `gpu-unsupported` |
+//! | one of the two folders: missing, a link on its path, no folder, no mount of its own, another type, a mount table that does not tell | `gpu-unsupported` |
+//! | a folder from `/` down to them: another owner, writable by others | `gpu-driver` |
+//! | the driver's folder: none, two, a name that is not plain, one that cannot be looked into, too many entries | `gpu-driver` |
+//! | one of the five files: missing, a link, no regular file, another owner, writable by others, unreadable, too large, changed while read | `gpu-driver` |
+#![deny(clippy::indexing_slicing)]
+
+use std::ffi::CStr;
+use std::io::Read as _;
+use std::path::{Component, Path, PathBuf};
+
+use rustix::fd::{AsFd as _, OwnedFd};
+use rustix::fs::{FileType, Mode, OFlags, ResolveFlags, Stat};
+use rustix::io::Errno;
+use sally_core::manifest::{mount_id_of, mounted_fs_type};
+use sally_core::model::hash::{Digest, Hasher};
+
+/// The device: it stands for every graphics adapter of the computer.
+pub const DEVICE: &str = "/dev/dxg";
+/// Where WSL puts the libraries that are the same for every driver.
+pub const LIB_DIR: &str = "/usr/lib/wsl/lib";
+/// The files taken from [`LIB_DIR`].
+pub const LIB_FILES: [&str; 2] = ["libdxcore.so", "libcuda.so.1"];
+/// Where WSL shows the folders of Windows' drivers.
+pub const DRIVERS_DIR: &str = "/usr/lib/wsl/drivers";
+/// The files taken from the driver's folder. A folder without the first is never named.
+pub const DRIVER_FILES: [&str; 3] = ["libcuda.so.1.1", "libnvdxgdmal.so.1", "nvcubins.bin"];
+
+/// The most entries read in [`DRIVERS_DIR`].
+const MAX_ENTRIES: usize = 16_384;
+/// The most bytes hashed of one file.
+const MAX_FILE: u64 = 268_435_456;
+/// The longest name of a driver's folder.
+const MAX_NAME: usize = 128;
+/// The most folders a refusal names; every folder is looked at.
+const MAX_SHOWN: usize = 8;
+/// How much is read of a file at a time.
+const CHUNK: usize = 1_048_576;
+/// The mode bits that let someone other than the owner change a file or folder.
+const OTHERS_WRITE: u32 = 0o022;
+
+/// Why the card cannot be used.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum CardError {
+    /// This host does not give the card as WSL does.
+    #[error("gpu: the graphics card is used only as WSL gives it: {0}")]
+    Unsupported(String),
+    /// The driver's folder, a folder above it or one of the files is not as it must be.
+    #[error("gpu: restart WSL after an update of the graphics driver: {0}")]
+    Driver(String),
+}
+
+impl CardError {
+    /// The stable reason code.
+    #[must_use]
+    pub const fn reason(&self) -> &'static str {
+        match self {
+            Self::Unsupported(_) => "gpu-unsupported",
+            Self::Driver(_) => "gpu-driver",
+        }
+    }
+}
+
+/// The device, by identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DevicePin {
+    /// `st_dev`.
+    pub dev: u64,
+    /// `st_ino`.
+    pub ino: u64,
+    /// `st_rdev`: which device it is.
+    pub rdev: u64,
+}
+
+/// One checked file of the driver. It is bound at the same path in the container.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DriverFile {
+    /// Its path on the host.
+    pub path: PathBuf,
+    /// `st_dev`.
+    pub dev: u64,
+    /// `st_ino`.
+    pub ino: u64,
+    /// The SHA-256 of what it held when it was checked.
+    pub digest: Digest,
+}
+
+/// The card as this host gives it, checked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Card {
+    /// The device.
+    pub device: DevicePin,
+    /// The name of the driver's folder.
+    pub folder: String,
+    /// The five files: those of [`LIB_FILES`], then those of [`DRIVER_FILES`], in their order.
+    pub files: Vec<DriverFile>,
+}
+
+/// Where the card is looked for, and what is asked of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Places<'a> {
+    device: &'a Path,
+    lib: Folder<'a>,
+    drivers: Folder<'a>,
+    /// Who may own the files and the folders above them.
+    owners: &'a [u32],
+}
+
+/// One of the two folders, and the type of the mount it must be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Folder<'a> {
+    path: &'a str,
+    mount: &'a str,
+}
+
+/// WSL's own places, root's alone.
+fn wsl() -> Places<'static> {
+    Places {
+        device: Path::new(DEVICE),
+        lib: Folder {
+            path: LIB_DIR,
+            mount: "overlay",
+        },
+        drivers: Folder {
+            path: DRIVERS_DIR,
+            mount: "9p",
+        },
+        owners: &[0],
+    }
+}
+
+/// Finds the device and the driver's files on this host and checks them. Reads each file once,
+/// about 110 MB in all. Performs blocking I/O, on the `9p` mount for as long as Windows takes.
+///
+/// # Errors
+/// [`CardError`], by the table in the module's documentation.
+pub fn find_card() -> Result<Card, CardError> {
+    find(wsl())
+}
+
+/// [`find_card`] at `places`.
+fn find(places: Places<'_>) -> Result<Card, CardError> {
+    let device = pin_device(places.device)?;
+    let lib = walk(Path::new(places.lib.path))?;
+    own_mount(&lib, places.lib.mount)?;
+    let drivers = walk(Path::new(places.drivers.path))?;
+    own_mount(&drivers, places.drivers.mount)?;
+    let (folder, files) = driver(&lib, &drivers, places.owners)?;
+    Ok(Card {
+        device,
+        folder,
+        files,
+    })
+}
+
+/// What is behind the two mounts: the folders on the way to them, the driver's folder, the files.
+fn driver(
+    lib: &Walk,
+    drivers: &Walk,
+    owners: &[u32],
+) -> Result<(String, Vec<DriverFile>), CardError> {
+    for step in lib.above.iter().chain(&drivers.above) {
+        step.owned(owners)?;
+    }
+    lib.last.owned(owners)?;
+    drivers.last.owned(owners)?;
+    let name = pick(&with_first(&drivers.last)?).map_err(|e| drivers.last.refused(&e))?;
+    let path = drivers.last.path.join(&name);
+    let folder = Step {
+        fd: beneath(&drivers.last.fd, name.as_str(), FOLDER)
+            .map_err(|e| CardError::Driver(format!("{}: {e}", path.display())))?,
+        path,
+    };
+    folder.owned(owners)?;
+    let mut files = Vec::new();
+    for name in LIB_FILES {
+        files.push(take(&lib.last, name, owners)?);
+    }
+    for name in DRIVER_FILES {
+        files.push(take(&folder, name, owners)?);
+    }
+    Ok((name, files))
+}
+
+/// The device at `path`, with no link anywhere on the way.
+fn pin_device(path: &Path) -> Result<DevicePin, CardError> {
+    let refused = |why: &str| CardError::Unsupported(format!("{}: {why}", path.display()));
+    let st = sally_core::fd::openat2(
+        rustix::fs::CWD,
+        path,
+        OFlags::PATH | OFlags::NOFOLLOW,
+        Mode::empty(),
+        NO_LINKS,
+    )
+    .and_then(rustix::fs::fstat)
+    .map_err(|e| refused(&e.to_string()))?;
+    if FileType::from_raw_mode(st.st_mode) != FileType::CharacterDevice {
+        return Err(refused("not a character device"));
+    }
+    Ok(DevicePin {
+        dev: st.st_dev,
+        ino: st.st_ino,
+        rdev: st.st_rdev,
+    })
+}
+
+/// No link is followed, whichever part of the path it is.
+const NO_LINKS: ResolveFlags = ResolveFlags::NO_SYMLINKS.union(ResolveFlags::NO_MAGICLINKS);
+/// As [`NO_LINKS`], beneath the descriptor and on its mount.
+const BENEATH: ResolveFlags = NO_LINKS
+    .union(ResolveFlags::BENEATH)
+    .union(ResolveFlags::NO_XDEV);
+/// To hold a folder: to look into it needs search permission, and nothing is read through it.
+const FOLDER: OFlags = OFlags::PATH.union(OFlags::DIRECTORY);
+
+/// Opens `name` beneath `dir`, on its mount, through no link.
+fn beneath(
+    dir: &OwnedFd,
+    name: impl rustix::path::Arg,
+    flags: OFlags,
+) -> rustix::io::Result<OwnedFd> {
+    sally_core::fd::openat2(dir, name, flags | OFlags::NOFOLLOW, Mode::empty(), BENEATH)
+}
+
+/// One folder that is held open, and its path for a refusal.
+#[derive(Debug)]
+struct Step {
+    path: PathBuf,
+    fd: OwnedFd,
+}
+
+impl Step {
+    fn refused(&self, why: &str) -> CardError {
+        CardError::Driver(format!("{}: {why}", self.path.display()))
+    }
+
+    /// The folder is one of `owners`' and nobody else can write it.
+    fn owned(&self, owners: &[u32]) -> Result<(), CardError> {
+        let st = rustix::fs::fstat(&self.fd).map_err(|e| self.refused(&e.to_string()))?;
+        owned(&st, owners).map_err(|why| self.refused(why))
+    }
+}
+
+/// A path walked from `/` by descriptors: the folder itself, and every folder above it.
+#[derive(Debug)]
+struct Walk {
+    above: Vec<Step>,
+    last: Step,
+}
+
+/// Opens `/` and then each folder of `path` beneath the one before, following no link.
+fn walk(path: &Path) -> Result<Walk, CardError> {
+    let refused = |at: &Path, e: Errno| CardError::Unsupported(format!("{}: {e}", at.display()));
+    let root = PathBuf::from("/");
+    let fd = sally_core::fd::open(&root, FOLDER, Mode::empty()).map_err(|e| refused(&root, e))?;
+    let mut above = Vec::new();
+    let mut last = Step { path: root, fd };
+    for part in path.components() {
+        let name = match part {
+            Component::RootDir => continue,
+            Component::Normal(name) => name,
+            _ => return Err(refused(path, Errno::INVAL)),
+        };
+        let at = last.path.join(name);
+        let fd = sally_core::fd::openat2(
+            &last.fd,
+            name,
+            FOLDER | OFlags::NOFOLLOW,
+            Mode::empty(),
+            NO_LINKS | ResolveFlags::BENEATH,
+        )
+        .map_err(|e| refused(&at, e))?;
+        above.push(std::mem::replace(&mut last, Step { path: at, fd }));
+    }
+    Ok(Walk { above, last })
+}
+
+/// The folder walked to is a mount of its own, of type `want`.
+fn own_mount(walked: &Walk, want: &str) -> Result<(), CardError> {
+    let at = walked.last.path.display();
+    let refused = |why: String| CardError::Unsupported(format!("{at}: {why}"));
+    let id = |step: &Step| mount_id_of(step.fd.as_fd()).map_err(refused);
+    let parent = walked
+        .above
+        .last()
+        .ok_or_else(|| refused("no folder is above it".to_owned()))?;
+    if id(&walked.last)? == id(parent)? {
+        return Err(refused(format!(
+            "no mount of its own, and one of type {want} is wanted"
+        )));
+    }
+    let have = mounted_fs_type(walked.last.fd.as_fd()).map_err(refused)?;
+    if have == want {
+        Ok(())
+    } else {
+        Err(refused(format!(
+            "a mount of type {have}, and {want} is wanted"
+        )))
+    }
+}
+
+/// Whether what `st` shows belongs to one of `owners`, and only they can write it.
+fn owned(st: &Stat, owners: &[u32]) -> Result<(), &'static str> {
+    if !owners.contains(&st.st_uid) {
+        Err("not owned by root")
+    } else if st.st_mode & OTHERS_WRITE != 0 {
+        Err("writable by group or others")
+    } else {
+        Ok(())
+    }
+}
+
+/// A folder that has the first of [`DRIVER_FILES`], and which of the others it lacks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Found {
+    name: Vec<u8>,
+    lacks: Vec<&'static str>,
+}
+
+/// The folders in `drivers` that have the first of [`DRIVER_FILES`].
+fn with_first(drivers: &Step) -> Result<Vec<Found>, CardError> {
+    let refused = |e: Errno| drivers.refused(&e.to_string());
+    let mut found = Vec::new();
+    // `.` of the held folder is that folder, now open to be listed.
+    let entries = beneath(&drivers.fd, ".", OFlags::RDONLY | OFlags::DIRECTORY)
+        .and_then(rustix::fs::Dir::new)
+        .map_err(refused)?;
+    for (seen, entry) in entries.enumerate() {
+        let entry = entry.map_err(refused)?;
+        if seen >= MAX_ENTRIES {
+            return Err(drivers.refused(&format!("more than {MAX_ENTRIES} entries")));
+        }
+        let name = entry.file_name();
+        let lacks = lacks(&drivers.fd, name).map_err(|e| {
+            let name = name.to_string_lossy();
+            CardError::Driver(format!("{}/{name}: {e}", drivers.path.display()))
+        })?;
+        if let Some(lacks) = lacks {
+            found.push(Found {
+                name: name.to_bytes().to_vec(),
+                lacks,
+            });
+        }
+    }
+    Ok(found)
+}
+
+/// What the entry `name` of `drivers` lacks of [`DRIVER_FILES`]; `None` if it is no folder, or a
+/// link, or lacks the first. The kind comes from the open, not from the listing. An error is a
+/// folder that cannot be looked into: one that is gone again, or is another mount, too.
+fn lacks(drivers: &OwnedFd, name: &CStr) -> rustix::io::Result<Option<Vec<&'static str>>> {
+    if matches!(name.to_bytes(), b"." | b"..") {
+        return Ok(None);
+    }
+    let folder = match beneath(drivers, name, FOLDER) {
+        Ok(fd) => fd,
+        Err(Errno::NOTDIR | Errno::LOOP) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let [first, others @ ..] = DRIVER_FILES;
+    if !holds(&folder, first)? {
+        return Ok(None);
+    }
+    let mut lacks = Vec::new();
+    for other in others {
+        if !holds(&folder, other)? {
+            lacks.push(other);
+        }
+    }
+    Ok(Some(lacks))
+}
+
+/// Whether `folder` has an entry `name`, whatever it is: a link counts and is not followed.
+fn holds(folder: &OwnedFd, name: &str) -> rustix::io::Result<bool> {
+    match beneath(folder, name, OFlags::PATH) {
+        Ok(_) => Ok(true),
+        Err(Errno::NOENT) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// The name of the one folder in `found` that lacks nothing, if its name is a plain one. The error
+/// names folders as they are, each whole: what shows it escapes it.
+fn pick(found: &[Found]) -> Result<String, String> {
+    let whole: Vec<&Found> = found.iter().filter(|f| f.lacks.is_empty()).collect();
+    match (whole.as_slice(), found) {
+        ([one], _) => plain_name(&one.name).map(str::to_owned).ok_or_else(|| {
+            format!(
+                "a driver's folder is named with 1 to {MAX_NAME} letters, digits, '.', '_' and \
+                 '-', and this one is not: {}",
+                shown(one)
+            )
+        }),
+        ([], []) => Err(format!("no folder holds {}", first_file())),
+        ([], _) => Err(format!(
+            "no folder holds all of the driver's files: {}",
+            listed(found, |f| format!(
+                "{} lacks {}",
+                shown(f),
+                f.lacks.join(" and ")
+            ))
+        )),
+        (many, _) => Err(format!(
+            "{} folders hold all of the driver's files: {}",
+            many.len(),
+            listed(many, |f| shown(f))
+        )),
+    }
+}
+
+/// The first of [`DRIVER_FILES`].
+const fn first_file() -> &'static str {
+    let [first, ..] = DRIVER_FILES;
+    first
+}
+
+/// `name` as text if a driver's folder can have it: 1 to [`MAX_NAME`] ASCII letters and digits,
+/// `.`, `_` and `-`.
+fn plain_name(name: &[u8]) -> Option<&str> {
+    let plain = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-');
+    if name.is_empty() || name.len() > MAX_NAME || !name.iter().all(plain) {
+        return None;
+    }
+    std::str::from_utf8(name).ok()
+}
+
+fn shown(found: &Found) -> String {
+    String::from_utf8_lossy(&found.name).into_owned()
+}
+
+/// The first [`MAX_SHOWN`] of `items`, each as `text` says it, and how many more there are.
+fn listed<T>(items: &[T], text: impl Fn(&T) -> String) -> String {
+    let named: Vec<String> = items.iter().take(MAX_SHOWN).map(text).collect();
+    let rest = items.len().saturating_sub(named.len());
+    let more = match rest {
+        0 => String::new(),
+        n => format!(", and {n} more"),
+    };
+    format!("{}{more}", named.join(", "))
+}
+
+/// The file `name` in `folder`: opened, checked on that descriptor, and hashed.
+fn take(folder: &Step, name: &str, owners: &[u32]) -> Result<DriverFile, CardError> {
+    let path = folder.path.join(name);
+    let refused = |why: &str| CardError::Driver(format!("{}: {why}", path.display()));
+    // NONBLOCK: what is there is judged below, and the open must not wait for it.
+    let fd = beneath(&folder.fd, name, OFlags::RDONLY | OFlags::NONBLOCK)
+        .map_err(|e| refused(&e.to_string()))?;
+    let st = rustix::fs::fstat(&fd).map_err(|e| refused(&e.to_string()))?;
+    let size = file_size(&st).map_err(|e| refused(&e))?;
+    owned(&st, owners).map_err(refused)?;
+    let digest = hash(std::fs::File::from(fd), size).map_err(|e| refused(&e))?;
+    Ok(DriverFile {
+        dev: st.st_dev,
+        ino: st.st_ino,
+        digest,
+        path,
+    })
+}
+
+/// The size of a file that may be hashed: a regular one of at most [`MAX_FILE`] bytes.
+fn file_size(st: &Stat) -> Result<u64, String> {
+    if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+        return Err("not a regular file".to_owned());
+    }
+    match u64::try_from(st.st_size) {
+        Ok(size) if size <= MAX_FILE => Ok(size),
+        _ => Err(format!("larger than {MAX_FILE} bytes")),
+    }
+}
+
+/// The SHA-256 of `file`, which must hold exactly `size` bytes: at most one more is read, never
+/// the rest of a file that grows.
+fn hash(file: std::fs::File, size: u64) -> Result<Digest, String> {
+    let mut file = file.take(size.saturating_add(1));
+    let mut hasher = Hasher::default();
+    let mut buf = vec![0; CHUNK];
+    loop {
+        let n = file.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(buf.get(..n).unwrap_or_default());
+    }
+    if hasher.bytes() == size {
+        Ok(hasher.finish())
+    } else {
+        Err("changed while it was read".to_owned())
+    }
+}
+
+#[cfg(test)]
+#[path = "card_tests.rs"]
+mod tests;
