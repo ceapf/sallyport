@@ -16,7 +16,7 @@
 //! `session.start` append binds nothing, writes a best-effort `session.stop` (`start-failed`: the
 //! entry may have reached the log) and stops the workspace; any failure after it ends the session
 //! with `start-failed`. Every `session.start` gets one `session.stop`, never two (one that the log
-//! refuses is not tried again, #608). A start
+//! refuses gets one more try before `session.closed`, but for that best-effort one). A start
 //! runs in its own task: a caller that goes away mid-start leaves nothing half-made. Before the
 //! launch, after it and after `session.start` it looks whether its client left, `sallyd` stops or
 //! the session's time ran out ([`super::cause`]), and then ends the session for that reason.
@@ -818,6 +818,7 @@ impl Registry {
                 replies: Vec::new(),
                 requests: rx,
                 reason,
+                record: None,
                 crashes: None,
             })
             .await;

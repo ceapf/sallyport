@@ -53,7 +53,7 @@ async fn a_write_overtaken_by_the_seal_is_refused_and_noted() {
         async move { rec.append(note(&rec, "approval.decide")).await }
     });
     writing(&rec, 1).await;
-    *held = true;
+    *held = Last::Sealed;
     drop(held);
     assert!(!write.await.unwrap());
     assert!(sink.events().is_empty());
@@ -80,7 +80,7 @@ async fn an_aborted_callers_refused_write_is_still_noted() {
     writing(&rec, 1).await;
     caller.abort();
     let _ = caller.await;
-    *held = true;
+    *held = Last::Sealed;
     drop(held);
     writing(&rec, 0).await;
     assert!(sink.events().is_empty());

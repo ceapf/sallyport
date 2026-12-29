@@ -1877,9 +1877,10 @@ ended or its stop has failed.
 A failed `session.start` append binds nothing, writes a best-effort `session.stop`
 (`start-failed`: the entry may have reached the log) and stops the workspace. Any failure after it
 ends the session with reason `start-failed`. Every `session.start` gets one `session.stop`, never
-two; one that the log refuses is not tried again (not covered, #608), and is an oplog line unless
-the start's own entry was refused before it, which is one. Every workspace the registry received gets exactly one `session.closed` once its stop is confirmed,
-including one whose session never started (`start-failed`, or what ended its start).
+two; one that the log refuses is an oplog line and gets one more try once the containers are gone
+("Stop order", step 8). The best-effort one is not tried again: the refused `session.start`
+before it is the oplog line. Every workspace the registry received gets exactly one
+`session.closed` once its stop is confirmed, including one whose session never started (`start-failed`, or what ended its start).
 
 **What ends a start.** A start looks for a reason to end (`session/cause.rs`) before anything is
 launched, once the workspace is, and after `session.start`: its client left (`disconnect`),
@@ -2023,7 +2024,9 @@ further effect):
 8. Once all succeeded (each container confirmed gone, the tunnels closed, the session
    released), `Launcher::confirm` checks that nothing of an instance or a harness is left, removes the
    session's socket directory and gives the `Confirmed` token (in rounds as above, with the same
-   pauses): `session.closed {reason}`, actor
+   pauses). A `session.stop` that the log refused in step 6 gets one more try here, through the same
+   writer and with the same arguments, and none after it; one that is in the log, or that may be
+   there, is not written again. Then `session.closed {reason}`, actor
    `sallyd`, the session's last entry (#94), then the session's secrets leave the
    logs' redactors (`Launcher::close`, which takes the token). Only then does the session
    leave the live set and are the stops answered, so a shutdown asking meanwhile waits for its
@@ -2032,8 +2035,8 @@ further effect):
 So after `session.stop` nothing agent-originated of the session is written: no `tool.*`,
 `approval.*` or `rpc.*` entry, whatever its `in_flight`. `sandbox.exec` and
 `sandbox.exec_result` are entries of the session's handle too, so they never follow
-`session.stop` either. Teardown entries follow it: `sandbox.*` (`sandbox.stop` always
-does), the watchdog's (`session.resource_limit`, `session.kill_failed`), an `infer.refuse` that was
+`session.stop` either. Teardown entries follow it, or stand before one that was written at its second
+try: `sandbox.*` (`sandbox.stop` always among them), the watchdog's (`session.resource_limit`, `session.kill_failed`), an `infer.refuse` that was
 being written, and egress closes (#95, `session-stopped` for a tunnel still open). `session.closed` follows them, and nothing of the
 session follows it (RT-AUD-03), except a next start's `session.unaudited_stop` (below) and entries
 of the session's proxy still outstanding at teardown (TODO(#156)): an append that still waited or ran when the egress stop's second bound

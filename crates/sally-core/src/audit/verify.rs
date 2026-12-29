@@ -4,10 +4,10 @@
 //!
 //! A good log's report also names the sessions with a start and no end: a `session.start` and no
 //! `session.closed`. That entry alone ends a session, since it is written once the containers are
-//! confirmed gone. A `session.stop` does not: it comes before that. Such a session may still be
-//! running. Or nothing wrote its end, and nothing ever will: its `sallyd` was killed, the machine
-//! restarted, the task that runs the session crashed, a shutdown could not confirm its container
-//! gone, or the entry could not be written (the operational log tells of the last three).
+//! confirmed gone. A `session.stop` does not: it mostly comes before that. Such a session may
+//! still be running. Or nothing wrote its end, and nothing ever will: its `sallyd` was killed, the
+//! machine restarted, the task that runs the session crashed, a shutdown could not confirm its
+//! container gone, or the entry could not be written (the operational log tells of the last three).
 //!
 //! Safe to run beside a live writer: the head is read **first**, and the log may run one entry
 //! past it (the writer appends an entry and then updates the head), while a log that ends before
