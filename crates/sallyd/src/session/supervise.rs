@@ -21,8 +21,9 @@
 //! 6. a recorded session's recording is closed, on the time that the stop has for its entries
 //!    (below); then the seal: the session's audit handle stops admitting writes, those in
 //!    flight get what is left of the same deadline and of the stop's limit (below), then the one
-//!    `session.stop {reason, in_flight}` is written, with what a recording that closed in time holds, and every later write of the handle fails
-//!    (an oplog line names its session and event);
+//!    `session.stop {reason, in_flight}` is written, with what a recording that closed in time
+//!    holds, and every later write of the handle fails (an oplog line names its session and
+//!    event);
 //! 7. the containers, each in rounds of its own of a bounded number of attempts, until every one
 //!    is confirmed gone (`retry_stop`, `rounds.rs`). The stops begin in order, the harness's, the
 //!    instance's, the workspace's, and none waits for another to end: one try at the harness's

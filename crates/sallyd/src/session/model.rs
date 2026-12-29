@@ -195,8 +195,9 @@ impl Model {
     }
 
     /// Resolves once the engine of a served model is lost, a chat with it could not be recorded, or
-    /// the harness has ended by itself; the first of these that is known, in this order. An engine that is not served yet is its start's to
-    /// report, and so is a harness whose connections are not taken.
+    /// the harness has ended by itself; the first of these that is known, in this order. An engine
+    /// that is not served yet is its start's to report, and so is a harness whose connections are
+    /// not taken.
     pub(super) async fn ended(&mut self) -> Ended {
         let Self {
             instance,

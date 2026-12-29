@@ -113,6 +113,13 @@ fn all(c: &Cx, event: &str) -> Vec<Value> {
     all.filter(|(e, _)| e == event).map(|(_, a)| a).collect()
 }
 
+/// Every entry so far as text, its arguments included.
+fn entries(c: &Cx) -> String {
+    let all = c.x.events.all().into_iter();
+    all.map(|(event, args)| format!("{event} {args}\n"))
+        .collect()
+}
+
 /// A create that has to go well: its session's id.
 async fn created(w: &mut Wire, params: Value) -> String {
     let r = w.call("sessions.create", params).await;
@@ -126,7 +133,8 @@ async fn stopped(w: &mut Wire, id: &str) {
 }
 
 /// The create with `params` is refused for `reason`: the request and its refusal are its only two
-/// entries, no folder of a session is there, and no container. Answers the refusal's detail.
+/// entries, so no container was launched, which has one of its own before, and no folder of a
+/// session is there. Answers the refusal's detail.
 async fn refused(c: &Cx, w: &mut Wire, params: Value, reason: &str) -> String {
     let before = (c.x.events.all().len(), folders(c));
     let r = w.call("sessions.create", params).await;
@@ -138,8 +146,9 @@ async fn refused(c: &Cx, w: &mut Wire, params: Value, reason: &str) -> String {
     assert_eq!((&**asked, &**told), ("rpc.request", "session.refuse"));
     assert_eq!(entry["reason"], reason, "{entry}");
     assert_eq!(folders(c), before.1, "{reason}");
-    let said = c.x.events.debug().concat() + &r.to_string();
+    let said = entries(c) + &r.to_string();
     assert!(!said.contains(&hex(&KEY)), "{reason}: the key is in {said}");
+    assert!(said.contains(reason), "control: what the entries say");
     entry["detail"].as_str().unwrap().to_owned()
 }
 
@@ -254,8 +263,9 @@ fn rt_aud_08_the_log_names_the_key_that_is_configured_at_the_create() {
     });
 }
 
-/// A recorded session is the only one: it does not start beside another, and nothing starts beside
-/// it. Control: in-test, each of the two starts once the other has gone.
+/// A recorded session is the only one: it does not start beside another, which is said before a
+/// look for its model, and nothing starts beside it. Control: in-test, each of the two starts once
+/// the other has gone.
 #[test]
 fn rt_aud_08_a_recorded_session_lives_alone() {
     rt().block_on(async {
@@ -267,6 +277,11 @@ fn rt_aud_08_a_recorded_session_lives_alone() {
         let first = created(&mut w, plain.clone()).await;
         let p = recorded(&model, OWNER[0]);
         refused(&c, &mut w, p.clone(), "recording-not-alone").await;
+        // No library here has this one.
+        let digest = "0".repeat(64);
+        let none = json!({"kind": "library", "digest": digest, "templates": digest});
+        let absent = recorded(&none, OWNER[0]);
+        refused(&c, &mut w, absent, "recording-not-alone").await;
         stopped(&mut w, &first).await;
 
         let id = created(&mut w, p.clone()).await;
@@ -279,12 +294,130 @@ fn rt_aud_08_a_recorded_session_lives_alone() {
     });
 }
 
+/// [`engines`] whose podman is the script `body` in the new folder `dir`, which it is given with
+/// the real one's path. `$v` in it is the command that podman is asked for.
+fn engines_over(dir: &Path, body: impl FnOnce(&str, &str) -> String) -> Cx {
+    let _ = std::fs::remove_dir_all(dir);
+    std::fs::create_dir_all(dir).unwrap();
+    let wrapped = |real: &Path| {
+        wrap_podman(dir, real, |at, real| {
+            let own = body(at, real);
+            format!(
+                "#!/bin/sh\nv=; skip=\nfor a; do\n\
+                 if [ -n \"$skip\" ]; then skip=; continue; fi\n\
+                 case \"$a\" in --*) [ -z \"$v\" ] && skip=1 ;; *) [ -z \"$v\" ] && v=$a ;; esac\n\
+                 done\n\
+                 {own}\n\
+                 exec '{real}' \"$@\"\n"
+            )
+        })
+    };
+    cx_logging(
+        test_image(),
+        |x| {
+            *x = Lx::with_podman(wrapped);
+            x.events.clone()
+        },
+        Some(as_engine(engine_image("valid"))),
+        |_| {},
+    )
+}
+
+/// A folder of the test `name` for [`engines_over`], removed when the guard drops.
+fn scratch(name: &str) -> (PathBuf, RemoveOnDrop) {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("control-recording-{name}-{}", std::process::id()));
+    (dir.clone(), RemoveOnDrop(dir))
+}
+
+/// What a failed start left behind counts as a session: while its container cannot be removed, no
+/// recorded session starts, and the refusal names whose it is. Control: in-test, the same create
+/// goes well once the container has gone.
+#[test]
+fn rt_aud_08_a_recorded_session_does_not_start_beside_what_a_failed_start_left() {
+    let (dir, _cleanup) = scratch("left");
+    rt().block_on(async {
+        let c = engines_over(&dir, |at, _| {
+            format!(
+                "if [ -e '{at}/stuck' ]; then case \"$v\" in start|kill|rm) exit 125 ;; esac; fi"
+            )
+        });
+        let mut w = c.connect();
+        let model = stored(&c, &mut w, &gguf("left-behind")).await;
+        owned_by(&c, OWNER[0]);
+        std::fs::write(dir.join("stuck"), b"").unwrap();
+        let r = w.call("sessions.create", json!({"manifest": HEADER})).await;
+        assert!(r.get("error").is_some(), "{r}");
+        let left = c.x.launcher.unconfirmed_containers();
+        assert_eq!(left.len(), 1, "control: a container may be there: {r}");
+        assert!(c.reg.list().is_empty(), "control: no session lives");
+
+        let p = recorded(&model, OWNER[0]);
+        // Not `refused`: the removal's tries may write entries of their own meanwhile.
+        let r = w.call("sessions.create", p.clone()).await;
+        assert_eq!(r["error"]["data"]["reason"], "recording-not-alone", "{r}");
+        let told = all(&c, "session.refuse").pop().unwrap();
+        assert_eq!(told["reason"], "recording-not-alone", "{told}");
+        let said = told["detail"].as_str().unwrap();
+        assert!(said.contains(&*left[0]), "{said}");
+
+        std::fs::remove_file(dir.join("stuck")).unwrap();
+        let gone = || c.x.launcher.unconfirmed_containers().is_empty();
+        until_done(&c.x, "the container's removal", gone).await;
+        let id = created(&mut w, p).await;
+        stopped(&mut w, &id).await;
+        c.x.assert_no_crash();
+    });
+}
+
+/// A session whose recording's file cannot be made does not start: something has its name already,
+/// and that is left as it is. The workspace is removed, and there is no `session.start`. The next
+/// recorded session starts, so the failed one has given its place back.
+#[test]
+fn rt_aud_08_a_session_whose_recording_cannot_be_made_does_not_start() {
+    let (dir, _cleanup) = scratch("taken");
+    rt().block_on(async {
+        // The session's folder is there when its workspace is started.
+        let c = engines_over(&dir, |at, _| {
+            format!(
+                "if [ \"$v\" = start ] && [ -e '{at}/sessions' ]; then\n\
+                 for s in \"$(cat '{at}/sessions')\"/*; do echo taken >\"$s/record\"; done; fi"
+            )
+        });
+        let mut w = c.connect();
+        let model = stored(&c, &mut w, &gguf("taken")).await;
+        owned_by(&c, OWNER[0]);
+        let sessions = c.x.f.root.join(DATA).join("sessions");
+        std::fs::write(dir.join("sessions"), sessions.to_str().unwrap()).unwrap();
+        let p = recorded(&model, OWNER[0]);
+        let r = w.call("sessions.create", p.clone()).await;
+        assert_eq!(r["error"]["data"]["reason"], "start-failed", "{r}");
+        assert!(r.to_string().contains("recording"), "{r}");
+        assert_eq!(c.x.events.args("session.start"), None);
+        assert_eq!(all(&c, "sandbox.launch").len(), 1, "control: a workspace");
+        assert_eq!(all(&c, "sandbox.stop").len(), 1);
+        assert!(!c.x.listed(), "a container is left");
+        let [folder] = &folders(&c)[..] else {
+            panic!("control: one session's folder")
+        };
+        let taken = std::fs::read_to_string(folder.join("record")).unwrap();
+        assert_eq!(taken, "taken\n");
+
+        std::fs::remove_file(dir.join("sessions")).unwrap();
+        let id = created(&mut w, p).await;
+        stopped(&mut w, &id).await;
+        c.x.assert_no_crash();
+    });
+}
+
 /// Two chats of a harness, whose file has the request as the engine was sent it and the engine's
 /// answer as it came, with the reasoning that the harness did not get; the log names each chat's
 /// two frames with the chain up to them, and `session.stop` the count and the chain's end. The
-/// file is the user's alone, stays after the stop, and no container of the session has it.
-/// Controls: in-test, the workspace does see the staged folder beside the file, and the same
-/// session without the setting has no file and no word of one in its entries.
+/// file is the user's alone, stays after the stop, and no container of the session has it or a
+/// folder above it. Neither the file nor an entry has the session's key. Controls: in-test, the
+/// workspace does see the staged folder beside the file, the file has the locked copy and an entry
+/// its SHA-256, and the same session without the setting has no file and no word of one in its
+/// entries.
 #[test]
 fn rt_aud_08_a_recorded_chat_is_in_the_file_as_the_log_says() {
     rt().block_on(async {
@@ -318,6 +451,12 @@ fn rt_aud_08_a_recorded_chat_is_in_the_file_as_the_log_says() {
                 let rest = &told[n + folder.len()..];
                 assert!(rest.starts_with("/stage"), "{name}: {rest}");
                 stages += 1;
+            }
+            // The fourth field is the folder of the file system that is mounted. "/" says nothing:
+            // it is that of every tmpfs and overlay too.
+            for line in told.lines() {
+                let root = line.split(' ').nth(3).unwrap();
+                assert!(root == "/" || !at.starts_with(root), "{name}: {line}");
             }
         }
         assert!(stages > 0, "control: the stage is mounted");
@@ -356,12 +495,21 @@ fn rt_aud_08_a_recorded_chat_is_in_the_file_as_the_log_says() {
         assert_ne!(told[0]["chain"], told[1]["chain"]);
         let stop = all(&c, "session.stop").pop().unwrap();
         assert_eq!(stop["recorded"], json!({"frames": 4, "chain": chain}));
-        // Only the owner's key opens it: nothing of the chats is in the file as text.
+        // Only the owner's key opens it: nothing of the chats is in the file as text, and the
+        // session's key is in neither the file nor an entry, raw or in hex.
         let bytes = std::fs::read(&at).unwrap();
+        let entries = entries(&c);
+        let has = |all: &[u8], wanted: &[u8]| all.windows(wanted.len()).any(|w| w == wanted);
         for text in ["Say hello.", "hm hm ", "max_tokens"] {
-            let found = bytes.windows(text.len()).any(|w| w == text.as_bytes());
-            assert!(!found, "{text}");
+            assert!(!has(&bytes, text.as_bytes()), "{text}");
         }
+        for (place, all) in [("file", &bytes[..]), ("entries", entries.as_bytes())] {
+            assert!(!has(all, &KEY), "the key is in the {place}");
+            assert!(!has(all, hex(&KEY).as_bytes()), "its hex is in the {place}");
+        }
+        assert!(has(&bytes, LOCKED), "control: the locked copy");
+        let sum = common::sha256_of(std::str::from_utf8(LOCKED).unwrap());
+        assert!(has(entries.as_bytes(), sum.as_bytes()), "control: its sum");
 
         let from = c.x.events.all().len();
         let plain = json!({"manifest": HEADER, "model": model});
@@ -460,6 +608,10 @@ fn rt_aud_08_a_stopped_chat_has_its_request_and_its_end_in_the_file() {
         assert_eq!(told[0]["recorded"], both);
         let stop = all(&c, "session.stop").pop().unwrap();
         assert_eq!(stop["recorded"], json!({"frames": 2, "chain": chain}));
+        let events = c.x.events.list();
+        let ends = ["llm.response", "session.stop", "sandbox.stop"];
+        let ends = ends.map(|e| events.iter().position(|had| had == e).unwrap());
+        assert!(ends.is_sorted(), "{events:?}");
         c.x.assert_no_crash();
     });
 }

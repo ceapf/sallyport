@@ -305,10 +305,15 @@ struct RigLeft {
 }
 
 /// A chat that is dropped, by its peer or by the server's stop, is given up at the engine at once;
-/// whoever waits for it is answered once its end is in the file, by its name.
+/// whoever waits for it is answered once its end is in the file, by its name. A stop that comes
+/// since the engine is lost is told as that, as the chat's entry tells it.
 #[tokio::test]
 async fn a_dropped_chat_is_answered_once_its_end_is_written() {
-    for (name, stops, end) in [("peer", false, "peer-gone"), ("stop", true, "stopped")] {
+    for (name, stops, end) in [
+        ("peer", false, "peer-gone"),
+        ("stop", true, "stopped"),
+        ("lost", true, "unreachable"),
+    ] {
         let (server, mut r) = server(rig(name).await);
         let (leave, left) = oneshot::channel::<()>();
         let asked = chat("hi");
@@ -326,6 +331,9 @@ async fn a_dropped_chat_is_answered_once_its_end_is_written() {
         let mut conn = soon(r.conns.recv()).await.unwrap();
         request(&mut conn).await;
         let held = r.kept.recording.hangs();
+        if name == "lost" {
+            server.engine_lost();
+        }
         if stops {
             server.stop.send_replace(true);
         } else {

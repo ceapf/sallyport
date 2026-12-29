@@ -212,7 +212,8 @@ fn refusing(tag: &str) -> Fake {
 
 /// A run whose manifest asks for a recording draws a key and has it locked by the program beside
 /// the binary, once the launch was agreed to. `sallyd` is sent that key, what the program answered
-/// and the fingerprint of the key it locked to, once: a refused create is not tried again. While
+/// and the fingerprint of the key it locked to, once: a refused create is not tried again. That
+/// program has the key from its pipe, and none of it as an argument or in its environment. While
 /// `sally` holds the key, no other process of the user can read it there. Control: the same reader
 /// finds it in a process that is not hardened and that was given the same bytes.
 #[test]
@@ -258,6 +259,10 @@ fn rt_aud_08_a_recordings_key_cannot_be_read_from_the_client() {
         assert!(Instant::now() < end, "{} bytes of {whole}", given.len());
         std::thread::sleep(Duration::from_millis(20));
     };
+    // The pipe is the only way that it was given anything: its one argument is the step's name.
+    let kept = |name: &str| std::fs::read(bin.join(name)).unwrap();
+    assert_eq!(String::from_utf8_lossy(&kept("args")), "1:lock\n");
+    assert_eq!(String::from_utf8_lossy(&kept("env")), "");
     let key = &given[whole - 32..];
     let refused = in_memory(run.pid(), key).unwrap_err();
     assert_eq!(refused.kind(), std::io::ErrorKind::PermissionDenied);

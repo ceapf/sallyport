@@ -1174,8 +1174,9 @@ request is `-32000` with `data`
   no key (`recording-not-configured`), and one whose key is not the one that the client names
   (`recording-key-differs`, both SHA-256 in `detail`). That finds two programs that read different
   files; `sallyd` cannot see from the locked copy which key it is for. A recorded session is the
-  only one: beside another it is refused `recording-not-alone`, and any create beside it
-  `recorded-session-live`. `sally` sends a refused create once.
+  only one: beside another it is refused `recording-not-alone`, also while the containers of a
+  start that failed may still be there, and any create beside it `recorded-session-live`. `sally`
+  sends a refused create once.
 - `{kind: "scripted", script, driven: true}`. `script` is JSON Lines text of at most 256 KiB
   (`sally_proto::MAX_SCRIPT_BYTES`; `sallyd` opens no file), parsed whole before anything
   launches: each line is exactly one of `{"content"}`, `{"tool_calls": [{name, arguments}]}`
@@ -1828,8 +1829,9 @@ engine and the harness get the same bytes as without it.
   `llm.response` has the value with its chat's last frame, `session.stop` the last one. The sums
   need no secret, so a changed frame can be named without the owner's key; the chain finds a file
   that was written anew with right sums. Neither holds against someone who can write the log too.
-- *The file's care.* It is new, 0600, reached through no link, and synced with its folder and the
-  one above before `session.start`; a start that cannot make it fails. Before and after each frame
+- *The file's care.* It is new, 0600, and its own name is not followed if it is a link; the folder
+  it is in was made and checked for the session. It is synced with that folder and the one above
+  before `session.start`; a start that cannot make it fails. Before and after each frame
   `sallyd` looks whether the name still leads to the file it holds, with one link and the length
   it wrote. No container mounts it.
 - *When it cannot go on.* A frame that cannot be written, or a file that is not as it was written,
@@ -2055,8 +2057,8 @@ start is answered.
   session stops, for every combination of roles and as if one stop followed the other (a relation
   test): the stops run side by side, but podman's own locks can still make one wait for another.
   The stop's wait for its audit entries is one of the timed ones (1 s in all, below).
-  Untimed waits are outside it: the launch's own audit appends and `session.start`, the wait for
-  operations in flight past the drain that do more than wait for an entry of theirs, and a
+  Untimed waits are outside it: the launch's own audit appends and `session.start`, the making of a
+  recording's file with its three syncs, the wait for operations in flight past the drain that do more than wait for an entry of theirs, and a
   file-system call blocked in a stage walk or `statvfs`. A session whose launch tail or stop meets one of them,
   or podman hanging past the budget, may instead end `relay-lost`, by the backstop (fail
   closed).
@@ -2065,6 +2067,10 @@ start is answered.
 - `model-lost`: the engine of the session's model was lost, by its backend's word (§4.4) or since
   it ended by itself, also between two chats. `infer.unload` names the cause. No engine is
   started again.
+- `record-failed`, `record-full`: a chat of a recorded session could not be recorded, or the longest
+  answer would no longer fit in its recording (§4.4). When the backend tells of the engine's loss at
+  the same moment, the session's reason is `model-lost`, and the chat's `llm.response` still has its
+  own. When the engine or the harness only ends at that moment, the recording's reason stands.
 - `harness-exit`: the session's harness ended by itself, whatever its `harness.exit` says (§3.5).
   When the engine is lost at the same moment, `model-lost`. One that the watchdog killed does not
   end its session so.

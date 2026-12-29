@@ -185,7 +185,12 @@ impl<B: Backend> Llm<B> {
         };
         let stop = async {
             until_true(self.stop.subscribe()).await;
-            recorded.cut_by(End::Stopped);
+            // As the chat's entry says it.
+            recorded.cut_by(if self.lost.load(Ordering::SeqCst) {
+                End::Unreachable
+            } else {
+                End::Stopped
+            });
         };
         let asked = tokio::select! {
             biased;
