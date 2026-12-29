@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # tests/scripts/install_nextest_test.sh — scripts/install-nextest.sh installs the one binary of an
-# archive with the given sum; with any other sum, a failed download or a link in the binary's
-# place it installs nothing, and with a wrong sum it never opens the archive. The download is
-# https only, also after a redirect, with a size and a time limit and no proxy of the caller's.
+# archive with the given sum; with any other sum, a failed download or a link or a folder in the
+# binary's place it installs nothing, and with a wrong sum it never opens the archive. The download
+# is https only, also after a redirect, with a size and a time limit and no proxy of the caller's.
 # No network: curl is a stand-in. Runs via `make test-scripts`.
 set -euo pipefail
 
@@ -10,13 +10,17 @@ root="$(cd "$(dirname "$0")/../.." && pwd)"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 mkdir "$tmp/bin" "$tmp/work" "$tmp/files" "$tmp/linked"
+mkdir -p "$tmp/folder/cargo-nextest"
 
-# The archives: the binary beside a file that nobody asked for, and a link in the binary's place.
+# The archives: the binary beside a file that nobody asked for, a link in the binary's place, and a
+# folder there that holds the binary.
 printf '#!/bin/sh\necho "cargo-nextest 1.2.3"\n' >"$tmp/files/cargo-nextest"
 echo other >"$tmp/files/other"
 tar -czf "$tmp/good.tar.gz" -C "$tmp/files" cargo-nextest other
 ln -s /bin/sh "$tmp/linked/cargo-nextest"
 tar -czf "$tmp/link.tar.gz" -C "$tmp/linked" cargo-nextest
+cp "$tmp/files/cargo-nextest" "$tmp/folder/cargo-nextest/"
+tar -czf "$tmp/folder.tar.gz" -C "$tmp/folder" cargo-nextest
 
 # The stand-ins: curl notes its arguments and environment and "downloads" $tmp/archive; tar notes
 # its arguments and does its work.
@@ -107,6 +111,11 @@ read -r linked _ < <(sha256sum "$tmp/link.tar.gz")
 cp "$tmp/link.tar.gz" "$tmp/archive"
 run 1 "a link in the binary's place" "no regular file" 1.2.3 "$linked" "$tmp/to"
 nothing "a link in the binary's place"
+
+read -r folder _ < <(sha256sum "$tmp/folder.tar.gz")
+cp "$tmp/folder.tar.gz" "$tmp/archive"
+run 1 "a folder in the binary's place" "no regular file" 1.2.3 "$folder" "$tmp/to"
+nothing "a folder in the binary's place"
 
 rm "$tmp/archive"
 run 1 "a failed download" "download failed" 1.2.3 "$sum" "$tmp/to"
