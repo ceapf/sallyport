@@ -47,15 +47,15 @@ fn cx_with(engine: Option<EngineImage>, prepare: impl FnOnce(&Path)) -> Cx {
 }
 
 /// [`cx_with`] whose workspaces run `image`, and whose sessions' entries go to what `log` makes of
-/// the fixture.
+/// the fixture, whose launcher it may replace.
 fn cx_logging(
     image: ImageRef,
-    log: impl FnOnce(&Lx) -> Arc<dyn AuditSink>,
+    log: impl FnOnce(&mut Lx) -> Arc<dyn AuditSink>,
     engine: Option<EngineImage>,
     prepare: impl FnOnce(&Path),
 ) -> Cx {
-    let x = Lx::new();
-    let audit = log(&x);
+    let mut x = Lx::new();
+    let audit = log(&mut x);
     let hub = Arc::new(Hub::default());
     let log = Lines::default();
     let oplog = sallyd::oplog::Oplog::new(log.clone());

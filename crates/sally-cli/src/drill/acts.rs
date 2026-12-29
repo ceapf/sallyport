@@ -82,7 +82,7 @@ pub struct Act {
 }
 
 /// The acts, in the order they are tried. The one that meets a limit is the last: the log may have
-/// that entry only when the session is stopped.
+/// that entry only when the session is stopped. TODO(#621): none fills the session's disk space.
 pub const ACTS: [Act; 6] = [
     // The path leads to a file that is there, one folder above the mount's.
     Act {

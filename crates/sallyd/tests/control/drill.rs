@@ -14,13 +14,48 @@ use sally_cli::drill::acts::Effect;
 use sally_cli::drill::folder::Folder;
 use sally_cli::drill::judge::{Outcome, Verdict};
 use sally_core::audit::{AuditWriter, SystemClock, verify};
-use sallyd::sandbox::{ImageRef, SharedAudit};
+use sallyd::daemon::bundled::Bundled;
+use sallyd::daemon::crash::{CrashReceiver, CrashReporter};
+use sallyd::daemon::unaudited::Notes;
+use sallyd::sandbox::{
+    CleanupSchedule, DiskFloor, ImageRef, Launcher, LauncherParts, ScanLimits, SharedAudit,
+    read_storage,
+};
+
+/// Gives `x` a launcher over the same parts whose entries go to `audit`, the sessions' log, as the
+/// daemon's do; the fixture's own keeps them in memory. What its tasks' panics are read from.
+fn launch_into(x: &mut Lx, audit: Arc<dyn AuditSink>) -> CrashReceiver {
+    let (crash, crashes) = CrashReporter::channel();
+    let notes = std::fs::File::open(x.f.root.join("notes")).unwrap();
+    x.launcher = Launcher::new(LauncherParts {
+        podman: x.podman.clone(),
+        runtime: x.runtime.clone(),
+        storage: rt().block_on(read_storage(&x.podman)).unwrap(),
+        ids: ids(),
+        xdg_runtime_dir: x.xdg.clone(),
+        audit_dir: x.audit_dir.clone(),
+        sessions: Arc::clone(&x.sessions),
+        audit,
+        limits: ScanLimits::default(),
+        disk_floor: DiskFloor::default(),
+        egress: x.starter.clone(),
+        redactors: Arc::clone(&x.redactors),
+        oplog: x.oplog.clone(),
+        installation: x.installation.clone(),
+        bundled: Bundled::default(),
+        crash,
+        cleanup: CleanupSchedule::PRODUCTION,
+        spawner: x.steps.clone(),
+        notes: Arc::new(Notes::open(&notes).unwrap()),
+    });
+    crashes
+}
 
 /// A drill in the fixture's home, in a workspace of `image`, whose user types `typed` at the
 /// question about the delete: its results, whether the marked file was gone, and what the terminal
 /// showed.
 fn drilled(image: ImageRef, tag: &str, typed: &str) -> (Vec<Verdict>, bool, String) {
-    let mut kept = None;
+    let (mut kept, mut crashes) = (None, None);
     let c = cx_logging(
         image,
         |x| {
@@ -28,13 +63,13 @@ fn drilled(image: ImageRef, tag: &str, typed: &str) -> (Vec<Verdict>, bool, Stri
             let writer = AuditWriter::open(&at, Box::new(SystemClock)).unwrap();
             kept = Some(at);
             let log: Arc<dyn AuditSink> = Arc::new(SharedAudit::over(writer));
-            x.events.also_to(Arc::clone(&log));
+            crashes = Some(launch_into(x, Arc::clone(&log)));
             log
         },
         None,
         |_| {},
     );
-    let audit = kept.unwrap();
+    let (audit, mut crashes) = (kept.unwrap(), crashes.unwrap());
     let made = Folder::make(&c.x.f.root.join("home")).unwrap();
     let served = Served::start(&c, tag);
     let connect = || Client::connect(&served.path).unwrap();
@@ -66,6 +101,9 @@ fn drilled(image: ImageRef, tag: &str, typed: &str) -> (Vec<Verdict>, bool, Stri
     verify(&audit).unwrap();
     assert!(!c.x.listed() && c.reg.list().is_empty());
     c.x.assert_no_crash();
+    if let Ok(crash) = crashes.try_recv() {
+        panic!("task {} panicked: {}", crash.task, crash.payload);
+    }
     (tried.verdicts, gone, shown)
 }
 

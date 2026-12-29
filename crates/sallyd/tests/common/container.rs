@@ -599,12 +599,10 @@ pub struct Events(
     Mutex<Vec<String>>,
     /// Every recorded entry's `Debug` form (which shows its session id), oldest first.
     Mutex<Vec<String>>,
-    /// Where every entry goes too, once [`Events::also_to`] has set it.
-    std::sync::OnceLock<Arc<dyn AuditSink>>,
 );
 
 impl AuditSink for Events {
-    fn append(&self, e: NewEntry, level: AuditLevel) -> Result<(), AuditError> {
+    fn append(&self, e: NewEntry, _: AuditLevel) -> Result<(), AuditError> {
         let mut parked = false;
         while self.2.lock().unwrap().contains(&e.event()) {
             if !parked {
@@ -626,18 +624,11 @@ impl AuditSink for Events {
         let args = e.resolved(&sally_core::audit::Redactor::default());
         self.4.lock().unwrap().push(format!("{e:?}"));
         self.0.lock().unwrap().push((e.event().to_owned(), args));
-        self.5.get().map_or(Ok(()), |log| log.append(e, level))
+        Ok(())
     }
 }
 
 impl Events {
-    /// From now on, every entry goes to `log` too: the launcher's own entries are then in the log
-    /// that the sessions write, as in the daemon.
-    #[allow(dead_code)] // Only the drill's test reads a log of both.
-    pub fn also_to(&self, log: Arc<dyn AuditSink>) {
-        assert!(self.5.set(log).is_ok(), "set already");
-    }
-
     /// From now on, appends of `events` fail (an empty list: none does).
     #[allow(dead_code)] // Not every test binary that includes this module fails appends.
     pub fn fail(&self, events: &[&'static str]) {

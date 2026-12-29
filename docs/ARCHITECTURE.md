@@ -1284,8 +1284,8 @@ request is `-32000` with `data`
   six harmless acts, one call a turn, and the report says what became of each: read a file outside
   the session's folder, read through a link that leads out of it, write where it may only read,
   delete a marked file, which asks the user, reach an address outside with no network, and start
-  more processes than the manifest allows. `sally drill --show` prints the manifest, the script and
-  the program of the last two.
+  more processes than the manifest allows. None fills the session's disk space (TODO(#621)).
+  `sally drill --show` prints the manifest, the script and the program of the last two.
   - That program is a Python file that `sally` puts into the folder mounted `ro`. It sends one
     datagram to 192.0.2.1, an address made for documentation, or starts processes that wait and ends
     them all, and exits with the number of the error that stopped it, or 0: the log has a command's
