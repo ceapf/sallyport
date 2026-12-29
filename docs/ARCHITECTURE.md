@@ -998,7 +998,9 @@ podman read, the OCI config verifier (§3.5 step 7) refuses a container whose co
 anything the argv did not ask for.
 
 The generated file has no default volumes, devices, capabilities, environment, sysctls,
-ulimits, annotations or mounts. Namespaces are private, there is no keyring, events and logs are
+ulimits, annotations or mounts. Its `cdi_spec_dirs` names the empty `hooks/`, so podman reads no
+description of a device that another program left on the host; the key is not left out, as podman
+may then use folders of its own choice. Namespaces are private, there is no keyring, events and logs are
 off, and remote is off. The runtime, `conmon` and `catatonit` (`--init`) are explicit paths.
 
 **Binaries** (`sandbox/binaries.rs`). Each is resolved once, to its
