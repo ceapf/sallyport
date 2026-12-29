@@ -41,7 +41,8 @@ runtime:                          # optional; the WORKSPACE container; defaults 
 model:
   ref: library://<name-or-sha256> | any   # required; `any` lets the user pick at launch
   context: 8192                   # tokens; capped by model metadata and VRAM estimate
-  gpu_layers: auto                # auto | integer
+  gpu_layers: auto                # auto | all | integer; auto and 0 are the processor, all is the
+                                  # graphics card, a number above 0 is refused at the start
 
 filesystem:
   mounts: []                      # list of Mount (below); default none
@@ -196,7 +197,7 @@ it only reports). In order:
   controls U+202A to U+202E and U+2066 to U+2069) or of a byte that is not UTF-8, or an escape
   no escaper writes, refuses the launch (exit 1), naming the line and why. Warnings and acknowledged risks decide only which
   lines follow the summary. The last line, just above the question, is the recap, whose
-  digits vary and nothing else but the hosts, as said below:
+  digits vary and nothing else but the hosts and the end, as said below:
   `Recap: N lines above; writable mounts A of B, allowed host rules C, credential grants D, MCP
   servers started at launch E, tools that run unasked F.` `N` counts the lines written above it
   (not terminal rows). `B` counts every mount; `A` each `rw` and `staged` one and each `brokered`
@@ -209,7 +210,8 @@ it only reports). In order:
   allows every public hostname (`host: "*"`) the recap says `allowed hosts: any public hostname`
   in place of `allowed host rules C`; otherwise, when a rule's wildcard needs the same
   acknowledgement (HostRule, below), it says
-  `allowed host rules C (some cover hosts anyone can register)`. No manifest text can start a
+  `allowed host rules C (some cover hosts anyone can register)`. With `model.gpu_layers: all` it
+  ends `tools that run unasked F; the model runs on the graphics card.` No manifest text can start a
   line, so the recap is genuine by its place. `sally manifest summary` prints none.
 - **Consent.** Every launch from a manifest needs it, whatever its warnings. A given
   `--accept-manifest <sha256>` is the consent, on a terminal too, in place of a typed `yes`: it
@@ -287,7 +289,7 @@ consent. A `config.toml` the CLI cannot read fails the launch (2) before anythin
 | `runtime.stage_size` | 1MiB – 1TiB |
 | `runtime.image`, `harness.image` | `<lowercase name>@sha256:<64 lowercase hex>` |
 | `model.ref` | `any` or `library://[a-z0-9._-]{1,128}`, the name not `.` or `..` and not starting with `-` |
-| `model.context` / `gpu_layers` | 1 – 2²⁰ / 0 – 1024 |
+| `model.context` / `gpu_layers` | 1 – 2²⁰ / `auto`, `all` or 0 – 1024 |
 | `network.max_request_bytes` / `max_response_bytes` / `max_connections` | 1KiB–1GiB / 1KiB–16GiB / 1–1024 |
 | `approvals.max_pending` | 1 – 64 |
 | list lengths | mounts ≤ 64, allow rules ≤ 256, MCP servers ≤ 32 |
@@ -515,7 +517,8 @@ shown bare; globs, MCP arguments and the injection header and format are quoted.
 consentable by itself: the launch refuses any shown line holding an escape §1.2 names as
 refused. `description` is not shown. Besides the gates above, the summary
 names, with the default, each of `approvals.timeout`, `approvals.max_pending`,
-`runtime.tmp_size` and `runtime.stage_size` that differs from its default, and, while a host is
+`runtime.tmp_size` and `runtime.stage_size` that differs from its default, `model.gpu_layers` when it
+is `all` or a number above 0, and, while a host is
 reachable, each of `network.max_request_bytes`, `max_response_bytes` and `max_connections`. Each
 secret's line names its injection header and format. A `staged` mount's line says when
 `fs_write`/`fs_delete` change its copy without asking.
@@ -675,7 +678,7 @@ yet (TODO(#231)).
 | (no field) free-space floor, `max(4 GiB, 5 %)` | `sallyd::sandbox` floor, two threads for each session that no stall of the daemon's loop delays: `fstatfs` every 250 ms of every filesystem the sandbox can write to, itself or through the broker (state, `rw` and `brokered` mount roots), and the audit log's directory (every session); the broker's file tools check the floor before each write (`tools::fs::write`) | launch + runtime + each broker write | below the floor: container frozen, or killed if the freeze is not confirmed, within 0.5 s (within about 5 s when a filesystem is slow or does not answer), then audit `session.resource_limit` reason `disk-floor` with what was done (`held`), and session killed; launch refused `disk-floor`; a broker write refused `disk-floor` |
 | `model.ref` | validator (its form, §1); then `sallyd::rpc` (`control_engine.rs`), for a create that names a model of the library: `any` takes that model, `library://<its SHA-256>` that one only; a name is not resolved yet (TODO(#210)). Before them `sally run` (`pick.rs`, §1.2), against its `--model` | `sessions.create`, before the file is hashed | create refused `model-ref` + audit `session.refuse`; by `sally run`: exit 1, nothing sent |
 | `model.context` | validator (its range); then the same, from the hand-off's own parse (`sally_core::model::fit`): the engine's context is this, lowered to the model's training context; the engine's memory for it may be 75% of the host's | `sessions.create`, after the hand-off | lowered: the reply and `session.start` name the context used; an estimate over the bound, or a header that does not say what an engine needs: refused `model-unfit` + audit `model.refuse` |
-| `model.gpu_layers` | validator (its range); then the same: `auto` and 0 are no GPU; any other number is refused until a session can ask for the graphics card (TODO(#116)), and `check_argv` requires `-ngl 0` of an engine on the processor | `sessions.create`, before the file is hashed | create refused `gpu-unsupported` + audit `session.refuse` |
+| `model.gpu_layers` | validator (its range); then `sallyd::rpc` (`control_engine.rs`, `off_the_card`), for every create, whatever its model: `auto` and 0 are the processor, and no update changes that; a number above 0 is refused; `all` asks for the graphics card and is refused for a session with no model of the library, and for every other until engines run on the card (TODO(#116)); `check_argv` requires `-ngl 0` of every engine. The summary has a line for `all`, and one for a number above 0 that says it will be refused | `sessions.create`, before the file is hashed | create refused `gpu-unsupported` + audit `session.refuse` |
 | `model.context` (token limit) | `sallyd::llm` (`body::check`): a request's `max_tokens` / `max_completion_tokens` above it is refused (and 0 always is); absent, the backend is given `model.context` as the bound. For a model of the library it is the engine's context (the row above) | each `llm.sock` request | 400 `token-limit` (0: `bad-value`) + audit `llm.deny` |
 | `filesystem.mounts[].host` | validator (realpath, denylist, is-dir, not-symlink, filesystem kind on WSL) **and again** at launch: the launch scan re-opens the root without following symlinks and compares `st_dev:st_ino`, pins are re-checked before `podman init`, and bind mounts are compared inside the container after `init` (ARCHITECTURE §3.5). Validation only: the mounts of one manifest may not overlap, by path or by directory identity (§1, Mount); the launch re-checks each root's identity, not the overlap | validate + launch | reject / `sandbox.refuse` / `sandbox.mount_mismatch` |
 | `filesystem.mounts[].guest` | validator (`/workspace/…`, no `..`, unique) | validate | reject |

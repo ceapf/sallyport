@@ -25,6 +25,7 @@ use super::types::{
     Approvals, AuditLevel, AuditRecord, BuiltinTool, FetchWrites, Manifest, McpApproval, McpServer,
     MountMode, Network, NetworkMode, Runtime, ShellPolicy,
 };
+use super::units::GpuLayers;
 use super::validate::{EgressRule, ResolvedMount, ValidatedManifest, data_can_leave};
 use crate::text;
 
@@ -54,6 +55,7 @@ const SEARCH_PATH_KEYS: [&str; 3] = ["PATH", "LD_LIBRARY_PATH", "LD_PRELOAD"];
 pub fn summary(v: &ValidatedManifest) -> String {
     let m = v.manifest();
     let mut lines = vec![model_line(m)];
+    lines.extend(card_line(m.model.gpu_layers));
     lines.extend(file_lines(m, v.mounts()));
     lines.push(network_line(m, v));
     lines.extend(network_limit_lines(m, v));
@@ -89,8 +91,9 @@ pub fn summary(v: &ValidatedManifest) -> String {
 /// (RT-MAN-05), so a reader whose earlier lines scrolled away still sees how much there was:
 /// `lines_above` (every line of the block written above it, counted as written lines, not
 /// terminal rows) and what the manifest grants, in numbers. It holds no manifest text, and its
-/// nouns never change form, so only its digits vary, and the hosts, in two more fixed forms, when
-/// a rule is wide open. A genuine recap is the last line before the question; no manifest text can
+/// nouns never change form, so only its digits vary, the hosts, in two more fixed forms, when a
+/// rule is wide open, and the end, in one more when `model.gpu_layers` is `all`: the model runs on
+/// the graphics card. A genuine recap is the last line before the question; no manifest text can
 /// start a line of the block.
 ///
 /// - writable mounts, of all mounts: each `rw` and `staged` mount, and each `brokered` mount when
@@ -116,9 +119,14 @@ pub fn summary(v: &ValidatedManifest) -> String {
 #[must_use]
 pub fn recap(v: &ValidatedManifest, lines_above: usize) -> String {
     let m = v.manifest();
+    // No catch-all, as in `card_line`.
+    let card = match m.model.gpu_layers {
+        GpuLayers::Auto | GpuLayers::Layers(_) => "",
+        GpuLayers::All => "; the model runs on the graphics card",
+    };
     format!(
         "Recap: {lines_above} lines above; writable mounts {} of {}, {}, credential grants {}, \
-         MCP servers started at launch {}, tools that run unasked {}.",
+         MCP servers started at launch {}, tools that run unasked {}{card}.",
         writable_mounts(m, v.mounts()),
         v.mounts().len(),
         allowed_hosts(v.egress()),
@@ -239,6 +247,24 @@ fn model_line(m: &Manifest) -> String {
             "uses the model {}.",
             bare(r.trim_start_matches("library://"))
         ),
+    }
+}
+
+/// What the model's layers ask for beyond the processor. A number above 0 is valid in a manifest
+/// and refused at the start, so its line says that and grants nothing. No catch-all, so a new
+/// value does not compile until the summary names it (RT-MAN-05).
+fn card_line(layers: GpuLayers) -> Option<String> {
+    match layers {
+        GpuLayers::Auto | GpuLayers::Layers(0) => None,
+        GpuLayers::All => Some(
+            "runs the model on the graphics card: the engine reaches the graphics drivers of this \
+             Linux and of Windows (default auto: the processor)."
+                .to_owned(),
+        ),
+        GpuLayers::Layers(n) => Some(format!(
+            "sets model.gpu_layers to {n}, which the start will refuse (default auto: the \
+             processor)."
+        )),
     }
 }
 

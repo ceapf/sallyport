@@ -15,7 +15,7 @@ use sha2::{Digest as _, Sha256};
 use tokio::io::AsyncBufRead;
 
 use super::control::{Conn, Control, closed};
-use super::control_engine::EngineAsked;
+use super::control_engine::{EngineAsked, off_the_card};
 use super::control_line::not_stopped;
 use super::control_methods::{
     DETAIL_CHARS, Done, NotAdmitted, SessionSet, blocking, error_lines, params_of, refusal,
@@ -277,6 +277,11 @@ impl<S: SessionSet> Control<S> {
             }
             None => return Done::Close,
         };
+        let layers = validated.manifest.manifest().model.gpu_layers;
+        let model = library.as_ref().map(|(digest, ..)| digest);
+        if let Some((reason, detail)) = off_the_card(layers, model) {
+            return self.refuse_create(reason, detail, client).await;
+        }
         // Before the model is hashed, and before a session has an id.
         let record = validated.manifest.manifest().audit.record;
         let recorded = record == AuditRecord::Conversation;

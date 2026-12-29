@@ -139,7 +139,7 @@ pub struct Model {
     /// Context length in tokens; clamped later by model metadata and VRAM.
     #[serde(default = "default_context")]
     pub context: u32,
-    /// GPU offload.
+    /// Where the model's layers run: `auto` and 0 are the processor, `all` is the graphics card.
     #[serde(default)]
     pub gpu_layers: GpuLayers,
 }

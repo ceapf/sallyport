@@ -80,6 +80,24 @@ fn the_recap_has_one_fixed_form() {
     );
 }
 
+/// The graphics card is named by a fixed ending, for `all` alone: `auto` and 0 are the processor,
+/// and a number above 0 is refused at the start.
+#[test]
+fn the_recap_names_the_graphics_card_when_it_is_asked_for() {
+    let f = Fixture::new();
+    let plain = recap_of(&f, "", 17);
+    for layers in ["auto", "0", "5"] {
+        let said = recap_of(&f, &format!("  gpu_layers: {layers}\n"), 17);
+        assert_eq!(said, plain, "{layers}");
+    }
+    assert_eq!(
+        recap_of(&f, "  gpu_layers: all\n", 17),
+        "Recap: 17 lines above; writable mounts 0 of 0, allowed host rules 0, credential grants 0, \
+         MCP servers started at launch 0, tools that run unasked 0; the model runs on the graphics \
+         card."
+    );
+}
+
 #[test]
 fn writable_mounts_count_rw_staged_and_brokered_with_a_write_tool() {
     let f = Fixture::new();

@@ -1216,7 +1216,11 @@ request is `-32000` with `data`
   from the secrets store, read afresh for each create through `sally_core::secrets::StoreNames`
   (the type `sally manifest validate|summary` uses too) and only when the manifest names a
   secret; a store that cannot be read refuses the create as `session.refuse` `secret-store`
-  (the store's error, never its text), not as a missing name. A launch refusal is told the launcher's reason and the very detail its
+  (the store's error, never its text), not as a missing name. A valid manifest whose
+  `model.gpu_layers` is neither `auto` nor 0 is refused as `session.refuse` `gpu-unsupported`,
+  whatever the create's model is and before anything starts: a number above 0 always, `all` for a
+  session with no model of the library, and for every other until an engine runs on the graphics
+  card (TODO(#116)). A launch refusal is told the launcher's reason and the very detail its
   `sandbox.refuse` holds (e.g. `no-default-image`, `digest-mismatch`); a launch refusal whose
   `sandbox.refuse` could not be written gets no reply. A launch whose task ended without a
   result (a panic, or the task dropped) is `launch-lost`, with two entries carrying the same
@@ -1235,7 +1239,7 @@ request is `-32000` with `data`
   anything else is not admitted (`-32602`).
 - `{kind: "library", digest, templates}`: a model of the library, by its SHA-256 and that of its
   chat templates as `models.inspect` answers it, 64 lowercase hex digits each. Before the file is
-  read: `model.gpu_layers` other than `auto` or 0 is `gpu-unsupported`; `model.ref` other than
+  read: `model.ref` other than
   `any`, or `library://` with that very digest, is `model-ref` (a name is not resolved yet,
   TODO(#210)); no inference image in `images.lock` is `no-default-image`; each is a
   `session.refuse`. Then the library hands the model off (§3.5): the row and the blob under its

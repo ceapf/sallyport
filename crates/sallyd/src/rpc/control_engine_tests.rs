@@ -156,6 +156,7 @@ async fn a_manifest_no_engine_can_serve_is_refused_before_the_hash() {
     let mut w = f.connect();
     for (reference, more, why) in [
         ("any", "  gpu_layers: 5\n", "gpu-unsupported"),
+        ("any", "  gpu_layers: all\n", "gpu-unsupported"),
         ("library://granite", "", "model-ref"),
     ] {
         let r = w.call("sessions.create", create(&m, reference, more)).await;
@@ -167,13 +168,57 @@ async fn a_manifest_no_engine_can_serve_is_refused_before_the_hash() {
     }
     assert_eq!(
         f.events()[1..],
-        ["session.refuse", "rpc.request", "session.refuse"]
+        [
+            "session.refuse",
+            "rpc.request",
+            "session.refuse",
+            "rpc.request",
+            "session.refuse"
+        ]
     );
     for (reference, more) in [("any", "  gpu_layers: 0\n"), (own.as_str(), "")] {
         let r = w.call("sessions.create", create(&m, reference, more)).await;
         assert_eq!(reason(&r), "not_found", "control: {r}");
     }
     assert!(f.fake.started.lock().unwrap().is_empty());
+}
+
+/// What a manifest asks of the graphics card is refused for every create, whatever its model: the
+/// launch's summary says that a number is, and a session without a model of the library has none to
+/// run there. Each is one entry with its own detail, and nothing starts. Control: `auto` and 0 start
+/// the same creates.
+#[tokio::test]
+async fn a_create_without_a_library_model_is_refused_the_card_too() {
+    const NUMBER: &str = "model.gpu_layers: a number above 0 is not supported: auto and 0 are the \
+                          processor, all is the graphics card";
+    const NO_MODEL: &str = "model.gpu_layers: this session has no model of the library to run on \
+                            the graphics card";
+    let f = fx("engine-card-alone");
+    let mut w = f.connect();
+    let script = json!({"kind": "scripted", "script": "{\"content\": \"hi\"}\n", "driven": true});
+    let ask = |layers: &str, model: &Value| json!({"manifest": format!("{MANIFEST}  gpu_layers: {layers}\n"), "model": model});
+    for model in [json!(null), script] {
+        for (layers, detail) in [("5", NUMBER), ("1", NUMBER), ("all", NO_MODEL)] {
+            let r = w.call("sessions.create", ask(layers, &model)).await;
+            assert_eq!(reason(&r), "gpu-unsupported", "{layers}, {model}: {r}");
+            assert_eq!(
+                r["error"]["data"]["detail"],
+                json!(detail),
+                "{layers}, {model}"
+            );
+            let refused = f.sink.last("session.refuse");
+            assert_eq!(refused["detail"], json!(detail), "{layers}, {model}");
+            assert_eq!(refused["client"], client());
+        }
+        assert!(f.fake.started.lock().unwrap().is_empty(), "{model}");
+        for layers in ["0", "auto"] {
+            let r = w.call("sessions.create", ask(layers, &model)).await;
+            assert_eq!(r["result"]["id"], json!("s-new"), "control: {layers}: {r}");
+        }
+        f.fake.started.lock().unwrap().clear();
+    }
+    let refusals = f.events().iter().filter(|e| *e == "session.refuse").count();
+    assert_eq!(refusals, 6);
 }
 
 /// Without an inference image nothing can run the model, so it is not hashed.

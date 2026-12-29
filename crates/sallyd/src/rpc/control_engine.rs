@@ -1,5 +1,5 @@
 //! The engine of a create that names a model of the library: what the manifest may ask of it, the
-//! model handed off for it, and its size.
+//! model handed off for it, and its size; and what any create may ask of the graphics card.
 //!
 //! The manifest's `model` is looked at first, and whether there is an image for the engine and for
 //! a harness asked for: the file is hashed whole and can be large. Then
@@ -45,16 +45,35 @@ fn engine_cpus(nproc: u32) -> Cpus {
     Cpus::from_millis(nproc.saturating_sub(1).clamp(1, MAX_ENGINE_CPUS) * 1000)
 }
 
+/// Why a create cannot have what the manifest's `layers` ask of the graphics card: the reason and
+/// the detail of the refusal. It is asked for every create, whatever its model: the launch's
+/// summary says that a number above 0 is refused, and a session without a `model` of the library
+/// has none to run there. Nothing asked of the card is ever run on the processor instead.
+pub(super) fn off_the_card(
+    layers: GpuLayers,
+    model: Option<&Digest>,
+) -> Option<(&'static str, &'static str)> {
+    let detail = match (layers, model) {
+        (GpuLayers::Auto | GpuLayers::Layers(0), _) => return None,
+        (GpuLayers::Layers(_), _) => {
+            "model.gpu_layers: a number above 0 is not supported: auto and 0 are the processor, \
+             all is the graphics card"
+        }
+        (GpuLayers::All, None) => {
+            "model.gpu_layers: this session has no model of the library to run on the graphics card"
+        }
+        // TODO(#116): no engine runs there yet.
+        (GpuLayers::All, Some(_)) => {
+            "model.gpu_layers: engines do not run on the graphics card yet"
+        }
+    };
+    Some(("gpu-unsupported", detail))
+}
+
 /// Why no engine can be what the manifest's `m` asks for, for the model `digest`: the reason and
 /// the detail of the refusal. A name is refused, not looked up: the user agreed to the model of
 /// that name, and which one that is the library does not say yet (TODO(#210)).
 fn unserved(m: &Model, digest: &Digest) -> Option<(&'static str, &'static str)> {
-    if !matches!(m.gpu_layers, GpuLayers::Auto | GpuLayers::Layers(0)) {
-        return Some((
-            "gpu-unsupported",
-            "model.gpu_layers: only auto or 0: engines run without a GPU",
-        ));
-    }
     let named = m.reference.strip_prefix(LIBRARY_REF);
     if m.reference != ANY_REF && named != Some(digest.as_hex()) {
         return Some((
@@ -214,11 +233,11 @@ mod tests {
         Digest::parse(&c.to_string().repeat(64)).unwrap()
     }
 
-    fn asked(reference: &str, gpu_layers: GpuLayers) -> Model {
+    fn asked(reference: &str) -> Model {
         Model {
             reference: reference.to_owned(),
             context: 8192,
-            gpu_layers,
+            gpu_layers: GpuLayers::Auto,
         }
     }
 
@@ -238,25 +257,43 @@ mod tests {
         }
     }
 
+    /// Four askings, a detail for each that is refused; with a model of the library or without.
     #[test]
-    fn a_manifest_that_names_no_other_model_and_no_gpu_is_served() {
+    fn only_the_processor_is_had_without_a_refusal() {
         let d = digest('a');
-        let own = format!("library://{}", d.as_hex());
-        for reference in ["any", &own] {
+        for model in [None, Some(&d)] {
             for layers in [GpuLayers::Auto, GpuLayers::Layers(0)] {
-                assert_eq!(unserved(&asked(reference, layers), &d), None, "{reference}");
+                assert_eq!(off_the_card(layers, model), None, "{layers:?}, {model:?}");
             }
+            for n in [1, 5, u32::MAX] {
+                let (reason, detail) = off_the_card(GpuLayers::Layers(n), model).unwrap();
+                assert_eq!(reason, "gpu-unsupported", "{n}");
+                assert!(detail.contains("a number above 0"), "{n}: {detail}");
+            }
+        }
+        for (model, why) in [
+            (None, "no model of the library"),
+            (Some(&d), "do not run on the graphics card yet"),
+        ] {
+            let (reason, detail) = off_the_card(GpuLayers::All, model).unwrap();
+            assert_eq!(reason, "gpu-unsupported", "{model:?}");
+            assert!(detail.contains(why), "{model:?}: {detail}");
         }
     }
 
     #[test]
-    fn a_manifest_that_asks_for_a_gpu_or_another_model_is_refused() {
+    fn a_manifest_that_names_no_other_model_is_served() {
+        let d = digest('a');
+        let own = format!("library://{}", d.as_hex());
+        for reference in ["any", &own] {
+            assert_eq!(unserved(&asked(reference), &d), None, "{reference}");
+        }
+    }
+
+    #[test]
+    fn a_manifest_that_asks_for_another_model_is_refused() {
         let d = digest('a');
         let why = |m: &Model| unserved(m, &d).map(|(reason, _)| reason);
-        for n in [1, 5, u32::MAX] {
-            let m = asked("any", GpuLayers::Layers(n));
-            assert_eq!(why(&m), Some("gpu-unsupported"), "{n}");
-        }
         let other = format!("library://{}", digest('b').as_hex());
         for reference in [
             other.as_str(),
@@ -265,7 +302,7 @@ mod tests {
             // The digest alone is no reference.
             d.as_hex(),
         ] {
-            let m = asked(reference, GpuLayers::Auto);
+            let m = asked(reference);
             assert_eq!(why(&m), Some("model-ref"), "{reference}");
         }
     }
