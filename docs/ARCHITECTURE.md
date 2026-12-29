@@ -359,7 +359,8 @@ the run, so it is not hidden, and no further chat is admitted and recorded for i
 
 The task's text is in no argv of `sallyd`'s or podman's: the `create` names the variable alone, and
 that one podman has the value in its environment, which is otherwise fixed. The command line of
-`sally run` holds it until the run ends (#605). `check_argv`
+`sally run` holds one that is typed there until the run ends, and none that `--task-file` names.
+`check_argv`
 requires the name once for the harness and refuses it with a value, for another role and for the
 mount-link probe, and any other variable named alone. A podman that has no value for it leaves it
 out and says nothing, so the config check compares the container's with the session's, byte for
@@ -1474,7 +1475,9 @@ request is `-32000` with `data`
     than it has, and on one that does not tell its width and has under 40 columns (THREAT_MODEL
     §6). A stream that is no terminal is written as it came, with no mark.
   - `sally run --manifest <file> [--model <name|sha256>] "<task>"` is the CLI's use of a session
-    with a harness: the manifest checked, the model looked up, the consent of a launch over both
+    with a harness. `--task-file <file>` takes the task from a regular file instead, opened once
+    with no link followed at its end and no wait, and read byte for byte through that descriptor.
+    Then come the manifest checked, the model looked up, the consent of a launch over both
     (MANIFEST_SPEC §1.2), a bound create with the two digests shown and the task, then
     `session.output` drawn as `sally sandbox run` draws it, until `session.ended`. Off a terminal
     nothing is marked, so a line that reads as `sally`'s own may be the harness's: the exit status
@@ -1493,10 +1496,11 @@ request is `-32000` with `data`
     It exits 0 only when `harness` is `done`, `reason` is `harness-exit`, `closed` is true,
     `output_cut` is false, all of the output was clean and written, and the list came whole. That
     says that the harness reported it finished, not that the task was done well: the word is the
-    sandbox's own. A session that ended in any other way, and a refusal, is 1. A failed call,
-    a frame out of turn, output or a list that cannot be written and a connection that ends
-    without `session.ended` are 2. Whatever ended the run before `session.ended`, no list is asked
-    for. Output that was not clean is 1 whatever else happened, its line last.
+    sandbox's own. A session that ended in any other way, and a refusal, is 1. A task that
+    `sallyd` would not take, a task file that cannot be read, a failed call, a frame out of turn,
+    output or a list that cannot be written and a connection that ends without `session.ended` are
+    2. Whatever ended the run before `session.ended`, no list is asked for. Output that was not
+    clean is 1 whatever else happened, its line last.
 - **A chat from the host** (`sessions.chat {id, prompt}`): one prompt to the model of a session
   that was created with one of the library. `prompt` is 1 byte to 64 KiB with no NUL
   (`MAX_PROMPT_BYTES`), else `-32602`.
@@ -1547,7 +1551,8 @@ request is `-32000` with `data`
     order: a harness that spends every token can hold the host's chat back, and the other way
     round. Only availability is at stake, within the one session, and the wait ends with the
     client or the session.
-  - `sally chat --model <name|sha256> "<prompt>"` is the CLI's use of it: the model looked up, the
+  - `sally chat --model <name|sha256> "<prompt>"` is the CLI's use of it, with `--prompt-file
+    <file>` in place of the prompt read as `sally run` reads a task's: the model looked up, the
     consent of a launch (MANIFEST_SPEC §1.2), a bound create, one chat, then `sessions.stop`. A
     name counts only when it is exactly one model's in a whole `models.list`; with two of that
     name, or a cut list, `sally` asks for the SHA-256. The digest and the template hash it sends

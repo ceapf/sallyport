@@ -209,7 +209,7 @@ fn rt_cli_01_sally_run_prints_what_its_harness_wrote_escaped() {
             manifest: &manifest,
             model: Some(model),
             accept: Some(accept),
-            task: &task,
+            task: sally_cli::given::Given::Typed(&task),
             files,
             keys: &|| unreachable!("nothing is recorded here"),
             terminal: None,

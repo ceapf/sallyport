@@ -247,7 +247,7 @@ fn ran(tag: &str, replies: Vec<Reply>, on: &On<'_>) -> Ran {
                 .model
                 .map(|m| if m == "ab" { digest.as_str() } else { m }),
             accept: on.accept,
-            task: on.task,
+            task: Given::Typed(on.task),
             files: Files {
                 store: Path::new("/nonexistent/secrets.toml"),
                 config: &config,

@@ -226,22 +226,22 @@ impl OnTerminal {
         }
     }
 
-    /// The largest core dump the run may leave, soft and hard, as the kernel has it now (`setsid`
-    /// becomes the binary: the child leads no process group, so it does not fork).
+    /// The binary's process (`setsid` becomes the binary: the child leads no process group, so it
+    /// does not fork).
+    #[allow(dead_code)] // Not every test binary that includes this module asks.
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    /// The largest core dump the run may leave, soft and hard, as the kernel has it now.
     #[allow(dead_code)] // Not every test binary that includes this module asks.
     pub fn core_limits(&self) -> [String; 2] {
-        let limits = std::fs::read_to_string(format!("/proc/{}/limits", self.child.id())).unwrap();
+        let limits = std::fs::read_to_string(format!("/proc/{}/limits", self.pid())).unwrap();
         let line = limits
             .lines()
             .find_map(|l| l.strip_prefix("Max core file size"));
         let mut words = line.unwrap().split_whitespace().map(ToOwned::to_owned);
         [words.next().unwrap(), words.next().unwrap()]
-    }
-
-    /// The binary's process (as for [`core_limits`](Self::core_limits)).
-    #[allow(dead_code)] // Not every test binary that includes this module asks.
-    pub fn pid(&self) -> u32 {
-        self.child.id()
     }
 
     pub fn answer(&mut self, line: &str) {

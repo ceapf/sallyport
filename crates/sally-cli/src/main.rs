@@ -11,6 +11,7 @@ use clap::{Parser, Subcommand};
 use sally_cli::approve::{Size, Tty, on_terminal, terminal_size};
 use sally_cli::client::{Client, Error, socket_path};
 use sally_cli::commands::{self, Out, failed};
+use sally_cli::given::Given;
 use sally_cli::marked::SizeOf;
 use sally_cli::streams::Sizes;
 use sally_cli::{
@@ -104,8 +105,14 @@ enum Cmd {
         /// covers neither the task nor the key that a recorded run is locked for.
         #[arg(long = "accept-manifest", value_name = "SHA256")]
         accept_manifest: Option<String>,
-        /// The task.
-        task: String,
+        /// Read the task from this file instead of the command line: a regular file, not a link or a
+        /// pipe, of at most 65536 bytes of UTF-8 text, its last newline included.
+        #[arg(long = "task-file", value_name = "FILE")]
+        task_file: Option<PathBuf>,
+        /// The task. Typed here, it shows in this host's process list until the run ends, and in
+        /// the shell's history; `--task-file` keeps it out of both.
+        #[arg(required_unless_present = "task_file", conflicts_with = "task_file")]
+        task: Option<String>,
     },
     /// Ask a model of the library one prompt, in a session of its own with nothing in it: no
     /// folder, no network, no tool. It asks for consent on this terminal first. Every row of the
@@ -119,8 +126,17 @@ enum Cmd {
         /// The model: its name as `sally models list` shows it, or its SHA-256.
         #[arg(long)]
         model: String,
-        /// The prompt.
-        prompt: String,
+        /// Read the prompt from this file instead of the command line: a regular file, not a link or
+        /// a pipe, of at most 65536 bytes of UTF-8 text, its last newline included.
+        #[arg(long = "prompt-file", value_name = "FILE")]
+        prompt_file: Option<PathBuf>,
+        /// The prompt. Typed here, it shows in this host's process list until the chat ends, and in
+        /// the shell's history; `--prompt-file` keeps it out of both.
+        #[arg(
+            required_unless_present = "prompt_file",
+            conflicts_with = "prompt_file"
+        )]
+        prompt: Option<String>,
     },
     /// Try a fixed list of harmless acts in a session of its own, from a script, and report what
     /// stopped each one, and how fast where the log shows it. It makes a new folder,
@@ -367,7 +383,7 @@ fn run(cmd: Cmd) -> u8 {
 
 /// The commands that need no daemon, or first check what they were given and then connect
 /// themselves (`sally run`, `sally drill`, `sally manifest summary --model`); the others come back
-/// as `Err`.
+/// as `Err`, a chat with its prompt read and checked.
 fn local(cmd: Cmd, paths: &Paths) -> Result<u8, Remote> {
     let (mut stdout, mut stderr) = (std::io::stdout(), std::io::stderr());
     let mut o = Out {
@@ -397,10 +413,12 @@ fn local(cmd: Cmd, paths: &Paths) -> Result<u8, Remote> {
             manifest,
             model,
             accept_manifest,
+            task_file,
             task,
         } => {
             let (model, accept) = (model.as_deref(), accept_manifest.as_deref());
-            run_agent(&manifest, model, accept, &task, paths, &mut o)
+            let task = Given::one_of(task.as_deref(), task_file.as_deref());
+            run_agent(&manifest, model, accept, task, paths, &mut o)
         }
         Cmd::Drill { show: true } => drill::show(&mut o),
         Cmd::Drill { show: false } => run_drill(paths, &mut o),
@@ -417,7 +435,18 @@ fn local(cmd: Cmd, paths: &Paths) -> Result<u8, Remote> {
         Cmd::Approvals => return Err(Remote::Approvals),
         Cmd::Approve => return Err(Remote::Approve),
         Cmd::Models { cmd } => return Err(Remote::Models(cmd)),
-        Cmd::Chat { model, prompt } => return Err(Remote::Chat { model, prompt }),
+        Cmd::Chat {
+            model,
+            prompt_file,
+            prompt,
+        } => {
+            let given = Given::one_of(prompt.as_deref(), prompt_file.as_deref());
+            let prompt = match chat::prompt(given, &mut o) {
+                Ok(text) => text.into_owned(),
+                Err(code) => return Ok(code),
+            };
+            return Err(Remote::Chat { model, prompt });
+        }
     })
 }
 
@@ -431,7 +460,7 @@ fn run_agent(
     manifest: &Path,
     model: Option<&str>,
     accept: Option<&str>,
-    task: &str,
+    task: Given<'_>,
     paths: &Paths,
     o: &mut Out<'_>,
 ) -> u8 {
@@ -527,14 +556,7 @@ fn run_remote(cmd: Remote, paths: &Paths) -> u8 {
             }
         },
         // As for a launch, stdin must be a terminal too; and a chat has no other consent.
-        Remote::Chat { ref prompt, .. } => {
-            let mut o = Out {
-                out: &mut stdout,
-                err: &mut stderr,
-            };
-            if let Err(code) = chat::check_prompt(prompt, &mut o) {
-                return code;
-            }
+        Remote::Chat { .. } => {
             let asks = rustix::termios::isatty(std::io::stdin());
             match asks.then(open_tty).and_then(Result::ok) {
                 Some(t) => Some(t),
