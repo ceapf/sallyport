@@ -242,7 +242,7 @@ fn the_contract_number_stands_for_these_commands_and_clients() {
         client("file wheel-mcp "),
     ];
     let written = [
-        "2",
+        "3",
         "/opt/sallyport/sally-shim idle",
         "/opt/sallyport/sally-shim idle --listen 127.0.0.1:3128=/run/sallyport/net.sock",
         "/opt/sallyport/sally-shim run --listen 127.0.0.1:8080=/run/sallyport/llm.sock \

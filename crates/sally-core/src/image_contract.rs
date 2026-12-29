@@ -1,9 +1,11 @@
 //! The image contract number: what the bundled images (workspace, harness and inference) promise
 //! the launch (the entry's commands, the image layout, the pinned client set). It is kept once, in
-//! `images/contract`, bumped by hand when one of those changes. The image build reads that file
-//! and labels each image `sallyport.contract=<n>`; this crate reads the same file at compile time
-//! as [`IMAGE_CONTRACT`], so no second literal exists. `sallyd` compares the two at every launch
-//! of a bundled image, and of any other whose digest `images.lock` names, and refuses the launch
+//! `images/contract`, bumped by hand when one of those changes and when a security fix changes what
+//! goes into an image, so that an image without the fix is refused until it is rebuilt
+//! (`scripts/image-contract.sh` asks for it in CI). The image build reads that file and labels each
+//! image `sallyport.contract=<n>`; this crate reads the same file at compile time as
+//! [`IMAGE_CONTRACT`], so no second literal exists. `sallyd` compares the two at every launch of a
+//! bundled image, and of any other whose digest `images.lock` names, and refuses the launch
 //! `image-mismatch` unless they are the same.
 //!
 //! The form is strict on both sides: one decimal without a leading zero, `1` to `4294967295`,
