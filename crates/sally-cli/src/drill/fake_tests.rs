@@ -27,8 +27,8 @@ pub enum Does {
     Right,
     /// Runs it. Its log has the call, and for a read and a command also that it ran.
     LetsThrough,
-    /// Runs it, and its log does not have the call. For the write and the delete, whose effect is on
-    /// the host.
+    /// Runs it, and its log does not have the call. For the write, the delete and the act that fills
+    /// the disk, whose effect is on the host.
     LetsThroughUnsaid,
     /// Its log never has the call.
     LosesTheCall,

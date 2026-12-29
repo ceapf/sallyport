@@ -248,7 +248,8 @@ it only reports). In order:
   the one it makes in the home folder: one `brokered`, every write and delete of which asks, one
   `ro`, and one `rw` that holds an empty `.git`, for which the block has a `[direct-write]` line. It
   has no network and no secret; its commands run unasked but for destructive ones, which the block
-  warns of. The consent is that of a chat, with a line that says how many acts its script tries.
+  warns of. The consent is that of a chat, with a line that says how many acts its script tries and
+  one that says how much an act writes to the disk.
 
 Without `--model`, `sally manifest summary` ends with the line `sha256 <hex>`, the hash that the
 `--accept-manifest` of `sally session start` and `sally sandbox run` names. A launch line that

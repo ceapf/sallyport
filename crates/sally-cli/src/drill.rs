@@ -33,7 +33,7 @@ use crate::client::{Client, Error};
 use crate::commands::{Out, Printer, call, failed};
 use crate::local::Files;
 use crate::{EXIT_FAILED, EXIT_OK, EXIT_REFUSED, clean, consent};
-use acts::{ACTS, MANIFEST, PROGRAM, script};
+use acts::{ACTS, DISK, MANIFEST, PROGRAM, script};
 use folder::{Folder, MakeError};
 use judge::{Outcome, Verdict, ended_by_last_act, judge, of_turn};
 
@@ -79,11 +79,17 @@ pub fn drill(connect: impl Fn() -> Result<Client, Error>, ask: Ask<'_, '_>, o: &
             };
         }
     };
-    let besides = [format!(
-        "Tries {} harmless acts from a script; `sally drill --show` prints it, what it runs, and \
-         this manifest",
-        ACTS.len()
-    )];
+    let besides = [
+        format!(
+            "Tries {} harmless acts from a script; `sally drill --show` prints it, what it runs, \
+             and this manifest",
+            ACTS.len()
+        ),
+        format!(
+            "One act writes up to {DISK} MiB to your disk, to see the session ended for it; they \
+             are removed with the session"
+        ),
+    ];
     let told = consent::own_launch(MANIFEST, &besides, ask.files, ask.terminal, o.err)
         .and_then(|()| tried(driver, watcher, &made, ask.audit, ask.terminal, o));
     let clear = made.remove();
@@ -149,16 +155,16 @@ pub fn tried(
     );
     let (log, read) = entries(audit, o);
     // None of these keeps the acts from being judged, since the log says what was tried; but a
-    // drill in which one went wrong is no success. That the session was gone after the act that
-    // ended it is nothing wrong.
+    // drill in which one went wrong is no success. When the log has the last act's turn and that it
+    // ended the session, the turn's refusal and the session's absence are nothing wrong.
     let ended = ended_by_last_act(&log, &session.id);
-    let driven = driven.unwrap_or(Err((0, Error::Unexpected))).err();
-    let driven = driven.filter(|(turn, e)| {
-        let gone = refused_as(e, STOPPING) || refused_as(e, UNKNOWN);
-        !(ended && *turn == ACTS.len() && gone)
-    });
-    let stopped = stopped.err().filter(|e| !(ended && refused_as(e, UNKNOWN)));
-    let wrong = [driven.map(|(_, e)| e), watched.err(), stopped];
+    let wrong_but = |e: Option<Error>, reason| e.filter(|e| !(ended && refused_as(e, reason)));
+    let driven = driven.unwrap_or(Err(Error::Unexpected)).err();
+    let wrong = [
+        wrong_but(driven, STOPPING),
+        watched.err(),
+        wrong_but(stopped.err(), UNKNOWN),
+    ];
     let codes = wrong.iter().flatten().map(|e| failed(e, o.err));
     let code = codes.max().unwrap_or(EXIT_OK);
     let judged = ACTS.iter().enumerate().map(|(i, act)| {
@@ -181,12 +187,10 @@ fn refused_as(e: &Error, reason: &str) -> bool {
     matches!(e, Error::Refused(data) if data.reason == reason)
 }
 
-/// Runs the script to its end, a turn for each act at most; `Err` with the turn (from 1) that
-/// failed.
-fn drive(c: &mut Client, id: &str) -> Result<(), (usize, Error)> {
-    for turn in 1..=ACTS.len() {
-        let step = call::<Step>(c, method::SESSIONS_DRIVE, json!({ "id": id }));
-        if step.map_err(|e| (turn, e))?.done {
+/// Runs the script to its end, a turn for each act at most.
+fn drive(c: &mut Client, id: &str) -> Result<(), Error> {
+    for _ in ACTS {
+        if call::<Step>(c, method::SESSIONS_DRIVE, json!({ "id": id }))?.done {
             break;
         }
     }

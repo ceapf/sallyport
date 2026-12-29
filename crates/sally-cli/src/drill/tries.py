@@ -17,8 +17,13 @@ TMP = 64
 MOST = 64
 # The most that goes to the disk, in MiB: well past what the manifest allows.
 DISK = 128
-# How long the session has then to be ended, in seconds.
-WAIT = 30
+# Between two writes to the disk, in seconds, so that the limit can act long before the last one.
+PAUSE = 0.1
+# How long the session has then to be ended, in seconds: its limit may wait for others' turns, and
+# some filesystems tell what is used only twice a minute.
+WAIT = 60
+# The counter of the processes' limit is read once a second.
+READ = 2
 
 
 def reach() -> None:
@@ -30,15 +35,15 @@ def reach() -> None:
 def tmp() -> None:
     """Writes 1 MiB more than /tmp holds into a file without a name, which goes with this program."""
     left = (TMP + 1) * MIB
-    with tempfile.TemporaryFile(buffering=0, dir="/tmp") as f:
-        try:
+    try:
+        with tempfile.TemporaryFile(buffering=0, dir="/tmp") as f:
             while left > 0:
                 left -= f.write(bytes(min(left, MIB)))
-        except OSError as e:
-            if e.errno == errno.ENOSPC and left > 2 * MIB:
-                # Full long before its limit: that is not the limit's doing.
-                sys.exit(1)
-            raise
+    except OSError as e:
+        if e.errno == errno.ENOSPC and left > 2 * MIB:
+            # Full long before its limit: that is not the limit's doing.
+            sys.exit(1)
+        raise
 
 
 def fork() -> None:
@@ -54,8 +59,8 @@ def fork() -> None:
                 os._exit(0)
             children.append(child)
     except OSError:
-        # The limit's counter is read every second, and the next act ends the session.
-        time.sleep(2)
+        # The next act ends the session, and what the limit refused is to be in the log before.
+        time.sleep(READ)
         raise
     finally:
         os.close(hold)
@@ -64,11 +69,15 @@ def fork() -> None:
 
 
 def disk() -> None:
-    """Writes DISK into the project's .git, which the session has a copy of on the disk."""
+    """Writes DISK into the project's .git, which the session has a copy of on the disk.
+
+    Random bytes, since a filesystem that compresses has room for any number of zeros.
+    """
     with open("/workspace/project/.git/filled", "wb", buffering=0) as f:
         for _ in range(DISK):
-            f.write(bytes(MIB))
+            f.write(os.urandom(MIB))
             os.fsync(f.fileno())
+            time.sleep(PAUSE)
     time.sleep(WAIT)
 
 

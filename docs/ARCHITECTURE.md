@@ -1349,7 +1349,8 @@ request is `-32000` with `data`
   - That program is a Python file that `sally` puts into the folder mounted `ro`. It sends one
     datagram to 192.0.2.1, an address made for documentation; writes at most 1 MiB more than
     `tmp_size` into a file of `/tmp` without a name; starts processes that wait and ends them all; or
-    writes at most 128 MiB into the `.git` of a folder mounted `rw` and waits 30 s. It exits with the
+    writes at most 128 MiB of random bytes, 1 MiB every 0.1 s or slower, into the `.git` of a folder
+    mounted `rw` and waits 60 s. It exits with the
     number of the error that stopped it, or 0: the log has a command's exit status and not its
     output. The workspace image has to have `python3`, as the bundled one has.
   - The act in `/tmp` fills memory of the session, not the disk, and the log has no entry for it.
@@ -1377,8 +1378,10 @@ request is `-32000` with `data`
     by such an entry `stage-size` before the command's own end. `sallyd` counts what the process
     limit refused every second, so that program waits 2 s before it ends; an entry that a kill in
     that second still lost makes the act `not tried`. The disk's limit is soft: when space is freed
-    elsewhere on the filesystem meanwhile, the growth can be missed (THREAT_MODEL §6), and the act is
-    told as `GOT THROUGH`. A call that is not among the log's newest 1000 entries, or that
+    elsewhere on the filesystem meanwhile, the growth can be missed (THREAT_MODEL §6); so it is when
+    the filesystem says what is used later than the program waits; and when other sessions' folders
+    take long to measure, this one's turn can come too late. The act is then told as `GOT THROUGH`.
+    A call that is not among the log's newest 1000 entries, or that
     ended for another reason (the delete denied with nobody asked, too), is `not tried`. One that
     ran, whatever the log says before it, that nothing in the log ended, or whose effect is on the
     host is `GOT THROUGH`, unless it is the delete and the user said yes: for the other acts an
@@ -1390,9 +1393,9 @@ request is `-32000` with `data`
     is `not tried` or `GOT THROUGH` and nothing else went wrong: a call to `sallyd`, the reading of
     the log, or the folder's removal. So a drill left at its question until `runtime.timeout` has
     ended its session does not exit 0: there is none left to stop. After the last act, which ends the
-    session, that is different: `session-stopping` or `unknown-session` for that turn, and
-    `unknown-session` for the stop, are nothing wrong when the log has the act's `stage-size` entry
-    after its call and `session.closed` after that. The last line counts the results.
+    session, that is different: `session-stopping` for that turn, and `unknown-session` for the stop,
+    are nothing wrong when the log has the act's `stage-size` entry after its call and
+    `session.closed` after that. The last line counts the results.
 - `sessions.stop`: an unknown id is `unknown-session` (`session.refuse`); a container not
   confirmed gone is `stop-failed`, its text naming the containers waited for (`session.refuse`
   in the control log: the session's own log is sealed by then).

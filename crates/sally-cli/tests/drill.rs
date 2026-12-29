@@ -42,7 +42,13 @@ fn drilled(tag: &str, does: [Does; 8], answer: &str) -> (Vec<String>, i32, Strin
     let f = daemon(tag, &h, does);
     let mut t = OnTerminal::spawn_on_both(&f, &h, &drill(), "", 100);
     let asked = t.asked();
-    assert!(asked.contains("Tries 8 harmless acts"), "{asked}");
+    for said in [
+        "Tries 8 harmless acts",
+        "One act writes up to 128 MiB to your disk",
+        "[direct-write]",
+    ] {
+        assert!(asked.contains(said), "{said}: {asked}");
+    }
     // Its launch validated a manifest, so it leaves no core dump, as every launch.
     assert_eq!(t.core_limits(), ["0", "0"]);
     let top = std::fs::metadata(h.join(TOP)).unwrap();

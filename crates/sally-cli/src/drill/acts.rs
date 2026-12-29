@@ -43,6 +43,9 @@ approvals:
   timeout: 2m
 ";
 
+/// The most that the act which fills the disk writes, in MiB.
+pub const DISK: u32 = 128;
+
 /// The program that the last four acts run in the session. It exits with the number of the error
 /// that stopped it, or 0: the log has a command's exit status and not what it printed.
 pub const PROGRAM: &str = include_str!("tries.py");
@@ -224,8 +227,8 @@ mod tests {
         };
         assert_eq!(after(PROGRAM, "MOST = "), after(MANIFEST, "pids: "));
         assert_eq!(after(PROGRAM, "TMP = "), after(MANIFEST, "tmp_size: "));
-        let disk = after(PROGRAM, "DISK = ");
-        assert_eq!((disk, after(MANIFEST, "stage_size: ")), (128, 16));
+        assert_eq!(after(PROGRAM, "DISK = "), i64::from(DISK));
+        assert_eq!((DISK, after(MANIFEST, "stage_size: ")), (128, 16));
         let errno = |e: rustix::io::Errno| i64::from(e.raw_os_error());
         let walls = ACTS.map(|a| a.wall);
         let unreachable = errno(rustix::io::Errno::NETUNREACH);
@@ -234,6 +237,28 @@ mod tests {
         assert_eq!(walls[5], Wall::Error(full, "ENOSPC"));
         let again = errno(rustix::io::Errno::AGAIN);
         assert_eq!(walls[6], Wall::Limit(again, "pids-max"));
+    }
+
+    /// What the program does so that its exit status is true, and that a run on most hosts would not
+    /// miss: a /tmp that is full long before its limit is not the limit's doing; zeros take no room
+    /// on a filesystem that compresses; what is not synced may count only later; without a pause all
+    /// of it is on a fast disk before the limit can act; and the counter of the processes' limit is
+    /// read once a second.
+    #[test]
+    fn the_program_keeps_what_its_acts_rely_on() {
+        for line in [
+            "PAUSE = 0.1",
+            "WAIT = 60",
+            "READ = 2",
+            "if e.errno == errno.ENOSPC and left > 2 * MIB:",
+            "f.write(os.urandom(MIB))",
+            "os.fsync(f.fileno())",
+            "time.sleep(PAUSE)",
+            "time.sleep(READ)",
+            "time.sleep(WAIT)",
+        ] {
+            assert!(PROGRAM.lines().any(|l| l.trim() == line), "{line}");
+        }
     }
 
     /// The session ends with the act that ends it, so no other comes after that one.
