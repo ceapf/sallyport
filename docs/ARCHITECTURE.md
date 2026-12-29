@@ -102,14 +102,16 @@ flowchart LR
 | `sallyd::egress::{server,policy,addr,net,…}` | Accept streams from `net.sock`; parse the request head (bounded, CONNECT only in v1); policy decision; host addresses → resolve → filter → pinned connect; CONNECT splice for every allowed host without a secret grant, opened only by a client hello naming the `CONNECT` host (`hello`, `splice`). A grant host's tunnel is intercepted: the proxy terminates TLS with a session-CA leaf, injects the grant's header and redacts every response (`intercept`, `rewrite`, `inject`, `redact`; Tasks 9a, 9b; §7) | **yes** |
 | `sally-shim` (separate crate, musl static, std only) | generic relay (AMENDMENTS-01 §3.3) and the workspace and harness containers' entry (§3.3), reading no setting from the environment: `idle` serves its listeners, or none; `run … -- /abs/CMD` starts its listeners, then CMD (absolute, never looked up in `PATH`) as its child with an empty stdin, exits with the child's status, and writes nothing to stdout; each of the relay's own ends, a closed list (a lost listener, more than 100 transient accept failures in a row 50 ms apart, a stalled connect, a thread a connection needs that cannot start (`idle` and `run`), a panic in any thread, caught by a panic hook since `panic = "abort"` cannot be set for one crate) exits 70 in all three modes with one line on stderr, `run` mode killing and reaping the child first (70 is a diagnostic only: a child can exit 70 too, and under `sallyd` nothing reads the status or the line; an end the main thread does not act on within 2 s, and a panic on the main thread, exit at once and leave the child to the container's end; an end at which no further thread can start writes no line, since the last line needs a thread of its own and a direct write to a stalled stderr would block for ever); a relay that never came up (its start not finished: readiness lines written and `run`'s command started) exits 1 (70, below, if a stalled connect to `run`'s output socket held it up), as do `run`'s command whose status could not be read (ECHILD, with SIGCHLD ignored) and stdio mode's other errors, its stdin thread among them; a usage error exits 2; a stop signal reaches the relay alone and is not passed on to the child, which ends with its container (podman-init signals the entry's PID only, PROBE_NOTES; by design, #439); each takes `--listen LOOPBACK_IP:PORT=/abs/sock` (repeatable; `127.0.0.1:3128` → `net.sock`, `127.0.0.1:8080` → `llm.sock`) with one fresh UDS connection per TCP connection, opaque bidirectional copy with fixed 16 KiB buffers, half-close propagated, a read or write error ending only its own direction (after a failed write toward the server the client's bytes are discarded for at most the linger from that write, whether it then sends on, half-closes or goes silent, so a reply in flight is not cut before the linger, #76; a client read error also ends the server-to-client direction), at most `--max-connections` (default 16, shared by all listeners; each costs two threads against the sandbox's `pids` limit, so the default with every listener, `main`, the logger and the watchdog fits half the harness's fixed 128; a workspace relay's value from `runtime.pids` is #421; until then a workspace at its `pids` limit ends on its next connection) live connections, a watchdog that ends the relay (exit 70) when a connect to the server's socket, stdio mode's and `run`'s to its output socket included, is still pending more than five checks (a check a second) after the check it began under (so a stall ends the relay between 5 and 6 s, never before 5 s, and 2 s later when it is `run`'s to its output socket, §3.3; a freeze, however long, adds one check), which happens only when that socket's queue is full (the relay's own connections cannot fill it, #313), diagnostics handed to one logger thread through a queue of 4 lines (a line due while stderr stopped draining is dropped, so no accept loop or connection waits on stderr), and a 30 s linger for a client that never closes, or still sends, after the server finished; a write call toward the client that gets no byte accepted within the linger fails, so a client that stops reading is cut some lingers later, the count being the kernel's, and one that reads again then gets the reply cut short and an EOF (a reset if it had sent bytes the relay never read), left to the relayed protocol's framing (#155); `--stdio /abs/sock` for stdio clients. Parses nothing, holds no policy, listens on IPv4 loopback (127/8) only (`::1` too is refused); `make shim-check` keeps it static and dependency-free | low (dumb, inside the sandbox) |
 | `sally-proto` | Shared request/response types; `ts-rs` generates TypeScript for the UI | no |
-| `sally` CLI | `doctor`, `manifest validate`, `models …`, `secrets …`, `sandbox run`, `run`, `chat`, `approvals`, `audit tail\|verify`, `sessions …` | no |
+| `sally-keys` (separate crate, a program of its own) | The keys for recording a session's conversation, and the only holder of the `age` library (`deny.toml` and `sally-keys` `tests/alone.rs`: neither `sally` nor `sallyd` has it in its tree). One start does one step, named by its one argument: `make` a key pair, `lock` a session's key to the public half, `open` it with the private half's file and its passphrase. It turns core dumps off and makes itself non-dumpable before it greets, and only then `sally` writes the request; request and answer go over two pipes, at most 20 KiB and 16 KiB, and a refusal is one byte. `sally` starts it from the folder that it runs from itself, by its full path and with an empty environment, and only if nobody but the user and root could have written it, its folder or one above; so it has to be installed beside `sally` | **yes** |
+| `sally` CLI | `doctor`, `manifest validate`, `models …`, `secrets …`, `recording setup`, `sandbox run`, `run`, `chat`, `approvals`, `audit tail\|verify`, `sessions …` | no |
 
 ## 3. Process and sandbox layout
 
 ### 3.1 Host filesystem
 ```
 ~/.config/sallyport/
-  config.toml                 # a trusted file (below); [sandbox] runtime, runtime_path, podman_path
+  config.toml                 # a trusted file (below); [sandbox] runtime, runtime_path, podman_path;
+                              # [recording] public_key, put there by `sally recording setup`
   secrets.toml                # 0600; name = "value"
   manifests/*.yaml            # user manifests
 ~/.local/share/sallyport/
@@ -162,6 +164,13 @@ not writable by group or others, with one hard link, within a size bound (64 KiB
 one byte past it. A failure refuses the start (the CLI: the command) naming the file and the
 check. A missing file (or folder on the way) is the defaults for `config.toml` and no bundled
 image for `images.lock`; a folder that fails a check is refused even when the file is missing.
+`sally recording setup` is the one command that changes `config.toml`
+(`sally_core::trusted::change_trusted`): the folders and the old file pass the same checks, the
+last folder is locked (`flock`) from before the old text is read, and the new text, the old one
+with a `[recording]` table after it, is written to a new 0600 file in that folder, synced and
+renamed over the old one, so a reader sees one text or the other. A folder that is missing on the
+way is made, 0700. A key that is there is never replaced. A `sallyd` from before that table refuses
+to start on a file that has it.
 These checks stop another local user and a link the user did not plant. What keeps a sandbox
 from either file is the mount rule (RT-FS-05: the config home, the data home and their
 `sallyport` folders are subtree rules), since a sandbox runs with the user's uid.
@@ -1038,7 +1047,14 @@ or the environment (the argv refusal has binary-level tests, no `rt_` test: sall
 `a_value_on_the_command_line_never_reaches_an_existing_store`; a red-team leg is planned, no issue yet; no
 test names the environment); every secrets command turns core dumps off first. A command line that does
 not parse is refused with a fixed message that repeats no argument; a secrets
-line adds the shell-history warning. `audit verify` exits 0 verified, 1 failed verification (a
+line adds the shell-history warning. `recording setup FILE` needs no `sallyd` either: it has
+`sally-keys` make a key pair, writes the private half, locked with a passphrase that is asked twice
+on the terminal and comes from nowhere else, to the new 0600 file FILE (an existing name is
+refused, and so is one in the folder of `config.toml`), reads that file back and opens a sample
+with it, and only then puts the public half into `config.toml` (§3.1, "Trusted files"). If a step up
+to that one fails the file is removed again, or named when it cannot be, so both halves stay or
+neither; a kill in between, Ctrl-C included, can leave the locked file alone, which nothing uses. It
+prints the public half's SHA-256. No session is recorded yet. `audit verify` exits 0 verified, 1 failed verification (a
 log with no entries, or one entry and no head, too, unless `--allow-empty`), 2 unreadable; with 0
 it also names the sessions with no recorded end (§7). The
 `doctor.*`, `manifests.*`, `secrets.*` and `audit.*` methods above stay for the UI.
@@ -2149,6 +2165,7 @@ sallyport/
 │   ├── sally-core/                  # manifest, model parsers, audit, secrets, hf, library (no I/O side effects beyond fs)
 │   ├── sallyd/                      # daemon: rpc, session, sandbox, llm, hf, tools, approvals, egress
 │   ├── sally-cli/                   # `sally`
+│   ├── sally-keys/                  # makes and opens the keys for recordings; started by `sally`
 │   ├── sally-shim/                  # static musl binary, std only
 │   └── sally-proto/                 # shared types + ts-rs export
 ├── harness/
