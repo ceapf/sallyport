@@ -193,16 +193,20 @@ async fn the_text_is_escaped_across_pieces() {
     let f = fx();
     let tx = f.streams();
     tx.send(event("a\u{1b}[31m", None)).await.unwrap();
+    // The same sequence, cut behind its first character.
+    tx.send(event("b\u{1b}", None)).await.unwrap();
+    tx.send(event("[31m", None)).await.unwrap();
     let long = "x".repeat(MAX_REPLY_CHUNK - 1) + "\u{20ac}y";
     tx.send(event(&long, Some("length"))).await.unwrap();
     tx.send(StreamItem::End).await.unwrap();
     let (end, texts) = f.chat("hi").await;
     assert_eq!(end, whole(Finish::Length));
-    assert_eq!(texts.len(), 3, "{:?}", texts.last());
+    assert_eq!(texts.len(), 5, "{:?}", texts.last());
     assert_eq!(texts[0], "a\\x1b[31m");
-    assert_eq!(texts[1], "x".repeat(MAX_REPLY_CHUNK - 1));
+    assert_eq!(texts[1..3].concat(), "b\\x1b[31m");
+    assert_eq!(texts[3], "x".repeat(MAX_REPLY_CHUNK - 1));
     let mut e = StreamEscaper::default();
-    assert_eq!(texts[2], e.push("\u{20ac}y".as_bytes()));
+    assert_eq!(texts[4], e.push("\u{20ac}y".as_bytes()));
 }
 
 /// A stream that is cut is never whole, whatever came of it, and says why; nor is one that ends
