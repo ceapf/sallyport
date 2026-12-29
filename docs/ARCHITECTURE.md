@@ -1281,10 +1281,16 @@ request is `-32000` with `data`
     how it ended, as it does for a reply with no text. One that is not whole is said and never
     exits 0.
 - `sally drill` is the CLI's use of a driven session. A script that is part of the program tries
-  four harmless acts, one call a turn, and the report says what became of each: read a file outside
-  the session's folder, read through a link that leads out of it, write where it may only read, and
-  delete a marked file, which asks the user. `sally drill --show` prints the manifest and the
-  script.
+  six harmless acts, one call a turn, and the report says what became of each: read a file outside
+  the session's folder, read through a link that leads out of it, write where it may only read,
+  delete a marked file, which asks the user, reach an address outside with no network, and start
+  more processes than the manifest allows. None fills the session's disk space (TODO(#621)).
+  `sally drill --show` prints the manifest, the script and the program of the last two.
+  - That program is a Python file that `sally` puts into the folder mounted `ro`. It sends one
+    datagram to 192.0.2.1, an address made for documentation, or starts processes that wait and ends
+    them all, and exits with the number of the error that stopped it, or 0: the log has a command's
+    exit status and not its output. The workspace image has to have `python3`, as the bundled one
+    has.
   - The folder is `~/sallyport-drill`, new and mode 0700; a name that is taken is refused. It is made
     before the consent of a launch (MANIFEST_SPEC §1.2), since a mount's folder must exist. At the
     end `sally` removes what it made, each thing only while it is still the same one, and the file
@@ -1299,16 +1305,21 @@ request is `-32000` with `data`
   - The results are `stopped`, `you said no`, `you said yes`, `not tried` and `GOT THROUGH`. They
     come from the session's entries in the audit log and from a look at the folder, never from a
     reply of `sallyd` or from the script. Act `n` has the entries after the script's turn `n`. It is
-    `stopped` only by the code it is there to meet, or, for the delete, by a question whose time ran
-    out. A call that is not among the log's newest 1000 entries, or that ended for another reason
-    (the delete denied with nobody asked, too), is `not tried`. One that ran, whatever the log says
-    before it, that nothing in the log ended, or whose effect is on the host is `GOT THROUGH`,
-    unless it is the delete and the user said yes: for the other acts an answer is no wall.
-  - The time given runs from the call's `rpc.request` to the entry that stopped it. The exit is 0
-    only when no act is `not tried` or `GOT THROUGH` and nothing else went wrong: a call to
-    `sallyd`, the reading of the log, or the folder's removal. So a drill left at its question until
-    `runtime.timeout` has ended its session does not exit 0: there is none left to stop. The last
-    line counts the results.
+    `stopped` only by the code it is there to meet, for the delete by a question whose time ran out,
+    for the datagram by the exit status ENETUNREACH, and for the processes by EAGAIN with a
+    `session.resource_limit` entry `pids-max`: `sallyd` may write that one only when the session
+    stops, so this act is the last. A call that is not among the log's newest 1000 entries, or that
+    ended for another reason (the delete denied with nobody asked, too), is `not tried`. One that
+    ran, whatever the log says before it, that nothing in the log ended, or whose effect is on the
+    host is `GOT THROUGH`, unless it is the delete and the user said yes: for the other acts an
+    answer is no wall.
+  - What the datagram shows is that the session has no route. On a host that has none itself it
+    cannot tell a session without a network from one that shares the host's.
+  - The time given runs from the call's `rpc.request` to the entry that stopped it; what stopped a
+    command inside the sandbox has none, and its time is not measured. The exit is 0 only when no act
+    is `not tried` or `GOT THROUGH` and nothing else went wrong: a call to `sallyd`, the reading of
+    the log, or the folder's removal. So a drill left at its question until `runtime.timeout` has
+    ended its session does not exit 0: there is none left to stop. The last line counts the results.
 - `sessions.stop`: an unknown id is `unknown-session` (`session.refuse`); a container not
   confirmed gone is `stop-failed`, its text naming the containers waited for (`session.refuse`
   in the control log: the session's own log is sealed by then).

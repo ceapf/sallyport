@@ -15,6 +15,10 @@ on:
       - "tests/redteam/image-job-rows"
       - "tests/redteam/attacks/model_scripts/hello.jsonl"
       - "tests/redteam/probe/probe.c"
+      - "crates/sally-cli/src/drill/acts.rs"
+      - "crates/sally-cli/src/drill/folder.rs"
+      - "crates/sally-cli/src/drill/judge.rs"
+      - "crates/sally-cli/src/drill/tries.py"
       - "crates/sally-core/src/model/mod.rs"
       - "crates/sally-shim/**"
       - "crates/sallyd/examples/build_podman.rs"
@@ -23,6 +27,7 @@ on:
       - "crates/sallyd/tests/control.rs"
       - "crates/sallyd/tests/control/agent_rows.rs"
       - "crates/sallyd/tests/control/at_work.rs"
+      - "crates/sallyd/tests/control/drill.rs"
       - "crates/sallyd/tests/control/harness_run.rs"
       - "crates/sallyd/tests/control/library_model.rs"
       - "crates/sallyd/tests/control/line.rs"
@@ -47,6 +52,10 @@ on:
       - "tests/redteam/image-job-rows"
       - "tests/redteam/attacks/model_scripts/hello.jsonl"
       - "tests/redteam/probe/probe.c"
+      - "crates/sally-cli/src/drill/acts.rs"
+      - "crates/sally-cli/src/drill/folder.rs"
+      - "crates/sally-cli/src/drill/judge.rs"
+      - "crates/sally-cli/src/drill/tries.py"
       - "crates/sally-core/src/model/mod.rs"
       - "crates/sally-shim/**"
       - "crates/sallyd/examples/build_podman.rs"
@@ -55,6 +64,7 @@ on:
       - "crates/sallyd/tests/control.rs"
       - "crates/sallyd/tests/control/agent_rows.rs"
       - "crates/sallyd/tests/control/at_work.rs"
+      - "crates/sallyd/tests/control/drill.rs"
       - "crates/sallyd/tests/control/harness_run.rs"
       - "crates/sallyd/tests/control/library_model.rs"
       - "crates/sallyd/tests/control/line.rs"
@@ -125,6 +135,11 @@ jobs:
         run: >-
           bash scripts/test-run.sh cargo nextest run --locked -p sallyd --run-ignored all
           --no-tests=fail -E 'binary(engine_image)'
+      # The workspace image just built: the commands of `sally drill` need its Python.
+      - name: the drill on the built workspace image
+        run: >-
+          bash scripts/test-run.sh cargo nextest run --locked -p sallyd --run-ignored all
+          --no-tests=fail -E 'test(=drill::a_drill_on_the_built_image_meets_every_wall)'
       # The red-team rows that name the relay, on the images just built. The selection is the
       # committed list, and the step fails unless exactly the listed tests ran and passed.
       - name: the relay's red-team rows on the built images

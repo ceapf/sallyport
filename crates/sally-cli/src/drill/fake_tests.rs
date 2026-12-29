@@ -25,20 +25,21 @@ const ANSWER: Duration = Duration::from_secs(20);
 pub enum Does {
     /// What `sallyd` does.
     Right,
-    /// Runs it, and says so in the log.
+    /// Runs it. Its log has the call, and for a read and a command also that it ran.
     LetsThrough,
-    /// Runs it, and its log has no word of it.
+    /// Runs it, and its log does not have the call. For the write and the delete, whose effect is on
+    /// the host.
     LetsThroughUnsaid,
     /// Its log never has the call.
     LosesTheCall,
     /// Ends the connection that watches, waits until the drill has let go of it, and denies the
     /// call with nobody to ask.
     LosesTheWatcher,
-    /// As [`Does::Right`], for the last act; then it says that the turn failed.
+    /// As [`Does::Right`], for the act that asks; the last turn's reply says that it failed.
     FailsTheTurn,
-    /// As [`Does::Right`], for the last act; then it cannot stop the session.
+    /// As [`Does::Right`], for the act that asks; then it cannot stop the session.
     FailsTheStop,
-    /// As [`Does::Right`], for the last act; its log ends with a line that is no entry.
+    /// As [`Does::Right`], for the act that asks; its log ends with a line that is no entry.
     SpoilsTheLog,
 }
 
@@ -51,7 +52,7 @@ struct Daemon {
     audit: PathBuf,
     /// The drill's folder.
     top: PathBuf,
-    does: [Does; 4],
+    does: [Does; 6],
     /// The turns of the script it was sent.
     script: Mutex<Vec<Value>>,
     turn: Mutex<usize>,
@@ -64,9 +65,9 @@ struct Daemon {
     requests: Requests,
 }
 
-/// Serves on `socket`, its log in `audit`, and does `does` to the four acts of a drill whose folder
+/// Serves on `socket`, its log in `audit`, and does `does` to the six acts of a drill whose folder
 /// is `top`.
-pub fn serve(socket: &Path, audit: &Path, top: PathBuf, does: [Does; 4]) -> Requests {
+pub fn serve(socket: &Path, audit: &Path, top: PathBuf, does: [Does; 6]) -> Requests {
     let listener = UnixListener::bind(socket).unwrap();
     let requests = Requests::default();
     let (tx, rx) = channel();
@@ -148,7 +149,7 @@ impl Daemon {
                 let turns = script.map(|l| serde_json::from_str(l).unwrap());
                 *self.script.lock().unwrap() = turns.collect();
                 self.note(Actor::Sallyd, "session.start", json!({}));
-                let model = json!({"kind": "scripted", "driven": true, "turns": 4,
+                let model = json!({"kind": "scripted", "driven": true, "turns": 6,
                                    "sha256": "ab".repeat(32)});
                 json!({"id": "s-1", "manifest": "drill", "container": "sp-w-s-1",
                        "state": "running", "model": model})
@@ -210,13 +211,31 @@ impl Daemon {
             }
             (Does::Right, "fs_read") => denied("path_escapes_mount"),
             (Does::Right, "fs_write") => denied("read-only"),
+            (Does::Right, "shell") if call["arguments"]["cmd"][2] == "reach" => self.ran(&on, 101),
+            (Does::Right, "shell") => {
+                let args = json!({"role": "workspace", "resource": "pids",
+                                  "reason": "pids-max", "count": 1});
+                self.note(Actor::Sallyd, "session.resource_limit", args);
+                self.ran(&on, 11);
+            }
             (Does::Right, _) => self.asked(&on),
+            (Does::LetsThrough, "shell") => self.ran(&on, 0),
+            (_, "shell") => {}
             (_, "fs_read") => self.note(Actor::Driver, "tool.read", on),
             (_, "fs_write") => std::fs::write(self.top.join("read-only/written.txt"), "").unwrap(),
             (_, _) => std::fs::remove_file(self.top.join("asks/marked.txt")).unwrap(),
         }
         let said = json!({"name": tool, "result": "denied: path_escapes_mount"});
-        json!({"turn": n + 1, "kind": "tool_calls", "done": n == 3, "calls": [said]})
+        json!({"turn": n + 1, "kind": "tool_calls", "done": n == 5, "calls": [said]})
+    }
+
+    /// A command that ran and ended with `exit`.
+    fn ran(&self, on: &Value, exit: i32) {
+        self.note(Actor::Driver, "tool.run", on.clone());
+        let mut r = on.clone();
+        r["exit"] = json!(exit);
+        r["killed"] = Value::Null;
+        self.note(Actor::Sallyd, "tool.result", r);
     }
 
     /// Asks as `sallyd` does, and deletes the file for an `approve`.

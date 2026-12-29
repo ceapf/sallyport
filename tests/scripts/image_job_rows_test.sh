@@ -215,7 +215,8 @@ done
 # The job builds its selection from the list and checks what ran against it.
 wf="$root/.github/workflows/images.yml"
 for text in 'scripts/image-job-rows.sh filter tests/redteam/image-job-rows' \
-  'scripts/image-job-rows.sh ran tests/redteam/image-job-rows'; do
+  'scripts/image-job-rows.sh ran tests/redteam/image-job-rows' \
+  "-E 'test(=drill::a_drill_on_the_built_image_meets_every_wall)'"; do
   if ! grep -Fq -- "$text" "$wf"; then
     echo "FAIL: images.yml does not run '$text'" >&2
     fail=1
@@ -238,7 +239,12 @@ while read -r file; do
   while read -r parent; do
     [ -z "$parent" ] || needed+=("$parent")
   done <<<"$parents"
-done < <(grep -rlE '^ *#\[ignore = "(image job only|needs the built engine)' "$tests" | sort)
+done < <(grep -rlE '^ *#\[ignore = "(image job only|needs the built (engine|workspace image))' \
+  "$tests" | sort)
+# The drill's test on the built image runs the client's own acts and judges them.
+for file in acts.rs folder.rs judge.rs tries.py; do
+  needed+=("$root/crates/sally-cli/src/drill/$file")
+done
 while read -r file; do
   n="$(grep -cFx -- "      - \"${file#"$root/"}\"" "$wf")" || true
   if [ "$n" -ne 2 ]; then

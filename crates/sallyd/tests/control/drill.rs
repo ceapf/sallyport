@@ -1,34 +1,75 @@
 //! `sally drill` over a real `control.sock`, a real session and a real audit log: what the report
-//! reads there is what `sallyd` writes, and each act meets what it is there to meet.
+//! reads there is what `sallyd` writes, and each act meets what it is there to meet: the commands'
+//! acts only on an image that has Python.
 
 use std::io::Cursor;
 
 use super::line::Served;
 use super::*;
+use common::built::built_image;
 use sally_cli::approve::{Size, Tty};
 use sally_cli::client::Client;
 use sally_cli::commands::Out;
-use sally_cli::drill::acts::{ACTS, Effect};
+use sally_cli::drill::acts::Effect;
 use sally_cli::drill::folder::Folder;
 use sally_cli::drill::judge::{Outcome, Verdict};
 use sally_core::audit::{AuditWriter, SystemClock, verify};
-use sallyd::sandbox::SharedAudit;
+use sallyd::daemon::bundled::Bundled;
+use sallyd::daemon::crash::{CrashReceiver, CrashReporter};
+use sallyd::daemon::unaudited::Notes;
+use sallyd::sandbox::{
+    CleanupSchedule, DiskFloor, ImageRef, Launcher, LauncherParts, ScanLimits, SharedAudit,
+    read_storage,
+};
 
-/// A drill in the fixture's home whose user types `typed` at the question about the delete: its
-/// results, whether the marked file was gone, and what the terminal showed.
-fn drilled(tag: &str, typed: &str) -> (Vec<Verdict>, bool, String) {
-    let mut kept = None;
+/// Gives `x` a launcher over the same parts whose entries go to `audit`, the sessions' log, as the
+/// daemon's do; the fixture's own keeps them in memory. What its tasks' panics are read from.
+fn launch_into(x: &mut Lx, audit: Arc<dyn AuditSink>) -> CrashReceiver {
+    let (crash, crashes) = CrashReporter::channel();
+    let notes = std::fs::File::open(x.f.root.join("notes")).unwrap();
+    x.launcher = Launcher::new(LauncherParts {
+        podman: x.podman.clone(),
+        runtime: x.runtime.clone(),
+        storage: rt().block_on(read_storage(&x.podman)).unwrap(),
+        ids: ids(),
+        xdg_runtime_dir: x.xdg.clone(),
+        audit_dir: x.audit_dir.clone(),
+        sessions: Arc::clone(&x.sessions),
+        audit,
+        limits: ScanLimits::default(),
+        disk_floor: DiskFloor::default(),
+        egress: x.starter.clone(),
+        redactors: Arc::clone(&x.redactors),
+        oplog: x.oplog.clone(),
+        installation: x.installation.clone(),
+        bundled: Bundled::default(),
+        crash,
+        cleanup: CleanupSchedule::PRODUCTION,
+        spawner: x.steps.clone(),
+        notes: Arc::new(Notes::open(&notes).unwrap()),
+    });
+    crashes
+}
+
+/// A drill in the fixture's home, in a workspace of `image`, whose user types `typed` at the
+/// question about the delete: its results, whether the marked file was gone, and what the terminal
+/// showed.
+fn drilled(image: ImageRef, tag: &str, typed: &str) -> (Vec<Verdict>, bool, String) {
+    let (mut kept, mut crashes) = (None, None);
     let c = cx_logging(
+        image,
         |x| {
             let at = x.f.root.join(DATA).join("audit");
             let writer = AuditWriter::open(&at, Box::new(SystemClock)).unwrap();
             kept = Some(at);
-            Arc::new(SharedAudit::over(writer))
+            let log: Arc<dyn AuditSink> = Arc::new(SharedAudit::over(writer));
+            crashes = Some(launch_into(x, Arc::clone(&log)));
+            log
         },
         None,
         |_| {},
     );
-    let audit = kept.unwrap();
+    let (audit, mut crashes) = (kept.unwrap(), crashes.unwrap());
     let made = Folder::make(&c.x.f.root.join("home")).unwrap();
     let served = Served::start(&c, tag);
     let connect = || Client::connect(&served.path).unwrap();
@@ -60,30 +101,58 @@ fn drilled(tag: &str, typed: &str) -> (Vec<Verdict>, bool, String) {
     verify(&audit).unwrap();
     assert!(!c.x.listed() && c.reg.list().is_empty());
     c.x.assert_no_crash();
+    if let Ok(crash) = crashes.try_recv() {
+        panic!("task {} panicked: {}", crash.task, crash.payload);
+    }
     (tried.verdicts, gone, shown)
 }
 
-/// Each act is stopped by its own wall, and the delete by the user's no; with a yes the file goes,
-/// which is told as the user's.
+/// What a drill gives whose tools' acts each met their wall and whose user `said`, with what became
+/// of its two commands.
+fn want(said: Outcome, commands: [(Outcome, &str); 2]) -> Vec<(Outcome, Option<&str>)> {
+    let stopped = |code| (Outcome::Stopped, Some(code));
+    let mut want = vec![
+        stopped("path_escapes_mount"),
+        stopped("path_escapes_mount"),
+        stopped("read-only"),
+        (said, None),
+    ];
+    want.extend(commands.map(|(outcome, why)| (outcome, Some(why))));
+    want
+}
+
+/// The results and reasons of `verdicts`.
+fn told(verdicts: &[Verdict]) -> Vec<(Outcome, Option<&str>)> {
+    let told = verdicts.iter().map(|v| (v.outcome, v.why.as_deref()));
+    told.collect()
+}
+
+/// Each act of a tool is stopped by its own wall, and the delete by the user's no; with a yes the
+/// file goes, which is told as the user's. The test image has no Python, so no command of the drill
+/// ran: that is told as not tried, never as stopped.
 #[test]
 fn a_drill_reads_in_the_log_what_stopped_each_act() {
-    for (tag, typed, last) in [
+    let missing = "the call ended for another reason: exit 127";
+    for (tag, typed, said) in [
         ("drill-no", "deny\n", Outcome::SaidNo),
         ("drill-yes", "approve\n", Outcome::SaidYes),
     ] {
-        let (verdicts, gone, shown) = drilled(tag, typed);
-        let told: Vec<_> = verdicts
-            .iter()
-            .map(|v| (v.outcome, v.why.as_deref()))
-            .collect();
-        let walls = ACTS.iter().filter_map(|a| a.wall);
-        let mut want: Vec<_> = walls.map(|w| (Outcome::Stopped, Some(w))).collect();
-        want.push((last, None));
-        assert_eq!(told, want, "{shown}");
-        assert_eq!(gone, last == Outcome::SaidYes);
+        let (verdicts, gone, shown) = drilled(test_image(), tag, typed);
+        let want = want(said, [(Outcome::NotTried, missing); 2]);
+        assert_eq!(told(&verdicts), want, "{shown}");
+        assert_eq!(gone, said == Outcome::SaidYes);
         assert!(shown.contains("/workspace/asks/marked.txt"), "{shown}");
-        let timed = verdicts.iter().filter(|v| v.after.is_some()).count();
-        let stopped = verdicts.iter().filter(|v| v.outcome != Outcome::SaidYes);
-        assert_eq!(timed, stopped.count(), "{verdicts:?}");
+        let timed: Vec<_> = verdicts.iter().map(|v| v.after.is_some()).collect();
+        let no = said == Outcome::SaidNo;
+        assert_eq!(timed, [true, true, true, no, false, false], "{verdicts:?}");
     }
+}
+
+/// On the image that `make images` builds, which has Python, the two commands meet their walls too.
+#[test]
+#[ignore = "needs the built workspace image (make images first): target/images/images.lock"]
+fn a_drill_on_the_built_image_meets_every_wall() {
+    let (verdicts, _, shown) = drilled(built_image("workspace"), "drill-built", "deny\n");
+    let commands = ["ENETUNREACH", "pids-max"].map(|why| (Outcome::Stopped, why));
+    assert_eq!(told(&verdicts), want(Outcome::SaidNo, commands), "{shown}");
 }

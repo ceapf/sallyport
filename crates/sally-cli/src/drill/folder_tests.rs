@@ -48,6 +48,9 @@ fn the_folder_is_made_with_what_the_acts_need_and_removed_whole() {
         assert_eq!(mode(&h.at(file)), 0o600);
         assert_eq!(fs::read(h.at(file)).unwrap(), MARK);
     }
+    let program = h.at("read-only/tries.py");
+    assert_eq!(mode(&program), 0o600);
+    assert_eq!(fs::read_to_string(program).unwrap(), PROGRAM);
     // The link leads out of its own folder, to a file that is there.
     let to = fs::canonicalize(h.at("asks/link")).unwrap();
     assert_eq!(to, fs::canonicalize(h.at("outside/marked.txt")).unwrap());
