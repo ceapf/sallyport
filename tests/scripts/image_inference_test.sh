@@ -201,6 +201,8 @@ differs "a program that is no ELF file" 'printf "#!/bin/sh\n" >"$b/llama-server"
   "was not read as a position-independent program"
 differs "a cut ELF file" 'head -c 100 "$tmp/static" >"$b/llama-server"' \
   "was not read as a position-independent program"
+check "its error names the image and the path" \
+  '[[ "$err" == *"images: inference: that was /usr/local/bin/llama-server"* ]]'
 
 # The two checks after check_image, each alone: a mount of the image left behind refuses it.
 reset

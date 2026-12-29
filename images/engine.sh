@@ -290,7 +290,10 @@ check_engine_image() (
       n=$((n + 1))
     done <<<"$launched"
   else
-    elf_needs "$dir/.elf.0.tmp" >"$dir/libs" || exit 1
+    if ! elf_needs "$dir/.elf.0.tmp" >"$dir/libs"; then
+      echo "images: $img: that was ${paths[0]}" >&2
+      exit 1
+    fi
   fi
   for what in files libs; do
     as_committed "$img" "$committed/$what" "$dir/$what" || exit 1
