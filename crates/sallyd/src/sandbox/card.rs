@@ -1,16 +1,16 @@
 //! What an engine on the graphics card is given of the host, found and checked: the one device and
 //! five files of the driver, as WSL mounts them. No launch uses it yet (TODO(#116)).
 //!
-//! - **The list is a constant** ([`LIB_FILES`], [`DRIVER_FILES`]): measured, all of it required.
-//!   Each file is handed over by itself, never a folder.
-//! - **The two mounts.** [`LIB_DIR`] and [`DRIVERS_DIR`] are each a mount of its own (another mount
-//!   id than the folder above), of the type WSL gives it: `overlay` and `9p`, the part before the
-//!   first dot of the mount table's type. Every other type is refused, `virtiofs` too: nobody has
-//!   measured it. A type alone would prove nothing where the root itself is an overlay.
+//! - **The list is a constant** (`LIB_FILES`, `DRIVER_FILES`): measured, all of it required. Each
+//!   file is handed over by itself, never a folder.
+//! - **The two mounts.** `/usr/lib/wsl/lib` and `/usr/lib/wsl/drivers` are each a mount of its own
+//!   (another mount id than the folder above), of the type WSL gives it: `overlay` and `9p`, the part
+//!   before the first dot of the mount table's type. Every other type is refused, `virtiofs` too:
+//!   nobody has measured it. A type alone would prove nothing where the root itself is an overlay.
 //! - **The driver's folder** changes its name with every driver. It is the one folder under
-//!   [`DRIVERS_DIR`] that holds all of [`DRIVER_FILES`]. A folder holds a name when an entry of that
-//!   name is there, whatever it is. What is no folder, and a link, is passed over; a folder that
-//!   cannot be looked into could be the second one, so it is refused.
+//!   `drivers` that holds all of `DRIVER_FILES`. A folder holds a name when an entry of that name is
+//!   there, whatever it is. What is no folder, and a link, is passed over; a folder that cannot be
+//!   looked into could be the second one, so it is refused.
 //! - **The files** are regular, root's and not writable by group or others, and so is every folder
 //!   from `/` down to them. Each is opened beneath its folder's descriptor, on its mount and through
 //!   no link, and hashed, so that a launch can say which driver ran and compare it later.
@@ -25,10 +25,14 @@
 //! | What | Reason |
 //! |---|---|
 //! | the device: missing, a link on its path, no character device, any other error | `gpu-unsupported` |
-//! | one of the two folders: missing, a link on its path, no folder, no mount of its own, another type, a mount table that does not tell | `gpu-unsupported` |
+//! | one of the two folders: missing, a link on its path, no folder, no mount of its own, another type, a mount table that does not tell, any other error | `gpu-unsupported` |
 //! | a folder from `/` down to them: another owner, writable by others | `gpu-driver` |
 //! | the driver's folder: none, two, a name that is not plain, one that cannot be looked into, too many entries | `gpu-driver` |
-//! | one of the five files: missing, a link, no regular file, another owner, writable by others, unreadable, too large, changed while read | `gpu-driver` |
+//! | one of the five files: missing, a link, no regular file, another owner, writable by others, unreadable, too large, of another length when read than when judged | `gpu-driver` |
+//!
+//! A file that is written with the same length while it is read is not noticed: its hash is of what
+//! was read, and a later comparison finds the difference. So is what is mounted or put over a path
+//! afterwards, which the identities are for.
 #![deny(clippy::indexing_slicing)]
 
 use std::ffi::CStr;
@@ -36,7 +40,7 @@ use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
 
 use rustix::fd::{AsFd as _, OwnedFd};
-use rustix::fs::{FileType, Mode, OFlags, ResolveFlags, Stat};
+use rustix::fs::{FileType, Mode, OFlags, RawDir, ResolveFlags, Stat};
 use rustix::io::Errno;
 use sally_core::manifest::{mount_id_of, mounted_fs_type};
 use sally_core::model::hash::{Digest, Hasher};
@@ -44,13 +48,13 @@ use sally_core::model::hash::{Digest, Hasher};
 /// The device: it stands for every graphics adapter of the computer.
 pub const DEVICE: &str = "/dev/dxg";
 /// Where WSL puts the libraries that are the same for every driver.
-pub const LIB_DIR: &str = "/usr/lib/wsl/lib";
+const LIB_DIR: &str = "/usr/lib/wsl/lib";
 /// The files taken from [`LIB_DIR`].
-pub const LIB_FILES: [&str; 2] = ["libdxcore.so", "libcuda.so.1"];
+const LIB_FILES: [&str; 2] = ["libdxcore.so", "libcuda.so.1"];
 /// Where WSL shows the folders of Windows' drivers.
-pub const DRIVERS_DIR: &str = "/usr/lib/wsl/drivers";
+const DRIVERS_DIR: &str = "/usr/lib/wsl/drivers";
 /// The files taken from the driver's folder. A folder without the first is never named.
-pub const DRIVER_FILES: [&str; 3] = ["libcuda.so.1.1", "libnvdxgdmal.so.1", "nvcubins.bin"];
+const DRIVER_FILES: [&str; 3] = ["libcuda.so.1.1", "libnvdxgdmal.so.1", "nvcubins.bin"];
 
 /// The most entries read in [`DRIVERS_DIR`].
 const MAX_ENTRIES: usize = 16_384;
@@ -62,10 +66,13 @@ const MAX_NAME: usize = 128;
 const MAX_SHOWN: usize = 8;
 /// How much is read of a file at a time.
 const CHUNK: usize = 1_048_576;
+/// How many bytes of a listing are read at a time: many entries of the longest name.
+const LISTING: usize = 32_768;
 /// The mode bits that let someone other than the owner change a file or folder.
 const OTHERS_WRITE: u32 = 0o022;
 
-/// Why the card cannot be used.
+/// Why the card cannot be used. The text can hold names of the driver's folders as they are, so
+/// whoever shows it escapes it, as every text of the host's.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum CardError {
     /// This host does not give the card as WSL does.
@@ -118,7 +125,7 @@ pub struct Card {
     pub device: DevicePin,
     /// The name of the driver's folder.
     pub folder: String,
-    /// The five files: those of [`LIB_FILES`], then those of [`DRIVER_FILES`], in their order.
+    /// The five files: the two of WSL's own folder, then the three of the driver's.
     pub files: Vec<DriverFile>,
 }
 
@@ -211,15 +218,9 @@ fn driver(
 /// The device at `path`, with no link anywhere on the way.
 fn pin_device(path: &Path) -> Result<DevicePin, CardError> {
     let refused = |why: &str| CardError::Unsupported(format!("{}: {why}", path.display()));
-    let st = sally_core::fd::openat2(
-        rustix::fs::CWD,
-        path,
-        OFlags::PATH | OFlags::NOFOLLOW,
-        Mode::empty(),
-        NO_LINKS,
-    )
-    .and_then(rustix::fs::fstat)
-    .map_err(|e| refused(&e.to_string()))?;
+    let st = sally_core::fd::openat2(rustix::fs::CWD, path, ENTRY, Mode::empty(), NO_LINKS)
+        .and_then(rustix::fs::fstat)
+        .map_err(|e| refused(&e.to_string()))?;
     if FileType::from_raw_mode(st.st_mode) != FileType::CharacterDevice {
         return Err(refused("not a character device"));
     }
@@ -238,14 +239,16 @@ const BENEATH: ResolveFlags = NO_LINKS
     .union(ResolveFlags::NO_XDEV);
 /// To hold a folder: to look into it needs search permission, and nothing is read through it.
 const FOLDER: OFlags = OFlags::PATH.union(OFlags::DIRECTORY);
+/// To look at an entry, whatever it is: a link itself.
+const ENTRY: OFlags = OFlags::PATH.union(OFlags::NOFOLLOW);
 
-/// Opens `name` beneath `dir`, on its mount, through no link.
+/// Opens `name` beneath `dir`, on its mount, through no link: one is `ELOOP`, but for [`ENTRY`].
 fn beneath(
     dir: &OwnedFd,
     name: impl rustix::path::Arg,
     flags: OFlags,
 ) -> rustix::io::Result<OwnedFd> {
-    sally_core::fd::openat2(dir, name, flags | OFlags::NOFOLLOW, Mode::empty(), BENEATH)
+    sally_core::fd::openat2(dir, name, flags, Mode::empty(), BENEATH)
 }
 
 /// One folder that is held open, and its path for a refusal.
@@ -288,14 +291,8 @@ fn walk(path: &Path) -> Result<Walk, CardError> {
             _ => return Err(refused(path, Errno::INVAL)),
         };
         let at = last.path.join(name);
-        let fd = sally_core::fd::openat2(
-            &last.fd,
-            name,
-            FOLDER | OFlags::NOFOLLOW,
-            Mode::empty(),
-            NO_LINKS | ResolveFlags::BENEATH,
-        )
-        .map_err(|e| refused(&at, e))?;
+        let fd = sally_core::fd::openat2(&last.fd, name, FOLDER, Mode::empty(), NO_LINKS)
+            .map_err(|e| refused(&at, e))?;
         above.push(std::mem::replace(&mut last, Step { path: at, fd }));
     }
     Ok(Walk { above, last })
@@ -305,7 +302,7 @@ fn walk(path: &Path) -> Result<Walk, CardError> {
 fn own_mount(walked: &Walk, want: &str) -> Result<(), CardError> {
     let at = walked.last.path.display();
     let refused = |why: String| CardError::Unsupported(format!("{at}: {why}"));
-    let id = |step: &Step| mount_id_of(step.fd.as_fd()).map_err(refused);
+    let id = |step: &Step| mount_id_of(step.fd.as_fd()).map_err(|e| refused(e.to_string()));
     let parent = walked
         .above
         .last()
@@ -315,7 +312,7 @@ fn own_mount(walked: &Walk, want: &str) -> Result<(), CardError> {
             "no mount of its own, and one of type {want} is wanted"
         )));
     }
-    let have = mounted_fs_type(walked.last.fd.as_fd()).map_err(refused)?;
+    let have = mounted_fs_type(walked.last.fd.as_fd()).map_err(|e| refused(e.to_string()))?;
     if have == want {
         Ok(())
     } else {
@@ -343,17 +340,21 @@ struct Found {
     lacks: Vec<&'static str>,
 }
 
-/// The folders in `drivers` that have the first of [`DRIVER_FILES`].
+/// The folders in `drivers` that have the first of [`DRIVER_FILES`]. The listing is read with
+/// [`RawDir`]: `Dir` takes an `ENOENT` in the middle for the end, and a list that was cut so would
+/// hide a second folder.
 fn with_first(drivers: &Step) -> Result<Vec<Found>, CardError> {
     let refused = |e: Errno| drivers.refused(&e.to_string());
     let mut found = Vec::new();
     // `.` of the held folder is that folder, now open to be listed.
-    let entries = beneath(&drivers.fd, ".", OFlags::RDONLY | OFlags::DIRECTORY)
-        .and_then(rustix::fs::Dir::new)
-        .map_err(refused)?;
-    for (seen, entry) in entries.enumerate() {
+    let list = beneath(&drivers.fd, ".", OFlags::DIRECTORY).map_err(refused)?;
+    let mut buf = Vec::with_capacity(LISTING);
+    let mut entries = RawDir::new(list, buf.spare_capacity_mut());
+    let mut seen = 0_usize;
+    while let Some(entry) = entries.next() {
         let entry = entry.map_err(refused)?;
-        if seen >= MAX_ENTRIES {
+        seen = seen.saturating_add(1);
+        if seen > MAX_ENTRIES {
             return Err(drivers.refused(&format!("more than {MAX_ENTRIES} entries")));
         }
         let name = entry.file_name();
@@ -373,7 +374,7 @@ fn with_first(drivers: &Step) -> Result<Vec<Found>, CardError> {
 
 /// What the entry `name` of `drivers` lacks of [`DRIVER_FILES`]; `None` if it is no folder, or a
 /// link, or lacks the first. The kind comes from the open, not from the listing. An error is a
-/// folder that cannot be looked into: one that is gone again, or is another mount, too.
+/// folder that cannot be looked into: one that was listed and is gone, or is another mount, too.
 fn lacks(drivers: &OwnedFd, name: &CStr) -> rustix::io::Result<Option<Vec<&'static str>>> {
     if matches!(name.to_bytes(), b"." | b"..") {
         return Ok(None);
@@ -398,7 +399,7 @@ fn lacks(drivers: &OwnedFd, name: &CStr) -> rustix::io::Result<Option<Vec<&'stat
 
 /// Whether `folder` has an entry `name`, whatever it is: a link counts and is not followed.
 fn holds(folder: &OwnedFd, name: &str) -> rustix::io::Result<bool> {
-    match beneath(folder, name, OFlags::PATH) {
+    match beneath(folder, name, ENTRY) {
         Ok(_) => Ok(true),
         Err(Errno::NOENT) => Ok(false),
         Err(e) => Err(e),
@@ -469,9 +470,8 @@ fn listed<T>(items: &[T], text: impl Fn(&T) -> String) -> String {
 fn take(folder: &Step, name: &str, owners: &[u32]) -> Result<DriverFile, CardError> {
     let path = folder.path.join(name);
     let refused = |why: &str| CardError::Driver(format!("{}: {why}", path.display()));
-    // NONBLOCK: what is there is judged below, and the open must not wait for it.
-    let fd = beneath(&folder.fd, name, OFlags::RDONLY | OFlags::NONBLOCK)
-        .map_err(|e| refused(&e.to_string()))?;
+    // Read-only (0), and NONBLOCK: what is there is judged below, and the open must not wait for it.
+    let fd = beneath(&folder.fd, name, OFlags::NONBLOCK).map_err(|e| refused(&e.to_string()))?;
     let st = rustix::fs::fstat(&fd).map_err(|e| refused(&e.to_string()))?;
     let size = file_size(&st).map_err(|e| refused(&e))?;
     owned(&st, owners).map_err(refused)?;
@@ -511,7 +511,7 @@ fn hash(file: std::fs::File, size: u64) -> Result<Digest, String> {
     if hasher.bytes() == size {
         Ok(hasher.finish())
     } else {
-        Err("changed while it was read".to_owned())
+        Err("another length when it was read than before".to_owned())
     }
 }
 

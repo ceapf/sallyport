@@ -1069,7 +1069,8 @@ fn root_kind(
     if refused.is_empty() {
         return Ok(None);
     }
-    let name = mounted_type(rustix::fd::AsFd::as_fd(&fd), table)?;
+    let name = mounted_type(rustix::fd::AsFd::as_fd(&fd), table)
+        .map_err(|e| (Code::NotFound, format!("cannot be inspected: {e}")))?;
     Ok(refused.iter().copied().find(|k| k.name == name))
 }
 
@@ -1077,21 +1078,38 @@ fn root_kind(
 /// before the first `.` (`9p`, `overlay`, `fuse`). Performs blocking I/O.
 ///
 /// # Errors
-/// What could not be read, as a text: every failure is one, never another type.
-pub fn mounted_fs_type(fd: rustix::fd::BorrowedFd<'_>) -> Result<String, String> {
-    mounted_type(fd, Path::new(MOUNT_TABLE)).map_err(|(_, why)| why)
+/// [`MountError`]: every failure is one, never another type.
+pub fn mounted_fs_type(fd: rustix::fd::BorrowedFd<'_>) -> Result<String, MountError> {
+    mounted_type(fd, Path::new(MOUNT_TABLE))
+}
+
+/// Why it is not known which mount a descriptor is on, or of which type.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum MountError {
+    /// `statx` failed.
+    #[error("{0}")]
+    Stat(rustix::io::Errno),
+    /// The kernel answered without a mount id.
+    #[error("the kernel gives no mount id")]
+    NoId,
+    /// The mount table could not be read whole: the cause, never the table's bytes.
+    #[error("{0}")]
+    Table(String),
+    /// The mount table does not tell the type.
+    #[error(transparent)]
+    Entry(#[from] mountinfo::MountInfoError),
 }
 
 /// The id of the mount `fd` is on, the one the mount table's first field gives. While both are
 /// open, two descriptors with different ids are on different mounts.
 ///
 /// # Errors
-/// The kernel's error, or that it gave no id, as a text.
-pub fn mount_id_of(fd: rustix::fd::BorrowedFd<'_>) -> Result<u64, String> {
+/// [`MountError::Stat`] and [`MountError::NoId`].
+pub fn mount_id_of(fd: rustix::fd::BorrowedFd<'_>) -> Result<u64, MountError> {
     use rustix::fs::{AtFlags, StatxFlags};
     let st = rustix::fs::statx(fd, "", AtFlags::EMPTY_PATH, StatxFlags::MNT_ID)
-        .map_err(|e| e.to_string())?;
-    mount_id(st.stx_mask, st.stx_mnt_id).ok_or_else(|| "the kernel gives no mount id".to_owned())
+        .map_err(MountError::Stat)?;
+    mount_id(st.stx_mask, st.stx_mnt_id).ok_or(MountError::NoId)
 }
 
 /// The filesystem type the mount table at `table` gives the mount `fd` is on.
@@ -1100,12 +1118,10 @@ pub fn mount_id_of(fd: rustix::fd::BorrowedFd<'_>) -> Result<u64, String> {
 /// (not the unique id). `fd` is borrowed for the whole read: an open descriptor holds its mount,
 /// so the id cannot pass to another mount before the table is parsed, and a mount detached
 /// meanwhile has no line and is refused (docs/dev/PROBE_NOTES.md).
-fn mounted_type(fd: rustix::fd::BorrowedFd<'_>, table: &Path) -> Result<String, (Code, String)> {
-    let inspect = |why: String| (Code::NotFound, format!("cannot be inspected: {why}"));
-    let mnt = mount_id_of(fd).map_err(inspect)?;
-    let bytes = read_mount_table(table).map_err(inspect)?;
-    let name = mountinfo::mount_fs_type(&bytes, mnt).map_err(|e| inspect(e.to_string()))?;
-    Ok(name.to_owned())
+fn mounted_type(fd: rustix::fd::BorrowedFd<'_>, table: &Path) -> Result<String, MountError> {
+    let mnt = mount_id_of(fd)?;
+    let bytes = read_mount_table(table).map_err(MountError::Table)?;
+    Ok(mountinfo::mount_fs_type(&bytes, mnt)?.to_owned())
 }
 
 /// The mount id `statx` gave, when its mask says it gave one (RT-FS-11: a kernel without

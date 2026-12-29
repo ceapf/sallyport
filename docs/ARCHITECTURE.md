@@ -383,8 +383,9 @@ all three. The list was measured and is a constant. `find_card` finds and checks
   device or one of the mounts is `gpu-unsupported`. That is what Linux without WSL gets; the host's
   name decides nothing.
 - The driver's folder changes its name with every driver. None, or two, that hold the three names is
-  `gpu-driver`, and so is a folder that cannot be looked into (it could be the second), a name other
-  than 1 to 128 letters, digits, `.`, `_` and `-`, and more than 16,384 entries. The refusal says to
+  `gpu-driver`, and so is a folder that cannot be looked into (it could be the second), the one that
+  holds them if its name is not 1 to 128 letters, digits, `.`, `_` and `-`, and more than 16,384
+  entries in all. The refusal says to
   restart WSL after a driver update and names what was found, eight folders at most.
 - Every folder from `/` down and every file is root's and not writable by group or others, each
   opened beneath the one before with no link followed. A file is a regular one of at most 256 MiB,

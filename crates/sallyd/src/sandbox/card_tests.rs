@@ -9,11 +9,19 @@ use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
 use super::*;
 use crate::egress::scratch::{Scratch, scratch};
 
-/// A fresh folder and its real path.
+/// A fresh folder and its real path. Both folders made here are ours alone, whatever the umask;
+/// the ones above are the checkout's, and nobody else may write them.
 fn place(name: &str) -> (Scratch, PathBuf) {
     let s = scratch("card-unit", name);
     let real = std::fs::canonicalize(&*s).unwrap();
+    chmod(real.parent().unwrap(), 0o700);
+    chmod(&real, 0o700);
     (s, real)
+}
+
+/// Root owns what it makes and reads what nobody may: the cases about that say nothing then.
+fn root() -> bool {
+    rustix::process::geteuid().is_root()
 }
 
 fn us() -> [u32; 2] {
@@ -36,17 +44,23 @@ fn folder(dir: &Path, name: &str, files: &[&str]) -> PathBuf {
     at
 }
 
-/// A stand-in for both mounts: `lib` with its two files, `drivers` with one whole folder `drv.1`.
+/// A stand-in for both mounts, each with a parent of its own: `l/lib` with its two files, and
+/// `d/drivers` with one whole folder `drv.1`.
 fn host(root: &Path) -> (PathBuf, PathBuf) {
-    let lib = folder(root, "lib", &LIB_FILES);
-    let drivers = folder(root, "drivers", &["drv.1.ini"]);
+    let lib = folder(&folder(root, "l", &[]), "lib", &LIB_FILES);
+    let drivers = folder(&folder(root, "d", &[]), "drivers", &["drv.1.ini"]);
     folder(&drivers, "drv.1", &DRIVER_FILES);
     (lib, drivers)
 }
 
-fn driver_at(root: &Path, owners: &[u32]) -> Result<(String, Vec<DriverFile>), CardError> {
+fn walked(root: &Path) -> (Walk, Walk) {
     let at = |n: &str| walk(&root.join(n)).unwrap();
-    driver(&at("lib"), &at("drivers"), owners)
+    (at("l/lib"), at("d/drivers"))
+}
+
+fn driver_at(root: &Path, owners: &[u32]) -> Result<(String, Vec<DriverFile>), CardError> {
+    let (lib, drivers) = walked(root);
+    driver(&lib, &drivers, owners)
 }
 
 /// The text of a `gpu-driver` refusal, without the fixed words before it.
@@ -166,8 +180,13 @@ fn a_walk_holds_every_folder_and_follows_no_link() {
     assert!(said("a/none/b").contains("/a/none: No such file"));
     assert!(said("a/file").contains("/a/file: Not a directory"));
     symlink("a", root.join("link")).unwrap();
-    assert!(said("link").contains("/link: "));
-    assert!(said("link/b").contains("/link: "));
+    for p in ["link", "link/b"] {
+        let said = said(p);
+        assert!(
+            said.contains("/link: Too many levels of symbolic links"),
+            "{said}"
+        );
+    }
     assert!(said("a/../a").contains("Invalid argument"));
 }
 
@@ -242,17 +261,19 @@ fn a_folder_above_that_others_own_or_write_is_refused() {
     let (_s, root) = place("above");
     let (lib, drivers) = host(&root);
     std::fs::remove_file(lib.join(LIB_FILES[0])).unwrap();
-    // Under root alone the first folder of ours is named, not the missing file.
+    // Under root alone the first folder that is not root's is named, not the missing file.
     let first = root
         .ancestors()
         .filter(|p| std::fs::metadata(p).unwrap().uid() != 0)
-        .last()
-        .unwrap();
-    assert_eq!(
-        driver_said(driver_at(&root, &[0])),
-        format!("{}: not owned by root", first.display())
-    );
-    for at in [&root, &lib, &drivers, &drivers.join("drv.1")] {
+        .last();
+    if let Some(first) = first {
+        assert_eq!(
+            driver_said(driver_at(&root, &[0])),
+            format!("{}: not owned by root", first.display())
+        );
+    }
+    let (l, d) = (root.join("l"), root.join("d"));
+    for at in [&root, &l, &d, &lib, &drivers, &drivers.join("drv.1")] {
         chmod(at, 0o775);
         assert_eq!(
             driver_said(driver_at(&root, &us())),
@@ -261,6 +282,30 @@ fn a_folder_above_that_others_own_or_write_is_refused() {
         chmod(at, 0o755);
     }
     assert!(driver_said(driver_at(&root, &us())).contains("/lib/libdxcore.so: No such file"));
+}
+
+/// What was walked to is what is used: another folder put in its place afterwards is not looked at.
+#[test]
+fn a_folder_that_is_swapped_after_the_walk_is_not_used() {
+    let (_s, root) = place("swap");
+    let (lib, drivers) = host(&root);
+    let (held_lib, held_drivers) = walked(&root);
+    for at in [&lib, &drivers] {
+        std::fs::rename(at, at.with_extension("old")).unwrap();
+    }
+    let forged = folder(&root.join("l"), "lib", &LIB_FILES);
+    chmod(&forged.join(LIB_FILES[0]), 0o644);
+    std::fs::write(forged.join(LIB_FILES[0]), "forged").unwrap();
+    folder(
+        &folder(&root.join("d"), "drivers", &[]),
+        "drv.9",
+        &DRIVER_FILES,
+    );
+    let (name, files) = driver(&held_lib, &held_drivers, &us()).unwrap();
+    assert_eq!(name, "drv.1");
+    let texts = LIB_FILES.iter().chain(&DRIVER_FILES);
+    let digests: Vec<Digest> = files.into_iter().map(|f| f.digest).collect();
+    assert_eq!(digests, texts.map(|t| sha(t)).collect::<Vec<_>>());
 }
 
 #[test]
@@ -340,13 +385,15 @@ fn a_folder_that_cannot_be_looked_into_is_refused() {
     let (_s, root) = place("closed");
     let (_, drivers) = host(&root);
     let closed = folder(&drivers, "closed", &[]);
-    chmod(&closed, 0o000);
-    let said = driver_said(driver_at(&root, &us()));
-    chmod(&closed, 0o755);
-    assert!(
-        said.contains("/drivers/closed: Permission denied"),
-        "{said}"
-    );
+    if !self::root() {
+        chmod(&closed, 0o000);
+        let said = driver_said(driver_at(&root, &us()));
+        chmod(&closed, 0o755);
+        assert!(
+            said.contains("/drivers/closed: Permission denied"),
+            "{said}"
+        );
+    }
     assert!(driver_at(&root, &us()).is_ok());
 }
 
@@ -372,8 +419,8 @@ fn an_entry_is_passed_over_only_as_no_folder_or_a_link() {
         assert_eq!(of(name), Ok(None), "{name}");
     }
     assert_eq!(of("gone"), Err(Errno::NOENT));
-    let dev = walk(Path::new("/dev")).unwrap().last.fd;
-    assert_eq!(lacks(&dev, c"pts"), Err(Errno::XDEV));
+    let top = walk(Path::new("/")).unwrap().last.fd;
+    assert_eq!(lacks(&top, c"proc"), Err(Errno::XDEV));
 }
 
 #[test]
@@ -442,11 +489,13 @@ fn a_file_is_regular_readable_and_nobody_else_s_to_write() {
     std::fs::write(root.join("f"), "text").unwrap();
     chmod(&root.join("f"), 0o444);
     assert_eq!(take(&here, "f", &us()).unwrap().digest, sha("text"));
-    assert!(driver_said(take(&here, "f", &[0])).ends_with("/f: not owned by root"));
+    assert!(driver_said(take(&here, "f", &[])).ends_with("/f: not owned by root"));
     chmod(&root.join("f"), 0o464);
     assert!(said("f").ends_with("/f: writable by group or others"));
-    chmod(&root.join("f"), 0o000);
-    assert!(said("f").contains("/f: Permission denied"));
+    if !self::root() {
+        chmod(&root.join("f"), 0o000);
+        assert!(said("f").contains("/f: Permission denied"));
+    }
     std::fs::create_dir(root.join("d")).unwrap();
     assert!(said("d").ends_with("/d: not a regular file"));
     let fifo = root.join("p");
@@ -480,7 +529,7 @@ fn a_file_is_hashed_up_to_the_cap() {
 /// A file longer than one read is hashed whole; one that grew or shrank since it was judged is
 /// refused, and of one that grew a single byte more is read.
 #[test]
-fn a_file_that_changes_while_it_is_read_is_refused() {
+fn a_file_that_grew_or_shrank_is_refused() {
     let (_s, root) = place("hash");
     let file = root.join("f");
     let text = "0123456789abcdef".repeat(CHUNK / 16 + 1);
@@ -488,7 +537,7 @@ fn a_file_that_changes_while_it_is_read_is_refused() {
     let size = text.len() as u64;
     let open = || std::fs::File::open(&file).unwrap();
     assert_eq!(hash(open(), size), Ok(sha(&text)));
-    let changed = Err("changed while it was read".to_owned());
+    let changed = Err("another length when it was read than before".to_owned());
     assert_eq!(hash(open(), size - 1), changed);
     assert_eq!(hash(open(), size + 1), changed);
     use std::io::Seek as _;
@@ -510,12 +559,10 @@ fn what_leaves_wsl_unproven_is_named_before_the_driver() {
             path: "/sys",
             mount: "sysfs",
         },
-        owners: &[0],
+        // Nobody may own anything, so the first folder behind the mounts is refused.
+        owners: &[],
     };
-    assert_eq!(
-        driver_said(find(good)),
-        "/sys: no folder holds libcuda.so.1.1"
-    );
+    assert_eq!(driver_said(find(good)), "/: not owned by root");
     let none = Folder {
         path: "/none",
         mount: "9p",
