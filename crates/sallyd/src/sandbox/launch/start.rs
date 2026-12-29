@@ -16,8 +16,9 @@
 //! 6. compare every bind pin inside the container's mount namespace (RT-FS-26);
 //! 7. the OCI config verifier (Task 14, RT-SUP-04), last before start, so the config read is the
 //!    one started;
-//! 8. `podman start` with the empty mounts file, then confirm after a short grace that the
-//!    container runs as the pid that was checked.
+//! 8. for a workspace, its free-space floor starts (RT-AG-09, `sandbox/floor.rs`); `podman start`
+//!    with the empty mounts file, then confirm after a short grace that the container runs as the
+//!    pid that was checked.
 //!
 //! `create`, `init`, `start`, [`Podman::spec_args`] and [`Launcher::verify_config`] are called
 //! from here only, and every podman command runs through hermetic podman (its private `HOME`),
@@ -47,9 +48,12 @@ use crate::daemon::crash::CrashReporter;
 use crate::egress::net::EgressHandle;
 use crate::egress::thread::Kept;
 use crate::llm::engine::Loss;
+use crate::sandbox::cgroup::cgroup_root;
 use crate::sandbox::commands::container_id;
 use crate::sandbox::ending::{Ending, Stand};
 use crate::sandbox::engine::barred_files;
+use crate::sandbox::floor_threads::{Floor, Floored};
+use crate::sandbox::freezer::Freezer;
 use crate::sandbox::harness_exit::{HarnessEnd, HarnessInit};
 use crate::sandbox::harness_observer::HarnessObserver;
 use crate::sandbox::harness_output::OutputLink;
@@ -105,6 +109,8 @@ pub(super) struct Prepared {
     pub(super) recheck: Recheck,
     /// The role's own args of `sandbox.launch` (the role is added).
     pub(super) launch_args: Vec<(&'static str, Value)>,
+    /// What a workspace's free-space floor watches, and who hears of a panic in it.
+    pub(super) floor: Option<(WatchPlan, CrashReporter)>,
 }
 
 /// A container's init as its observer waits on it: a pidfd, opened before the mount check.
@@ -318,10 +324,9 @@ pub(super) enum Request {
 
 /// What a role's preparation hands on to its handle.
 pub(super) enum Extra {
-    /// The workspace's egress listener and disk watch plan, and its session's directories.
+    /// The workspace's egress listener, and its session's directories.
     Workspace {
         egress: Option<Box<EgressHandle>>,
-        plan: Box<WatchPlan>,
         paths: SessionPaths,
     },
     /// A harness, with the reader of its output, or an inference instance: neither has directories
@@ -624,6 +629,10 @@ impl Launcher {
             Ok(()) => format!("{stopped}removed"),
             Err(c) => format!("{stopped}incomplete, kept: {c}"),
         };
+        Self::floor_heard(guard.made(), gone).await;
+        // TODO(#576): with a log that hangs, this and the refusal hold back the cleanup's second
+        // try. The container stays watched meanwhile.
+        self.floor_written(&held).await;
         // The wait comes before the claim is freed, so the claim is never free for the wait's
         // length before the refusal; it is freed just before the entry, as after any failed
         // launch.
@@ -715,7 +724,9 @@ impl Launcher {
         );
         match self.start_prepared(prepared, progress).await {
             Ok(started) => {
-                let launched = finish(extra, started, name, subject, level, role, self)?;
+                let named = (name, subject, level, role);
+                let floor = progress.floor.take();
+                let launched = finish(extra, started, floor, named, self).await?;
                 // The model's lease leaves the launch's progress only for the built handle.
                 Ok(launched.holding(progress.lease.take(), progress.work.clone()))
             }
@@ -757,8 +768,8 @@ impl Launcher {
     }
 
     /// Steps 1 to 8 (module docs). Records the probe's name in `progress` before its `create`,
-    /// clears it once the probe is confirmed gone, and records the container name before
-    /// `create`.
+    /// clears it once the probe is confirmed gone, records the container name before `create`, and
+    /// leaves a workspace's running floor there.
     pub(super) async fn start_prepared(
         &self,
         p: Prepared,
@@ -772,6 +783,7 @@ impl Launcher {
             built,
             recheck,
             launch_args,
+            floor,
         } = p;
         image.matches(&built.intent.image)?;
         let role = built.intent.role;
@@ -799,7 +811,14 @@ impl Launcher {
         self.run("init", self.podman.spec_args("init", &container))
             .await?;
         let pid = self.init_pid(&container).await?;
-        let (init_dir, observed, init) = blocking(move || inside(pid, &expect, role)).await?;
+        let id = container.clone();
+        let opened = blocking(move || inside(pid, &id, &expect, role)).await?;
+        let Inside {
+            init_dir,
+            observed,
+            init,
+            freezer,
+        } = opened;
         self.verify_config(&container, &built.intent).await?;
         if let Init::Harness(init) = &init {
             // Its claim was taken before the probe and `create`, and the session may be stopping,
@@ -808,6 +827,15 @@ impl Launcher {
             self.sessions
                 .harness_starts(subject.id().as_str(), Arc::clone(init))?;
         }
+        // Before the container runs anything, so its first byte is under the floor.
+        progress.floor = match (floor, freezer) {
+            (Some(plan), Some(freezer)) => Some(self.start_floor(&subject, level, plan, freezer)?),
+            (None, None) => None,
+            (Some(_), None) | (None, Some(_)) => {
+                let why = "a workspace, and only a workspace, has a free-space floor";
+                return Err(LaunchError::Internal(why.into()));
+            }
+        };
         self.run("start", self.podman.spec_args("start", &container))
             .await?;
         tokio::time::sleep(START_GRACE).await;
@@ -822,13 +850,29 @@ impl Launcher {
         })
     }
 
+    /// Starts the free-space floor of a workspace whose container is `freezer`'s.
+    fn start_floor(
+        &self,
+        subject: &Subject,
+        level: AuditLevel,
+        (plan, crash): (WatchPlan, CrashReporter),
+        freezer: Freezer,
+    ) -> Result<Floor, LaunchError> {
+        let sid = subject.id().as_str().to_owned();
+        let ending = self.ending(&sid);
+        let of = Floored { sid, level, ending };
+        let gauge = plan.stage.map(Arc::new);
+        let watched = (plan.watched, self.disk_floor);
+        Floor::start(self.scribe(), of, watched, gauge, freezer, &crash)
+    }
+
     /// Step 2 (RT-FS-02): the mount-link probe, created, inited, read, walked and then
     /// removed, whatever the walk found; any failure refuses the launch. Returns the image id the
     /// probe ran.
     async fn probe(&self, built: &Built) -> Result<String, LaunchError> {
         let walked = self.probe_walk(built).await;
         let removed = self
-            .remove_container(&built.probe.name)
+            .remove_container(&built.probe.name, None)
             .await
             .map_err(probe_err("rm"));
         let image = walked?;
@@ -969,17 +1013,15 @@ impl Extra {
 
 /// The handle of a started container, held by the caller: from here on a drop stops it
 /// (RT-AG-08b). An `Err` here comes back through the one cleanup path. A workspace's `Running`
-/// carries the launcher's free-space floor for the file tools.
-fn finish(
+/// carries the launcher's free-space floor for the file tools, and its watchdog the running one.
+async fn finish(
     extra: Extra,
     started: Started,
-    name: String,
-    subject: Subject,
-    level: AuditLevel,
-    role: Role,
+    floor: Option<Floor>,
+    (name, subject, level, role): (String, Subject, AuditLevel, Role),
     launcher: &Arc<Launcher>,
 ) -> Result<Launched, LaunchError> {
-    let floor = launcher.disk_floor;
+    let disk_floor = launcher.disk_floor;
     let ending = launcher.ending(subject.id().as_str());
     let Started {
         container,
@@ -989,12 +1031,8 @@ fn finish(
         init,
         init_at,
     } = started;
-    match extra {
-        Extra::Workspace {
-            egress,
-            plan,
-            paths,
-        } => Ok(Launched::Workspace(Box::new((
+    match (extra, floor) {
+        (Extra::Workspace { egress, paths }, Some(floor)) => Ok(Launched::Workspace(Box::new((
             Running {
                 container,
                 name,
@@ -1007,18 +1045,21 @@ fn finish(
                 init_pid,
                 init_dir: Arc::new(init_dir),
                 init_at,
-                disk_floor: floor,
+                disk_floor,
                 stop_audited: Stand::Due,
                 ending,
                 owner: Owner::Caller,
                 launcher: Stopper(Arc::clone(launcher)),
             },
-            Watch {
-                plan: *plan,
-                observed,
-            },
+            Watch { floor, observed },
         )))),
-        Extra::Role(output) => {
+        (extra @ Extra::Workspace { .. }, None) => {
+            extra.shut_down(launcher).await;
+            Err(LaunchError::Internal(
+                "the workspace started without its free-space floor".into(),
+            ))
+        }
+        (Extra::Role(output), _) => {
             let eye = |pidfd| Eye {
                 launcher: Arc::clone(launcher),
                 subject: subject.clone(),
@@ -1102,14 +1143,23 @@ fn observer(
     }
 }
 
-/// What step 6 opened: the init's `/proc/<pid>` directory, its cgroup event files and, for its
-/// observer, its pidfd.
-type Inside = (rustix::fd::OwnedFd, Observed, Init);
+/// What step 6 opened.
+struct Inside {
+    /// The init's `/proc/<pid>` directory.
+    init_dir: rustix::fd::OwnedFd,
+    /// Its cgroup's event files.
+    observed: Observed,
+    /// For its observer: its pidfd.
+    init: Init,
+    /// A workspace's scope cgroup, which its floor freezes.
+    freezer: Option<Freezer>,
+}
 
 /// Step 6, blocking: opens `/proc/<pid>`, and for an inference instance or a harness a pidfd of it
 /// (both then name the process whose mounts are checked next), compares every pin inside, and
-/// opens the cgroup event files.
-fn inside(pid: u32, expect: &[Expect], role: Role) -> Result<Inside, LaunchError> {
+/// opens the cgroup event files, and the workspace's scope: that of the container `id`, or the
+/// launch is refused.
+fn inside(pid: u32, id: &str, expect: &[Expect], role: Role) -> Result<Inside, LaunchError> {
     let failed = |msg| LaunchError::Command { verb: "init", msg };
     let dir = open_proc(pid).map_err(failed)?;
     let init = match role {
@@ -1122,7 +1172,20 @@ fn inside(pid: u32, expect: &[Expect], role: Role) -> Result<Inside, LaunchError
     };
     check_in_container(&dir, expect).map_err(LaunchError::MountMismatch)?;
     let observed = Observed::at_launch(&dir).map_err(LaunchError::CgroupEvents)?;
-    Ok((dir, observed, init))
+    let freezer = match role {
+        Role::Workspace => Some(
+            cgroup_root()
+                .and_then(|root| Freezer::open(&dir, &root, id))
+                .map_err(LaunchError::CgroupEvents)?,
+        ),
+        Role::Inference | Role::Harness => None,
+    };
+    Ok(Inside {
+        init_dir: dir,
+        observed,
+        init,
+        freezer,
+    })
 }
 
 /// Blocking: opens `/proc/<pid>`, so the fd names that process from then on.

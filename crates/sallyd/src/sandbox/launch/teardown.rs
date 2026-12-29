@@ -18,12 +18,14 @@ use super::{
 };
 use crate::sandbox::commands::rm_args;
 use crate::sandbox::ending::{Ending, Stand};
+use crate::sandbox::floor_threads::Floor;
 use crate::sandbox::harness_exit::HarnessInit;
 use crate::sandbox::orphans::{
     Orphan, not_removed, orphans, ps_args, removal_entry, removal_failed_entry,
 };
 use crate::sandbox::overlap::{Beside, RoleState};
 use crate::sandbox::types::{Role, SessionId, SessionPaths};
+use crate::sandbox::watchdog::Watchdog;
 use crate::tools::ops::STOP_DRAIN;
 
 /// Which orphan sweep runs, named in each `sandbox.orphan_removed` and
@@ -330,11 +332,12 @@ impl Launcher {
     /// launch created. What is confirmed gone leaves `p`, so a retry does only what is left.
     pub(super) async fn clean_failed(&self, p: &mut Progress) -> Result<(), LaunchError> {
         if let Some(name) = &p.probe {
-            self.remove_container(name).await?;
+            self.remove_container(name, None).await?;
             p.probe = None;
         }
         if let Some(name) = &p.container {
-            self.remove_container(name).await?;
+            let floor = p.floor.as_ref().map(Floor::grip);
+            self.remove_container(name, floor).await?;
             p.container = None;
         }
         while let Some(d) = p.dirs.first() {
@@ -348,6 +351,25 @@ impl Launcher {
             p.dirs.remove(0);
         }
         Ok(())
+    }
+
+    /// A failed launch's free-space floor, after a try at its cleanup: the entry of a breach is
+    /// asked for, and not waited for, so a log that hangs holds back none of the tries that follow
+    /// the launch's refusal. Nothing is watched any more once the container is `gone`.
+    pub(super) async fn floor_heard(p: &mut Progress, gone: bool) {
+        if gone {
+            // Its drop hands over what nobody has taken.
+            drop(p.floor.take());
+        } else if let Some(floor) = &p.floor {
+            floor.hand_late().await;
+        }
+    }
+
+    /// Before the next entry of a failed launch: a breach of its floor has its own entry first.
+    pub(super) async fn floor_written(&self, held: &Held) {
+        if held.role == Role::Workspace {
+            self.ending(held.subject.id().as_str()).ended().await;
+        }
     }
 
     /// The rest of a failed launch's cleanup, whose first try (in the launch) failed with
@@ -394,6 +416,10 @@ impl Launcher {
                         .await;
                 }
                 NextTry::Abandoned => {
+                    // A workspace may be left running: its floor stays, as its claim does.
+                    if let Some(floor) = p.floor.take() {
+                        self.crash.spawn("watchdog", floor.keep());
+                    }
                     // A container may be left with the model bound in: the model stays in use.
                     self.keep_lease(id, p.lease.take());
                     return self.abandon(&held, &p, tries.attempts(), &last).await;
@@ -407,6 +433,7 @@ impl Launcher {
                 p.lease = None;
                 self.cleanup_confirmed(held.role, id);
             }
+            Self::floor_heard(&mut p, gone).await;
             next = tries.record(gone, result.is_ok());
             if let Err(e) = result {
                 last = e;
@@ -436,6 +463,7 @@ impl Launcher {
                 ],
             );
         }
+        self.floor_written(held).await;
         let entry = cleaned_entry(subject, held.role, made, attempts, directories);
         if self.audit(entry, held.level).await.is_err() {
             self.unaudited("sandbox.cleaned", subject.id().as_str());
@@ -477,6 +505,7 @@ impl Launcher {
         } else {
             Directories::Kept
         };
+        self.floor_written(held).await;
         let entry = abandoned_entry(
             subject,
             held.role,
@@ -512,7 +541,7 @@ impl Launcher {
             // The harness's last counters, read here and not with the entries: a session's stop
             // makes the try at those before any of its removals begins.
             r.observer.last_reading().await;
-            if let Err(error) = self.remove_container(&r.container).await {
+            if let Err(error) = self.remove_container(&r.container, None).await {
                 return Err(Box::new(RoleStopError { running: r, error }));
             }
             self.role_gone(&mut r);
@@ -658,7 +687,8 @@ impl Launcher {
         // is frozen) and keeps a new one from freezing the container during removal.
         let gate = Arc::clone(&r.exec_gate);
         let held = self.hold_gate(&gate, &sid).await;
-        let removed = self.remove_container(&r.name).await;
+        let floor = r.watchdog.as_ref().map(Watchdog::grip);
+        let removed = self.remove_container(&r.name, floor).await;
         drop(held);
         if let Err(error) = removed {
             return Err(Box::new(StopError { running: r, error }));
@@ -860,8 +890,8 @@ impl Launcher {
         }
         // Both are tried whatever the first gives, although one launch leaves only one of them:
         // its probe is confirmed gone before its container is made.
-        let probe_left = self.remove_container(&probe).await.err();
-        let left = self.remove_container(&container).await.err();
+        let probe_left = self.remove_container(&probe, None).await.err();
+        let left = self.remove_container(&container, None).await.err();
         if let Some(e) = left {
             return Err(Box::new((container, e)));
         }

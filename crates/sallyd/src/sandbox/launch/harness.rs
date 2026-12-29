@@ -101,6 +101,7 @@ impl Launcher {
             level: req.manifest.manifest().audit.level,
             name,
             launch_args: vec![("image", present.as_str().into())],
+            floor: None,
             image: present,
             built,
             recheck: Recheck::Pins(vec![pin]),

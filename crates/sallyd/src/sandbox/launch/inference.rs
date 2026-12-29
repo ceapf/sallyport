@@ -160,6 +160,7 @@ impl Launcher {
             level: req.level,
             name,
             launch_args: vec![("image", present.as_str().into())],
+            floor: None,
             image: present,
             built,
             recheck: Recheck::Pins(vec![model_pin]),

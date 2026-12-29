@@ -14,8 +14,9 @@ use crate::{EXIT_FAILED, EXIT_OK, EXIT_REFUSED, clean};
 
 /// `CGROUP2_SUPER_MAGIC`.
 const CGROUP2_MAGIC: i64 = 0x6367_7270;
-/// The oldest kernel the launch scan works on (`STATX_MNT_ID`).
-const MIN_KERNEL: (u32, u32) = (5, 8);
+/// The oldest kernel a workspace launches on: the free-space floor needs `cgroup.kill` (5.14), the
+/// launch scan `STATX_MNT_ID` (5.8).
+const MIN_KERNEL: (u32, u32) = (5, 14);
 
 /// One check's verdict.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,7 +60,7 @@ pub fn cgroup(fs: &Result<i64, String>) -> Verdict {
     }
 }
 
-/// The kernel release: at least 5.8.
+/// The kernel release: at least 5.14.
 #[must_use]
 pub fn kernel(release: &Result<String, String>) -> Verdict {
     let r = match release {

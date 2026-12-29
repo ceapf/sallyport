@@ -1,5 +1,6 @@
 //! The daemon's operational log on stderr (#61): diagnostics only, never a
-//! substitute for the audit log. An audit entry is written first; this line follows it.
+//! substitute for the audit log. An audit entry is written first; this line follows it. The
+//! free-space floor's line is the exception: it acts before its entry (`sandbox/floor.rs`).
 //!
 //! A line is `ts level component msg k="v" …`. Every value (and the message) is redacted with
 //! the current redactor, then escaped with [`sally_core::text`] (so no line break, terminal

@@ -66,6 +66,19 @@ struct Counts {
     /// Whether one that was left could not be written. It stays so: no later entry makes up
     /// for it.
     refused: bool,
+    debt: Debt,
+}
+
+/// The entry of an act that came first: the free-space floor freezes a session before anybody
+/// can ask for the entry. A session has at most one.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum Debt {
+    #[default]
+    None,
+    /// The act is done and its entry has not ended.
+    Owed,
+    /// Its entry has ended. It can have before the act is said to be done.
+    Paid,
 }
 
 /// The entries one session's end did not wait for.
@@ -143,6 +156,40 @@ impl Unwaited {
             counts.late = counts.late.saturating_sub(1);
             counts.refused |= !written;
         }
+        self.tidy()
+    }
+
+    /// An act came before its entry: leaves `note` for the next start until [`Self::paid`],
+    /// unless that was said already. Blocking.
+    ///
+    /// # Errors
+    /// The note could not be written.
+    pub(crate) fn owe(&self, note: &Unaudited) -> io::Result<()> {
+        {
+            let mut counts = lock(&self.counts);
+            if counts.debt == Debt::None {
+                counts.debt = Debt::Owed;
+            }
+        }
+        self.note(note)
+    }
+
+    /// The entry of that act ended, `written` or not. Takes the note away as [`Self::ended`]
+    /// does. Blocking.
+    ///
+    /// # Errors
+    /// As [`Self::ended`].
+    pub(crate) fn paid(&self, written: bool) -> io::Result<()> {
+        {
+            let mut counts = lock(&self.counts);
+            counts.debt = Debt::Paid;
+            counts.refused |= !written;
+        }
+        self.tidy()
+    }
+
+    /// Removes the note once nothing needs it.
+    fn tidy(&self) -> io::Result<()> {
         let mut there = lock(&self.file);
         if *there && !self.needs_note() {
             self.notes.remove(&self.session)?;
@@ -153,7 +200,7 @@ impl Unwaited {
 
     fn needs_note(&self) -> bool {
         let counts = lock(&self.counts);
-        counts.late > 0 || counts.refused
+        counts.late > 0 || counts.refused || counts.debt == Debt::Owed
     }
 }
 
@@ -260,6 +307,41 @@ pub(super) mod tests {
         assert!(a.is_over() && b.is_over());
         assert!(folder.note().is_some());
         assert!(a.refused() && !b.refused());
+    }
+
+    /// An act before its entry has a note from then on, until the entry is written: also when a
+    /// stop's own entry ends in between, and not when the act's entry ended first.
+    #[test]
+    fn an_act_before_its_entry_has_a_note_until_that_is_written() {
+        let act = of("session.resource_limit");
+        let (folder, u) = Folder::make("owed");
+        u.owe(&act).unwrap();
+        assert!(folder.note().unwrap().contains("session.resource_limit"));
+        let e = Entrusted::begin();
+        assert!(u.leave(&e));
+        u.ended(&e, true).unwrap();
+        assert!(folder.note().is_some(), "the act's entry is still to come");
+        u.paid(true).unwrap();
+        assert_eq!(folder.note(), None);
+        // Said to be done after its entry was written.
+        let (folder, u) = Folder::make("paid-first");
+        u.paid(true).unwrap();
+        u.owe(&act).unwrap();
+        assert_eq!(folder.note(), None);
+        // Refused: the note stays.
+        let (folder, u) = Folder::make("owed-refused");
+        u.owe(&act).unwrap();
+        u.paid(false).unwrap();
+        assert!(folder.note().is_some());
+        // While a stop's entry is late the note stays, whatever was paid.
+        let (folder, u) = Folder::make("owed-late");
+        u.owe(&act).unwrap();
+        let e = Entrusted::begin();
+        assert!(u.leave(&e));
+        u.paid(true).unwrap();
+        assert!(folder.note().is_some());
+        u.ended(&e, true).unwrap();
+        assert_eq!(folder.note(), None);
     }
 
     /// The entry ends between its asker's leaving and the note: none is left behind.

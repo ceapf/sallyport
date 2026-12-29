@@ -50,6 +50,7 @@ use super::argv::workspace_build;
 use super::dirs::{DirError, MadeDirs, SessionDirs, staged_indices};
 use super::disk::DiskFloor;
 use super::ending::{Ending, Endings, Handing, Heard, Stand};
+use super::floor_threads::Floor;
 use super::images::Chosen;
 use super::oci::intent::Built;
 use super::overlap::{ModelRefusal, Needs, RoleWork, Sessions, claims};
@@ -489,6 +490,10 @@ struct Progress {
     /// confirmed gone, so a failed launch removes it too.
     probe: Option<String>,
     container: Option<String>,
+    /// A workspace's free-space floor, from just before its container starts: it watches while
+    /// this progress is held, so through a failed launch's cleanup until the container is gone,
+    /// and moves into the handle's watchdog when the launch succeeds.
+    floor: Option<Floor>,
     /// The launch's claim was freed: a cleanup run again from its start (handed off by the
     /// launch guard) never frees it a second time, which for a harness or an instance could
     /// free a newer one's claim of the same session.
@@ -638,15 +643,6 @@ impl Launcher {
     }
 }
 
-/// The line of [`Launcher::unaudited`].
-fn not_written(oplog: &Oplog, event: &str, sid: &str) {
-    oplog.error(
-        "sandbox",
-        "audit entry not written",
-        &[("event", event), ("session", sid)],
-    );
-}
-
 /// Whether an append left its entry in the log: also when the entry that says how late it is was
 /// refused.
 pub(crate) fn in_the_log(appended: &Result<(), AuditError>) -> bool {
@@ -689,6 +685,49 @@ impl Handed {
             Heard::Ended(got) => written(got).map(|()| Stand::Written),
             Heard::Left(entry) => Ok(Stand::Handed(entry)),
         }
+    }
+}
+
+/// The two logs, for what writes of a session's end.
+#[derive(Clone)]
+pub(super) struct Scribe {
+    pub(super) audit: Arc<dyn AuditSink>,
+    pub(super) oplog: Oplog,
+}
+
+impl Scribe {
+    /// [`Launcher::entrust`], and `then` hears, on the thread that wrote, whether the entry is in
+    /// the log. One whose write never ran, or panicked, tells it nothing.
+    pub(super) fn entrust(
+        &self,
+        ending: &Ending,
+        id: &str,
+        entry: NewEntry,
+        level: AuditLevel,
+        then: impl FnOnce(bool) + Send + 'static,
+    ) -> Handed {
+        let (sink, event) = (Arc::clone(&self.audit), entry.event().to_owned());
+        let (scribe, about, id) = (self.clone(), event.clone(), id.to_owned());
+        let unheard = move |got| {
+            if written(got).is_err() {
+                scribe.unaudited(&about, &id);
+            }
+        };
+        let write = move |wait: &Wait| {
+            let appended = sink.append(entry.waited_for(wait), level);
+            then(in_the_log(&appended));
+            appended
+        };
+        Handed(ending.entrust(&event, write, in_the_log, unheard))
+    }
+
+    /// [`Launcher::unaudited`].
+    pub(super) fn unaudited(&self, event: &str, sid: &str) {
+        self.oplog.error(
+            "sandbox",
+            "audit entry not written",
+            &[("event", event), ("session", sid)],
+        );
     }
 }
 
@@ -771,7 +810,7 @@ impl Launcher {
     /// The oplog line for an audit entry that could not be written while the launcher went on
     /// (the action is still taken: a kill, a stop retry).
     pub(super) fn unaudited(&self, event: &str, sid: &str) {
-        not_written(&self.oplog, event, sid);
+        self.scribe().unaudited(event, sid);
     }
 
     /// The oplog lines for what a session's proxy left behind when its stop went on: the entries
@@ -829,15 +868,15 @@ impl Launcher {
         entry: NewEntry,
         level: AuditLevel,
     ) -> Handed {
-        let (sink, event) = (Arc::clone(&self.audit), entry.event().to_owned());
-        let (oplog, about, id) = (self.oplog.clone(), event.clone(), id.to_owned());
-        let unheard = move |got| {
-            if written(got).is_err() {
-                not_written(&oplog, &about, &id);
-            }
-        };
-        let write = move |wait: &Wait| sink.append(entry.waited_for(wait), level);
-        Handed(ending.entrust(&event, write, in_the_log, unheard))
+        self.scribe().entrust(ending, id, entry, level, |_| ())
+    }
+
+    /// What writes of a session without the launcher.
+    pub(super) fn scribe(&self) -> Scribe {
+        Scribe {
+            audit: Arc::clone(&self.audit),
+            oplog: self.oplog.clone(),
+        }
     }
 
     /// An entry that a stop of session `id` writes before it ends a container
@@ -904,13 +943,7 @@ impl Launcher {
                         ending: r.ending.clone(),
                         ops: r.ops.clone(),
                     };
-                    r.watchdog = Some(Watchdog::spawn(
-                        &this,
-                        target,
-                        watch.plan,
-                        watch.observed,
-                        &crash,
-                    ));
+                    r.watchdog = Some(Watchdog::spawn(&this, target, watch, &crash));
                     Ok(r)
                 }
                 Ok(Launched::Role(r)) => {
@@ -1027,10 +1060,10 @@ impl Launcher {
             image,
             built,
             recheck: Recheck::Scan(scan, Arc::clone(&req.manifest)),
+            floor: Some((plan, req.crash.clone())),
         };
         let extra = Extra::Workspace {
             egress: egress.map(Box::new),
-            plan: Box::new(plan),
             paths: req.paths.clone(),
         };
         Ok((prepared, extra))

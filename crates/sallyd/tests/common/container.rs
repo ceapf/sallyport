@@ -954,10 +954,25 @@ impl Lx {
     }
 
     /// [`with_floor`](Self::with_floor), with a wrapper as in [`with_podman`](Self::with_podman).
-    #[allow(dead_code)] // Only the floor kills of a session with a harness hold podman.
+    #[allow(dead_code)] // Only some of the disk tests hold podman.
     pub fn with_floor_and_podman(floor: DiskFloor, wrap: impl FnOnce(&Path) -> PathBuf) -> Self {
+        Self::with_floor_podman_and_cleanup(floor, wrap, CleanupSchedule::PRODUCTION)
+    }
+
+    /// [`with_floor_and_podman`](Self::with_floor_and_podman), with `cleanup` as the pauses of a
+    /// failed launch's cleanup.
+    #[allow(dead_code)] // Only the floor's tests hold podman back.
+    pub fn with_floor_podman_and_cleanup(
+        floor: DiskFloor,
+        wrap: impl FnOnce(&Path) -> PathBuf,
+        cleanup: CleanupSchedule,
+    ) -> Self {
         let real = resolve_podman(None).unwrap().path().to_owned();
-        Self::build(None, None, Some(wrap(&real)), floor, None)
+        let knobs = Knobs {
+            cleanup,
+            ..Knobs::PRODUCTION
+        };
+        Self::build_as(None, None, Some(wrap(&real)), floor, None, None, knobs)
     }
 
     /// The egress starter requires the trust roots file to be owned by `owner` instead of the
@@ -1852,15 +1867,15 @@ pub async fn exec(r: &Running, script: &str) -> (i32, String) {
         .unwrap()
 }
 
-/// The cgroup folder of `r`'s container on the host.
+/// The cgroup folder of a container on the host.
 #[allow(dead_code)] // Only the tests of a kill's order and of a frozen container read it.
-pub async fn cgroup(x: &Lx, r: &Running) -> PathBuf {
+pub async fn cgroup(x: &Lx, container: &str) -> PathBuf {
     let path = x
         .hermetic(&[
             "inspect".into(),
             "--format".into(),
             "{{.State.CgroupPath}}".into(),
-            r.container().into(),
+            container.into(),
         ])
         .await;
     let cg = Path::new("/sys/fs/cgroup").join(path.trim().trim_start_matches('/'));

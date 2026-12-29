@@ -587,7 +587,8 @@ has removed it, below).
    container is removed and `sandbox.config_mismatch` is audited
    with the first differing field (never a value of the environment or the command). GPU
    inference is refused until its design review (#116); an image with an entrypoint until #117.
-8. `podman start`, then the **running check** (Task 6c): after a 250 ms grace, `podman inspect`
+8. For a workspace, its free-space floor begins (below). `podman start`, then the **running
+   check** (Task 6c): after a 250 ms grace, `podman inspect`
    must report the container running as the pid checked in step 7. `start` succeeds even when
    the entry point exits at once, and a container that exited is already gone (`--rm`). Either
    way the launch is refused (`not-running`), and everything it created is removed.
@@ -739,10 +740,14 @@ refusal audits the real role.
 the host disk through its `rw` mounts and through the upper directories of its `staged` mounts
 and of its `.git` overlays; the broker's file tools write to the host folder of its `brokered`
 mounts on its behalf, and every session's entries grow the audit log. Every workspace session
-gets the floor task; a session with stage areas (`staged` mounts or `.git` overlays) also gets
-the stage task (`watchdog.rs`):
+gets the floor: two threads of its own (`floor.rs`) and a task on the daemon's loop that does
+what follows a breach (`watchdog.rs`). A session with stage areas (`staged` mounts or `.git`
+overlays) also gets the stage task (`watchdog.rs`):
 
-- **Free-space floor** (the hard, race-free guarantee; `disk.rs`).
+- **Free-space floor** (`disk.rs`, `floor.rs`, `freezer.rs`). It bounds the time a session goes on
+  below the floor, not the bytes it writes meanwhile: within 0.5 s of the crossing the container
+  is frozen or killed while every watched filesystem answers promptly, whatever the daemon's loop
+  does, and within about 5 s when one is slow or does not answer.
   - It watches every filesystem the sandbox can write to: the state filesystem, when the session
     has staged mounts or `.git` overlays, and the filesystem of each `rw` and each `brokered`
     mount root; and the audit log's directory, last, once per device (label `audit` on its own
@@ -753,10 +758,32 @@ the stage task (`watchdog.rs`):
     is refused `disk-floor` below it (`tools::fs::write`). This is the watchdog's own predicate,
     not a reservation: the write that crosses the floor is admitted, and the overshoot is at most
     the writes already past the check, one agent frame each.
-  - Every 250 ms it reads `fstatfs`. When the space available to unprivileged users falls below
-    the floor, `max(4 GiB, 5 %)` by default, the session is killed. The audit reason is
-    `disk-floor`, with the filesystem, the free bytes and the floor.
-  - A `statfs` that fails or takes over 5 s fails closed.
+  - The first thread, the reader, reads `fstatfs` every 250 ms and hands on what it saw. It judges
+    each filesystem before it reads the next, so a slow one holds back no breach already read. The
+    second, the judge, waits for it. Neither waits for the loop. Both start between `podman init`
+    and `podman start` (step 8), so the container's first byte is under the floor, and a launch
+    whose threads cannot be started is refused (`internal`). They run until the container is
+    confirmed gone; one that a failed launch's cleanup has given up on is watched until `sallyd`
+    exits, as its claim is held (a breach after it went by itself has an entry with `held: gone`).
+    A panic in either is a crash of the session, and the container is frozen or killed.
+  - When the space available to unprivileged users falls below the floor, `max(4 GiB, 5 %)` by
+    default, the judge freezes the container: it writes `cgroup.freeze` of the container's scope,
+    the cgroup above the one podman pauses. If the write is refused, or `cgroup.events` does not
+    read `frozen 1` within 100 ms, it writes `cgroup.kill` there. A freeze waits for calls the
+    kernel is already in, so on a saturated disk the kill is common.
+  - The entry and the kill by podman follow on the loop ("Killing" below). The audit reason is
+    `disk-floor`, with the filesystem, the free bytes, the floor, and `held`: what the judge did.
+    `frozen` and `killed` say which of the two worked, `failed` that neither did and only
+    podman's kill is left, `gone` that the container had already ended. `killed` means that the
+    kernel took the kill: a process inside a call ends when that call lets it. The scope's
+    `cgroup.kill` needs Linux 5.14, so a workspace does too (`sally doctor` checks it).
+  - A session that is still there 10 s after the act is killed by the judge through
+    `cgroup.kill`, and again every 10 s until its cgroup is gone or the watchdog has ended. The
+    act and each such kill have a line in the operational log.
+  - A reading that fails is a breach. So is none for 5 s (a `statfs` can hang): the judge waits
+    4.75 s from the last one, then 250 ms more, and only the end of the second wait counts. So a
+    `sallyd` that was stopped for a while and goes on does not end its healthy sessions, if their
+    next reading comes within those 250 ms.
   - A launch is refused (`disk-floor`) unless every watched filesystem, the audit log's
     included, has the floor free, plus `runtime.stage_size` on the state filesystem. A missing
     audit directory refuses the launch.
@@ -764,9 +791,10 @@ the stage task (`watchdog.rs`):
     all count.
   - It never waits for a walk, the walk permit or the exec gate.
 - **`stage_size`** (a soft limit).
-  - There is no periodic walk. The floor task tracks the state filesystem's used bytes, and wakes
-    the stage task only when they have grown past the session's headroom since the last accurate
-    measurement. The baseline is lowered whenever usage shrinks, which is conservative.
+  - There is no periodic walk. The floor's reader tracks the state filesystem's used bytes
+    (`gauge.rs`), and wakes the stage task only when they have grown past the session's headroom
+    since the last accurate measurement. The baseline is lowered whenever usage shrinks, which is
+    conservative.
   - The stage task takes the global one-walk permit, then the session's exec gate. An exec holds
     `Running::exec_gate` only while it starts, because a running exec process freezes with the
     container's cgroup (`tools::exec`, #24); a file tool's write or delete in the workspace's
@@ -783,14 +811,31 @@ the stage task (`watchdog.rs`):
     is longer.
 
 **Freeze hygiene.**
-- A guard unpauses on every path except a kill, panics and cancellation included. If the unpause
-  fails, the container is removed; if it panics while the session runs, that is a crash of the
-  session.
+- Nothing Sallyport does thaws what the floor froze. `podman pause` and `podman unpause` write the
+  inner cgroup only, and a cgroup below a frozen one is frozen whatever its own file says. No walk
+  begins once the floor has acted, and a removal that has to be tried again kills the container
+  through `cgroup.kill` instead of thawing it. It looks before each retry, also when something
+  else ended the session, and also in the cleanup of a failed launch.
+- The walk's freeze is another matter: a guard unpauses on every path except a kill, panics and
+  cancellation included. If the unpause fails, the container is removed; if it panics while the
+  session runs, that is a crash of the session.
+- A session that `stage_size` ended is unpaused if its first removal fails, since a frozen process
+  can outlive podman's wait for it. It may then write until it is removed or the floor acts.
 - A failed `unpause` after a walk kills the session (`unpause-failed`).
 - A failed `pause` kills it (`pause-failed`), unless the container is gone; then the watchdog
   ends.
 
-**Killing.** Every kill audits `session.resource_limit` first and waits at most 1 s for it. Then it
+**Killing.** The floor's freeze, and its own kill, come before the entry. That entry is late at
+most, never lost: the judge leaves the breach in one locked slot before it touches the container,
+and whoever takes it out asks for the entry in the same moment. That is the floor's task, also when
+something else is already ending the session; the drop of the watchdog; or a launch that fails,
+whose next entry comes after it: `sandbox.refuse`, or for a breach during the cleanup's retries
+`sandbox.cleaned` or `sandbox.cleanup_abandoned`. For a `sallyd` that ends before the entry is
+written, the judge leaves the note that the next start reads (§5.4, "A log that hangs"). The note is
+made right after the act, on a thread of its own, since the disk it goes to may hang: a `sallyd`
+killed in that moment leaves neither, only the line in the operational log.
+
+Every kill by podman audits `session.resource_limit` first and waits at most 1 s for it. Then it
 ends the session's other writers of audit entries, without podman: the session's door to new
 harnesses and instances shuts, its operations close (a call is denied `session-stopping`), and its
 harness gets SIGKILL through its pidfd (`harness.exit` says `stopped`). What the harness had sent by
@@ -800,6 +845,10 @@ harness with it. The session ends `relay-lost`, and its stop removes the harness
 kill audits `session.kill_failed` once if the first attempt fails, and that entry draws on the same
 second. The kill happens even if an audit write fails or hangs; a late entry is written once the
 log answers, before `session.closed`, and says that it is late (§5.4, "A log that hangs").
+An `exec` begun after the floor's freeze, before the operations close, or still starting at it,
+cannot start, and podman's kill can wait behind it, until the exec's client is given up on, 10 s
+after it began, or the judge kills through the cgroup, 10 s after the freeze, whichever is first.
+The container stays frozen meanwhile.
 
 **Cgroup observer** (#27, every session). Between `podman init` and `podman
 start` (step 7), the launcher reads the init's `0::` line of `/proc/<pid>/cgroup` through the
@@ -807,7 +856,14 @@ held `/proc/<pid>` fd (bounded, plain components only), checks that `/sys/fs/cgr
 and opens `pids.events` and `memory.events` beneath it with `openat2(RESOLVE_BENEATH |
 RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS)`. If any step fails, the launch is refused with
 `cgroup-events`, and the detail names the step. The watchdog's observer holds only those two fds.
-Every 1 s it re-reads them with `pread`, off the runtime, with a 5 s timeout. For each counter
+For the workspace the launcher opens three more files in the same way, `cgroup.freeze`,
+`cgroup.kill` and `cgroup.events` of the scope above, for the floor (`freezer.rs`). The path must
+end in `libpod-<id>.scope/container` with the container's own id, or the launch is refused with
+the same reason. A descriptor names that cgroup and not a path: once the container is gone it
+answers `ENODEV`, and it never reaches another container.
+
+Every 1 s the observer re-reads its two files with `pread`, off the runtime, with a 5 s timeout.
+For each counter
 that grew it writes one `session.resource_limit {resource: "pids", reason: "pids-max", count}`
 or `{resource: "memory", reason: "oom-kill", count}`, where `count` is the counter's new value.
 It only observes: the kernel already refused the fork or killed the process, and the session
@@ -1970,12 +2026,14 @@ call, a connection, an approval, a launch, still holds its effect back for as lo
 answer to the stop. After 900 ms the stop goes on. The oplog has one line for it, and the last
 100 ms are for a note, `$XDG_RUNTIME_DIR/sallyport/unaudited/<session id>` (0600, JSON `{session,
 event, reason, at}`: the first entry not waited for, why the session ended and when). A note that
-cannot be made holds nothing back and is an oplog line. The entries are written once the log
+cannot be made holds nothing back and is an oplog line. The free-space floor leaves the same note
+when it has frozen or killed a session (§3.5), since its entry comes after the act; it goes once
+that entry is written. The entries are written once the log
 answers, in their order, and say that they are late ("Audit entry", below); the note goes with the
 last of them and stays if one was refused. A `sallyd` that starts and finds a note writes
 `session.unaudited_stop {event, reason, at}` in that session's name before its orphan sweep, then
-removes the note. It means that the stop did not wait for its entries and that `sallyd` ended
-before it knew they were written: the first may be in the log all the same. It is no
+removes the note. It means that the stop, or the floor's act, did not wait for its entries and
+that `sallyd` ended before it knew they were written: the first may be in the log all the same. It is no
 `session.closed`: it comes before the sweep, so it does not say that the containers are gone. It
 can also follow that session's `session.closed`, when the log refused a late entry and took that
 one: the note is of the refused entry. A crash between that append and the removal writes it twice. A start whose append is refused, or that
@@ -2029,8 +2087,9 @@ given. At shutdown, which stops every session at once, a container not confirmed
 `Launcher::unconfirmed_containers`) names the sessions, the failed launches and the launches
 nobody holds whose containers are not confirmed gone. A launch that failed was never registered
 as a session (a harness's or an instance's session was), so nothing lists it but, once a
-harness's or an instance's session stops, that session's `waiting_for`; no disk watchdog watches
-its container.
+harness's or an instance's session stops, that session's `waiting_for`. A workspace's free-space
+floor, once it runs, goes on until the container is confirmed gone, or until `sallyd` exits when the
+cleanup gives up; no stage task watches it.
 Its cleanup is
 retried in its own task, backed off and capped (ten tries): the launch's claims are released when
 the cleanup finishes. After `sandbox.cleanup_abandoned` a workspace launch's claims are held

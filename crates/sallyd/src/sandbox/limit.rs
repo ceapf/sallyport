@@ -101,6 +101,27 @@ impl Limit {
             }
             Err(e) => e.into(),
         };
+        self.not_noted(event, &why);
+    }
+
+    /// The session was held, for `reason`, before the `event` that says so could be asked for:
+    /// leaves the note of it until [`Self::paid`]. Takes nothing of the time a stop has. Blocking.
+    pub(super) fn owe(&self, event: &str, reason: &'static str) {
+        self.because(reason);
+        let note = Unaudited::now(&self.session, event, reason).map_err(str::to_owned);
+        let made = note.and_then(|n| self.unwaited.owe(&n).map_err(|e| e.to_string()));
+        if let Err(why) = made {
+            self.not_noted(event, &why);
+        }
+    }
+
+    /// That entry ended, `written` or not. Blocking.
+    pub(super) fn paid(&self, written: bool) {
+        self.removed(self.unwaited.paid(written));
+    }
+
+    /// Says once in the operational log that there is no note, or that nobody knows.
+    fn not_noted(&self, event: &str, why: &str) {
         if !self.unnoted.swap(true, Ordering::Relaxed) {
             self.oplog.error(
                 "sandbox",
@@ -108,7 +129,7 @@ impl Limit {
                 &[
                     ("session", &self.session),
                     ("event", event),
-                    ("error", &why),
+                    ("error", why),
                 ],
             );
         }
@@ -116,7 +137,12 @@ impl Limit {
 
     /// `entry` ended, `written` or not. Blocking.
     fn ended(&self, entry: &Entrusted, written: bool) {
-        if let Err(e) = self.unwaited.ended(entry, written) {
+        self.removed(self.unwaited.ended(entry, written));
+    }
+
+    /// What became of a note that is no longer needed.
+    fn removed(&self, done: std::io::Result<()>) {
+        if let Err(e) = done {
             self.oplog.error(
                 "sandbox",
                 "the note of a stop whose audit entries are written was not removed",

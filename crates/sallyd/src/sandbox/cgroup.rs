@@ -26,7 +26,7 @@ const CGROUP2_MAGIC: i64 = 0x6367_7270;
 /// `/proc/<pid>/cgroup` and an events file are at most this long; a longer one is an error.
 const READ_CAP: usize = 4096;
 
-/// Why the event files could not be read.
+/// Why a file of the container's cgroup could not be read or written.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum ReadError {
     /// The cgroup was removed (`ENODEV`): the container has ended.
@@ -44,8 +44,8 @@ impl std::fmt::Display for ReadError {
     }
 }
 
-/// A failed `pread` of an events file: `ENODEV` once its cgroup was removed (PROBE_NOTES).
-fn read_error(e: Errno) -> ReadError {
+/// A failed `pread` or `pwrite` of a cgroup's file: `ENODEV` once it was removed (PROBE_NOTES).
+pub(super) fn read_error(e: Errno) -> ReadError {
     if e == Errno::NODEV {
         ReadError::Gone
     } else {
@@ -214,18 +214,12 @@ impl Events {
     /// # Errors
     /// A file could not be read, parsed or opened; the message names it.
     pub(super) fn open(init: impl AsFd, root: impl AsFd) -> Result<Self, String> {
-        let list = fd::openat(&init, "cgroup", OFlags::RDONLY, Mode::empty())
-            .map_err(|e| format!("/proc/<pid>/cgroup: {e}"))?;
-        let text = read_capped(&list).map_err(|e| format!("/proc/<pid>/cgroup: {e}"))?;
+        let text = cgroup_list(init)?;
         // `read_capped` refuses an overlong list; `cgroup_dir` checks the cap again on its own.
         let rel = cgroup_dir(&text)?;
         let mut files = Vec::with_capacity(Resource::ALL.len());
         for r in Resource::ALL {
-            let mut path = rel.to_vec();
-            path.push(b'/');
-            path.extend_from_slice(r.file().as_bytes());
-            let f = open_event_file(&root, &path).map_err(|e| format!("{}: {e}", r.file()))?;
-            files.push((r, f));
+            files.push((r, open_file(&root, rel, r.file(), OFlags::RDONLY)?));
         }
         Ok(Self { files })
     }
@@ -251,22 +245,39 @@ impl Events {
     }
 }
 
-/// `path` beneath `root`, read-only, refusing `..`, absolute paths, symlinks and magic links on
-/// the way.
-fn open_event_file(root: impl AsFd, path: &[u8]) -> rustix::io::Result<OwnedFd> {
-    let resolve = ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS;
-    fd::openat2(
-        root,
-        OsStr::from_bytes(path),
-        OFlags::RDONLY,
-        Mode::empty(),
-        resolve,
-    )
+/// The text of `/proc/<pid>/cgroup`, read through `init` (that `/proc/<pid>` directory). Blocking.
+///
+/// # Errors
+/// It could not be opened or read, or is over [`READ_CAP`] bytes.
+pub(super) fn cgroup_list(init: impl AsFd) -> Result<Vec<u8>, String> {
+    let named = |e: &dyn std::fmt::Display| format!("/proc/<pid>/cgroup: {e}");
+    let list = fd::openat(init, "cgroup", OFlags::RDONLY, Mode::empty()).map_err(|e| named(&e))?;
+    read_capped(&list).map_err(|e| named(&e))
+}
+
+/// `file` of the cgroup `dir` beneath `root`, opened for `access`, refusing `..`, absolute paths,
+/// symlinks and magic links on the way.
+///
+/// # Errors
+/// It could not be opened; the message names the file.
+pub(super) fn open_file(
+    root: impl AsFd,
+    dir: &[u8],
+    file: &str,
+    access: OFlags,
+) -> Result<OwnedFd, String> {
+    // Joined by `union`, not `|`: on disjoint bits `^` would be the same value.
+    let resolve = ResolveFlags::BENEATH
+        .union(ResolveFlags::NO_SYMLINKS)
+        .union(ResolveFlags::NO_MAGICLINKS);
+    let path = [dir, b"/", file.as_bytes()].concat();
+    let path = OsStr::from_bytes(&path);
+    fd::openat2(root, path, access, Mode::empty(), resolve).map_err(|e| format!("{file}: {e}"))
 }
 
 /// One `pread` at offset 0 of at most [`READ_CAP`] bytes; a file that fills the buffer is an
 /// error, never a cut.
-fn read_capped(f: &OwnedFd) -> Result<Vec<u8>, ReadError> {
+pub(super) fn read_capped(f: &OwnedFd) -> Result<Vec<u8>, ReadError> {
     let mut buf = vec![0u8; READ_CAP.saturating_add(1)];
     let n = rustix::io::pread(f, &mut buf, 0).map_err(read_error)?;
     if n > READ_CAP {
