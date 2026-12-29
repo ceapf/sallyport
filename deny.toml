@@ -27,6 +27,11 @@ exceptions = [
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
+# The library that makes and opens the keys for recordings is in `sally-keys` alone, a program of
+# its own: neither `sally` nor `sallyd` links it (crates/sally-keys/tests/alone.rs).
+deny = [
+  { crate = "age", wrappers = ["sally-keys"], reason = "only sally-keys may hold it" },
+]
 
 [sources]
 unknown-registry = "deny"

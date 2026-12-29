@@ -1,0 +1,39 @@
+[package]
+name = "sally-keys"
+description = "Sallyport: sally-keys"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+name = "sally_keys"
+path = "src/lib.rs"
+
+[[bin]]
+name = "sally-keys"
+path = "src/main.rs"
+
+[dependencies]
+# The owner's key pair, the passphrase on its private half, and a session's key locked to the public
+# half. No default features: they are the kinds of key the library itself is leaving. No other crate
+# of this workspace depends on it, or on this one (deny.toml, tests/alone.rs).
+age = { version = "0.13.0", default-features = false }
+# `process`: no core dumps, and a process that others of the same user cannot read.
+rustix = { version = "1.1.6", default-features = false, features = ["process", "std"] }
+# The errors of keys.rs, as in every library of the workspace.
+thiserror = "2.0.21"
+# The passphrase and the keys are wiped from this program's buffers.
+zeroize = { version = "1.9.1", default-features = false, features = ["alloc"] }
+
+[dev-dependencies]
+# tests/setup.rs runs `sally recording setup` with this program behind it.
+sally-cli = { path = "../sally-cli", version = "0.1.0" }
+sally-core = { path = "../sally-core", version = "0.1.0" }
+# tests/alone.rs reads Cargo.lock.
+toml = { version = "1.2.1", default-features = false, features = ["parse", "serde", "std"] }

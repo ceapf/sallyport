@@ -15,7 +15,7 @@ use sally_cli::marked::SizeOf;
 use sally_cli::streams::Sizes;
 use sally_cli::{
     EXIT_FAILED, EXIT_OK, EXIT_REFUSED, agent, chat, clean, consent, doctor, drill, drive, local,
-    models, run, secrets, usage,
+    models, recording, run, secrets, usage,
 };
 use sally_core::paths::Paths;
 
@@ -62,6 +62,11 @@ enum Cmd {
     Secrets {
         #[command(subcommand)]
         cmd: SecretsCmd,
+    },
+    /// Recording a session's conversation: the key for it. Nothing is recorded yet.
+    Recording {
+        #[command(subcommand)]
+        cmd: RecordingCmd,
     },
     /// The model library.
     Models {
@@ -216,6 +221,23 @@ enum SecretsCmd {
     Rm {
         /// The name.
         name: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum RecordingCmd {
+    /// Make your key pair. What is locked with the public key opens with the private key alone.
+    /// The public key goes into config.toml. The private key goes into a new file, locked with a
+    /// passphrase that is asked twice on this terminal and is never an argument; use a long one,
+    /// since whoever has the file can try as many as they like. Keep the file off this computer:
+    /// a lost key, or a lost passphrase, means lost recordings. Write down the public key's
+    /// SHA-256 that is printed: a key that somebody else put into config.toml has another one.
+    /// A key that is configured already is never replaced; the command then prints its SHA-256.
+    /// Nothing is recorded yet.
+    Setup {
+        /// The new file for the private key. A name that exists is refused, and so is the folder of
+        /// config.toml. Stopped half way (Ctrl-C), the command can leave the file: it is of no use.
+        file: PathBuf,
     },
 }
 
@@ -385,6 +407,9 @@ fn local(cmd: Cmd, paths: &Paths) -> Result<u8, Remote> {
             AuditCmd::Tail { n } => local::audit_tail(&paths.audit(), n, &mut o),
         },
         Cmd::Secrets { cmd } => run_secrets(cmd, paths, &mut o),
+        Cmd::Recording {
+            cmd: RecordingCmd::Setup { file },
+        } => set_up_recording(&file, paths, &mut o),
         Cmd::Session { cmd } => return Err(Remote::Session(cmd)),
         Cmd::Sandbox { cmd } => return Err(Remote::Sandbox(cmd)),
         Cmd::Approvals => return Err(Remote::Approvals),
@@ -506,6 +531,37 @@ fn run_secrets(cmd: SecretsCmd, paths: &Paths, o: &mut Out<'_>) -> u8 {
         SecretsCmd::List => secrets::list(&store, o),
         SecretsCmd::Rm { name } => secrets::rm(&store, &name, o),
     }
+}
+
+/// `sally recording setup`, on the terminal that stdin is: the passphrase comes from nowhere else.
+fn set_up_recording(file: &Path, paths: &Paths, o: &mut Out<'_>) -> u8 {
+    // It holds the passphrase and the private key.
+    if let Err(code) = hardened(o.err) {
+        return code;
+    }
+    let asks = rustix::termios::isatty(std::io::stdin());
+    let Some(tty) = asks.then(open_tty).and_then(Result::ok) else {
+        let _ = writeln!(
+            o.err,
+            "sally: the passphrase is asked on a terminal, and there is none; nothing was made"
+        );
+        return EXIT_REFUSED;
+    };
+    let program = match recording::program::Program::beside_sally() {
+        Ok(program) => program,
+        Err(e) => {
+            let _ = writeln!(o.err, "sally: {e}; nothing was made");
+            return EXIT_FAILED;
+        }
+    };
+    let mut ask = |prompt: &str| secrets::read_terminal(&tty, prompt, &mut &tty);
+    let setup = recording::Setup {
+        config: &paths.config_file(),
+        key_file: file,
+        ask: &mut ask,
+        program: &program,
+    };
+    recording::setup(setup, o)
 }
 
 fn run_remote(cmd: Remote, paths: &Paths) -> u8 {

@@ -24,6 +24,43 @@ impl io::Write for Full {
     }
 }
 
+/// The public key that [`keys_program`]'s stand-in makes.
+pub(crate) const STAND_IN_KEY: &str = "age1pq1qpzry9x8gf2tvdw0";
+
+/// What [`keys_program`]'s stand-in answers when it works: a pair whose file is `file`, and for
+/// `lock` and `open` the last 32 bytes that it was given, so that what it locks it opens again.
+pub(crate) const WORKS: &str = "case $1 in
+make) printf '\\000\\000\\000\\000\\027age1pq1qpzry9x8gf2tvdw0\\000\\000\\000\\004file' ;;
+*) printf '\\000\\000\\000\\000\\040'; /usr/bin/tail -c 32 \"$d/$1\" ;;
+esac";
+
+/// A stand-in for `sally-keys` in `folder`: a script that greets, keeps its arguments, its
+/// environment and what it was given in files beside it (`args`, `env`, and one named after the
+/// step), and then does `answer`.
+pub(crate) fn keys_program(folder: &std::path::Path, answer: &str) {
+    script(
+        folder,
+        &format!(
+            "d=${{0%/*}}\necho \"$#:$*\" >>\"$d/args\"\n/bin/cat /proc/$$/environ >>\"$d/env\"\n\
+             printf 'sally-keys 1\\n'\n/bin/cat >\"$d/$1\"\n{answer}\n"
+        ),
+    );
+}
+
+/// `body` as the script `sally-keys` in `folder`.
+pub(crate) fn script(folder: &std::path::Path, body: &str) {
+    let text = folder.join("text");
+    std::fs::write(&text, format!("#!/bin/sh\n{body}")).unwrap();
+    // Put there by another process: a file that this one still held open for writing, in a child
+    // that another test starts at the same moment, could not be run.
+    let put = std::process::Command::new("install")
+        .args(["-m", "700"])
+        .args([&text, &folder.join("sally-keys")])
+        .status();
+    assert!(put.unwrap().success());
+    std::fs::remove_file(text).unwrap();
+}
+
 /// A control socket that answers each request with the next of `replies` (a result, or an
 /// error object), and records every request it read. A request past the replies is not
 /// answered and the connection closes.

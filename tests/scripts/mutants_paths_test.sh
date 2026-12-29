@@ -90,7 +90,7 @@ for entry in crates/other/src/x.rs 'crates/other/src/*.rs' 'crates/*/src/x.rs' \
   names "$entry, outside the package's source" "$entry is not under $src/" LIST
 done
 
-# The Makefile's wiring: one call per list (MUTANTS_FILES and the four MUTANTS_WIDE_*), with the
+# The Makefile's wiring: one call per list (MUTANTS_FILES and the five MUTANTS_WIDE_*), with the
 # package its run mutates, each entry quoted so the validate glob reaches the script unexpanded; a
 # bad entry or an empty list in any list fails the target, naming it.
 dry="$(make -s -C "$root" -n mutants-paths 2>&1)" || {
@@ -99,14 +99,14 @@ dry="$(make -s -C "$root" -n mutants-paths 2>&1)" || {
 }
 calls="$(grep -o 'scripts/mutants-paths.sh [A-Z_]* [a-z-]*' <<<"$dry" | sort -u || true)"
 for list in "MUTANTS_FILES sally-core" "MUTANTS_WIDE_CORE sally-core" "MUTANTS_WIDE_SALLYD sallyd" \
-  "MUTANTS_WIDE_SHIM sally-shim" "MUTANTS_WIDE_CLI sally-cli"; do
+  "MUTANTS_WIDE_SHIM sally-shim" "MUTANTS_WIDE_CLI sally-cli" "MUTANTS_WIDE_KEYS sally-keys"; do
   if ! grep -qx "scripts/mutants-paths.sh $list" <<<"$calls"; then
     echo "FAIL: make mutants-paths does not check $list" >&2
     fail=1
   fi
 done
-if [ "$(grep -c '' <<<"$calls")" -ne 5 ]; then
-  echo "FAIL: make mutants-paths makes other calls than the five lists: $calls" >&2
+if [ "$(grep -c '' <<<"$calls")" -ne 6 ]; then
+  echo "FAIL: make mutants-paths makes other calls than the six lists: $calls" >&2
   fail=1
 fi
 if ! grep -Fq "'crates/sally-core/src/manifest/validate/*.rs'" <<<"$dry"; then

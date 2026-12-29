@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use super::{config_text, root, strip_literals};
 
 /// The files in mutation scope: the `--file` lists of the Makefile's mutation targets
-/// (`MUTANTS_FILES` and the four `MUTANTS_WIDE_*`), with `$(addprefix …)` and `dir/*.rs`
+/// (`MUTANTS_FILES` and the five `MUTANTS_WIDE_*`), with `$(addprefix …)` and `dir/*.rs`
 /// expanded, so a file added to a list is covered at once. Read as text: that cargo-mutants
 /// reaches each one is held by three scripts. `scripts/mutants-paths.sh`: it lies in the package
 /// its list's run mutates. `scripts/mutants-reach.sh`: cargo-mutants follows a `mod` chain to it.
@@ -18,6 +18,7 @@ pub(super) fn mutation_scope() -> Vec<String> {
         "MUTANTS_WIDE_SALLYD",
         "MUTANTS_WIDE_SHIM",
         "MUTANTS_WIDE_CLI",
+        "MUTANTS_WIDE_KEYS",
     ];
     let files: Vec<String> = vars.iter().flat_map(|v| make_list(&make, v)).collect();
     assert!(files.len() >= 60, "the Makefile lists moved: {files:?}");

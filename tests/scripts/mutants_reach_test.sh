@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # tests/scripts/mutants_reach_test.sh — scripts/mutants-reach.sh fails unless cargo-mutants, given
 # the package and the files of a mutation run, reaches exactly the files of the list. Then the
-# Makefile's wiring: each of the five mutation targets makes that check first, on a recipe line of
+# Makefile's wiring: each of the six mutation targets makes that check first, on a recipe line of
 # its own, with the package and the files its run gets, and a failed check stops the target before
 # the run. A stand-in `cargo` takes the place of cargo-mutants, which only the nightly installs.
 # Runs via `make test-scripts`.
@@ -118,7 +118,7 @@ mk() {
   env -u MAKEFLAGS -u MFLAGS -u MAKELEVEL make -s -C "$root" MUTANTS_HOST=TEST_HOST "$@"
 }
 rows=(mutants:sally-core mutants-wide-core:sally-core mutants-wide-sallyd:sallyd
-  mutants-wide-shim:sally-shim mutants-wide-cli:sally-cli)
+  mutants-wide-shim:sally-shim mutants-wide-cli:sally-cli mutants-wide-keys:sally-keys)
 # Every mutation target of the Makefile (read as scripts/nightly-shards.sh reads them) has a row.
 targets="$(grep -oE '^mutants(-wide-[a-z0-9]+)?:' "$root/Makefile" | tr -d : | sort -u)"
 if [ "$(printf '%s\n' "${rows[@]%%:*}" | sort)" != "$targets" ]; then

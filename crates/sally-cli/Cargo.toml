@@ -29,8 +29,8 @@ sally-core = { path = "../sally-core", version = "0.1.0" }
 sally-proto = { path = "../sally-proto", version = "0.1.0" }
 # `net`: SO_PEERCRED, the socket's owner checked before a byte is sent; `termios`: tcflush of
 # typed-ahead input before each approval answer; `process`: the own uid;
-# `fs`: `sally doctor`'s statfs of /sys/fs/cgroup.
-rustix = { version = "1.1.6", default-features = false, features = ["fs", "net", "process", "std", "termios"] }
+# `fs`: `sally doctor`'s statfs of /sys/fs/cgroup; `rand`: getrandom(2) for a session's key.
+rustix = { version = "1.1.6", default-features = false, features = ["fs", "net", "process", "rand", "std", "termios"] }
 # `sally secrets set`: the plaintext value is wiped from the CLI's buffers;
 # already in the tree through sally-core.
 zeroize = { version = "1.9.1", default-features = false, features = ["alloc"] }

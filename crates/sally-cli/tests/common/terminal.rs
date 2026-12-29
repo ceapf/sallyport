@@ -97,6 +97,12 @@ impl OnTerminal {
         Self::run(f, h, &run, args, ahead, Some(columns))
     }
 
+    /// `program` with `args`, a copy of the binary elsewhere.
+    #[allow(dead_code)] // Not every test binary that includes this module runs a copy.
+    pub fn spawn_copy(f: &Fake, h: &Home, program: &[&str], args: &[String]) -> Self {
+        Self::run(f, h, program, args, "", None)
+    }
+
     /// The binary with `args` and an empty stdin; the terminal is its controlling one all the same.
     #[allow(dead_code)] // Not every test binary that includes this module takes stdin away.
     pub fn spawn_without_stdin(f: &Fake, h: &Home, args: &[String], ahead: &str) -> Self {
