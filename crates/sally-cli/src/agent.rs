@@ -49,7 +49,8 @@ use crate::consent::{
 use crate::local::{Files, review, unshowable, validated};
 use crate::marked::check_width;
 use crate::pick::{Chosen, STARTING, asked_for, choose, say_context};
-use crate::recording::session::{FindProgram, Locks, locks_for};
+use crate::recording::keys::PublicKey;
+use crate::recording::session::{FindProgram, Locks, key_for, key_line, locks_for};
 use crate::streams::{NOT_CLEAN, OwnLines, Shown, Sizes, Streams};
 use crate::{EXIT_FAILED, EXIT_OK, EXIT_REFUSED, clean};
 
@@ -116,7 +117,7 @@ fn launched(
     };
     consent(
         &read,
-        &besides(&model),
+        &besides(&model, locks.as_ref().map(|l| &l.public)),
         &covers,
         accept.as_ref(),
         ask.terminal,
@@ -162,9 +163,11 @@ fn check_widths(ask: &mut Ask<'_, '_, '_>, asks: bool, o: &mut Out<'_>) -> Resul
     ask.sizes.check(o.err)
 }
 
-/// The lines of a run's block that its manifest does not give.
-fn besides(model: &Chosen) -> Vec<String> {
+/// The lines of a run's block that its manifest does not give; `key` is what its recording is
+/// locked for, if it is recorded.
+fn besides(model: &Chosen, key: Option<&PublicKey>) -> Vec<String> {
     let mut lines = model.lines("Runs with the model");
+    lines.extend(key.map(key_line));
     lines.push(APPROVALS.to_owned());
     lines
 }
@@ -414,10 +417,15 @@ fn summarized(
     let (text, valid, env) = validated(path, files, o)?;
     let reference = &valid.manifest.manifest().model.reference;
     let asked = asked_for(reference, Some(model)).map_err(|why| refused(why, o))?;
+    // As for the run: one that cannot be recorded has no value that accepts it.
+    let key = key_for(valid.manifest.manifest(), files.config).map_err(|why| {
+        let _ = writeln!(o.err, "sally: {}", clean::line(&why).text);
+        EXIT_FAILED
+    })?;
     let mut c = connect().map_err(|e| failed(&e, &mut *o.err))?;
     let model = choose(&mut c, &asked, o)?;
     review(&valid, &env, o.err);
-    let more = besides(&model);
+    let more = besides(&model, key.as_ref());
     let block = block_with(&valid, &more);
     let mut p = Printer::new(o);
     p.text(&sally_core::manifest::summary(&valid.manifest));
@@ -428,6 +436,9 @@ fn summarized(
         return Ok(unshowable(p.o.err, &dirty));
     }
     p.line(&["The value below accepts this text, this model and its templates. It does not cover the task."]);
+    if key.is_some() {
+        p.line(&["It does not cover the key for the recording."]);
+    }
     let value: Digest = accept_value(&text, &model.digest, &model.templates);
     p.line(&["accept ", value.as_hex()]);
     Ok(p.code())

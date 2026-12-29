@@ -18,10 +18,14 @@ use super::program::{Program, ProgramError};
 /// Finds `sally-keys` ([`Program::beside_sally`]); asked only for a manifest that records.
 pub type FindProgram<'a> = &'a dyn Fn() -> Result<Program, ProgramError>;
 
+/// The characters of the public key's SHA-256 that a launch shows.
+const SHOWN: usize = 16;
+
 /// What locks the key of a session that is to be recorded.
 #[derive(Debug)]
 pub struct Locks {
-    public: PublicKey,
+    /// The configured key, which the session's key is locked to.
+    pub public: PublicKey,
     program: Program,
 }
 
@@ -35,6 +39,20 @@ pub fn locks_for(
     config: &Path,
     find: FindProgram<'_>,
 ) -> Result<Option<Locks>, String> {
+    let Some(public) = key_for(manifest, config)? else {
+        return Ok(None);
+    };
+    let program = find().map_err(|e| e.to_string())?;
+    program.checked().map_err(|e| e.to_string())?;
+    Ok(Some(Locks { public, program }))
+}
+
+/// The key that `config`, which is `config.toml`, has for the recording that `manifest` asks for:
+/// `None` when it asks for none.
+///
+/// # Errors
+/// There is no key: the message for the user.
+pub fn key_for(manifest: &Manifest, config: &Path) -> Result<Option<PublicKey>, String> {
     if manifest.audit.record == AuditRecord::None {
         return Ok(None);
     }
@@ -47,9 +65,19 @@ pub fn locks_for(
             config.display()
         ));
     };
-    let program = find().map_err(|e| e.to_string())?;
-    program.checked().map_err(|e| e.to_string())?;
-    Ok(Some(Locks { public, program }))
+    Ok(Some(public))
+}
+
+/// The line of a launch that says which key its recording is locked for: `sallyd` takes whatever
+/// key is configured, so one that somebody else put there is seen here, before anything starts.
+#[must_use]
+pub fn key_line(public: &PublicKey) -> String {
+    let fingerprint = public.fingerprint();
+    let start: String = fingerprint.as_hex().chars().take(SHOWN).collect();
+    format!(
+        "Recorded for the key whose SHA-256 begins {start}: compare it with the one you noted at \
+         `sally recording setup`."
+    )
 }
 
 impl Locks {

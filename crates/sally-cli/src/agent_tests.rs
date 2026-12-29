@@ -8,7 +8,7 @@ use super::*;
 use crate::approve::{GUTTER, Size, layout};
 use crate::consent::{QUESTION, digest};
 use crate::marked::SizeOf;
-use crate::recording::tests::Scratch;
+use crate::recording::tests::{Scratch, printed_by_setup};
 use crate::testkit::{Fake, STAND_IN_KEY, noting};
 
 type Reply = (Vec<Value>, Result<Value, Value>);
@@ -339,6 +339,89 @@ fn a_recorded_run_sends_a_locked_key() {
     assert_eq!(s.steps(), steps, "a refused launch makes no key");
 }
 
+/// The line of a run's block, or of a summary, that names the key for its recording.
+fn key_line(text: &str) -> Option<&str> {
+    text.lines().find(|l| l.starts_with("Recorded for"))
+}
+
+/// The block of a recorded run, and the summary of one, show the start of the configured public
+/// key's SHA-256 before anything starts: another key in the configuration shows another value.
+/// Control: in-test, first, the key that a setup made shows the first 16 characters of what that
+/// setup printed. A run that is not recorded has no such line.
+#[test]
+fn a_recorded_run_shows_which_key_it_is_for() {
+    const OTHER_KEY: &str = "age1pq1qqqqqq";
+    let s = Scratch::new("agent-key-shown");
+    let printed = printed_by_setup(&s);
+    let (_, noted) = printed.split_once("public key: SHA-256 ").unwrap();
+    let recorded = format!("{OPEN}audit:\n  record: conversation\n");
+    let shown = |tag: &str, text: &str, accept: Option<&str>| {
+        let on = On {
+            text,
+            keys: Some(&s),
+            accept,
+            typed: accept.is_none().then_some(("no\n", 80)),
+            ..On::default()
+        };
+        let busy = (vec![], Err(refusal("busy")));
+        let r = ran(tag, vec![inspected(), busy], &on);
+        let block = if accept.is_some() { &r.err } else { &r.tty };
+        let summary = summary_in(tag, text, &model_digest(), vec![inspected()], &s.config());
+        assert_eq!(summary.0, EXIT_OK, "{}", summary.2);
+        assert_eq!(
+            key_line(&summary.1),
+            key_line(block),
+            "{tag}: {}",
+            summary.1
+        );
+        key_line(block).map(str::to_owned)
+    };
+    let line = |start: &str| {
+        Some(format!(
+            "Recorded for the key whose SHA-256 begins {start}: compare it with the one you noted \
+             at `sally recording setup`."
+        ))
+    };
+    assert_eq!(
+        shown("a-key", &recorded, None),
+        line(&noted[..16]),
+        "control"
+    );
+    assert_eq!(shown("a-key-plain", OPEN, None), None);
+
+    s.configure(OTHER_KEY);
+    let other = digest(OTHER_KEY).as_hex()[..16].to_owned();
+    assert_ne!(other, noted[..16]);
+    assert_eq!(shown("a-key-other", &recorded, None), line(&other));
+    let value = accepted(&recorded);
+    assert_eq!(shown("a-key-flag", &recorded, Some(&value)), line(&other));
+}
+
+/// The value that accepts a run covers neither the task nor the key for its recording, and the
+/// summary says so; without a key it is refused as the run is.
+#[test]
+fn a_summary_of_a_recorded_run_says_what_its_value_leaves_out() {
+    let s = Scratch::new("agent-sum-key");
+    let recorded = format!("{OPEN}audit:\n  record: conversation\n");
+    let of = |tag: &str, text: &str| {
+        summary_in(tag, text, &model_digest(), vec![inspected()], &s.config())
+    };
+    let (code, out, err) = of("a-sum-none", &recorded);
+    assert_eq!((code, out.as_str()), (EXIT_FAILED, ""));
+    assert!(err.contains("sally recording setup"), "{err}");
+    assert!(!err.contains("not started"), "{err}");
+
+    s.configure(STAND_IN_KEY);
+    let left_out = "It does not cover the key for the recording.";
+    let (_, out, _) = of("a-sum-key", &recorded);
+    assert!(
+        out.contains("It does not cover the task.") && out.contains(left_out),
+        "{out}"
+    );
+    let (_, out, _) = of("a-sum-plain", OPEN);
+    assert!(!out.contains(left_out), "{out}");
+}
+
 /// Without a key for recordings the run is not asked about, and `sallyd` is not called.
 #[test]
 fn a_run_that_cannot_be_recorded_is_not_asked_about() {
@@ -626,6 +709,18 @@ fn the_accept_value_is_for_one_text_one_model_and_its_templates() {
 
 /// `sally manifest summary --model` for `text` and the flag `model`: the code, stdout, stderr.
 fn summary_of(tag: &str, text: &str, model: &str, replies: Vec<Reply>) -> (u8, String, String) {
+    let none = Path::new("/nonexistent/config.toml");
+    summary_in(tag, text, model, replies, none)
+}
+
+/// [`summary_of`], with `config` as `config.toml`.
+fn summary_in(
+    tag: &str,
+    text: &str,
+    model: &str,
+    replies: Vec<Reply>,
+    config: &Path,
+) -> (u8, String, String) {
     let file = File::holding(tag, text);
     let fake = noting(tag, replies);
     let (mut out, mut err) = (Vec::new(), Vec::new());
@@ -635,15 +730,17 @@ fn summary_of(tag: &str, text: &str, model: &str, replies: Vec<Reply>) -> (u8, S
     };
     let files = Files {
         store: Path::new("/nonexistent/secrets.toml"),
-        config: Path::new("/nonexistent/config.toml"),
+        config,
     };
-    let code = summary(
-        || Client::connect(&fake.path),
-        &file.0,
-        model,
-        files,
-        &mut o,
-    );
+    let connected = Cell::new(false);
+    let connect = || {
+        connected.set(true);
+        Client::connect(&fake.path)
+    };
+    let code = summary(connect, &file.0, model, files, &mut o);
+    if !connected.get() {
+        gone(fake);
+    }
     let utf8 = |b| String::from_utf8(b).unwrap();
     (code, utf8(out), utf8(err))
 }

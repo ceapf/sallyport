@@ -148,6 +148,13 @@ fn good(s: &Scratch) -> Did {
     set_up(s, &s.key(), &[Ok(PASS), Ok(PASS)], || {})
 }
 
+/// What a setup in `s` that goes well prints.
+pub(crate) fn printed_by_setup(s: &Scratch) -> String {
+    let did = good(s);
+    assert_eq!(did.code, EXIT_OK, "{}", did.err);
+    did.out
+}
+
 fn configured(s: &Scratch) -> PublicKey {
     let key = read_config(&s.config()).unwrap().recording.public_key;
     PublicKey::parse(&key.unwrap()).unwrap()

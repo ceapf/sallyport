@@ -123,7 +123,9 @@ for the key that `sally recording setup` configured: the exact bytes that the en
 its raw answer. The audit log and staged files are not locked. It is an `inconsistent` **error**
 beside `audit.level: actions`, whose log would not say what the recording holds, and beside any
 `secrets` entry. A recorded session needs a model of the library and serves whole replies only: a
-harness of your own that asks for a stream is refused, `no-stream`.
+harness of your own that asks for a stream is refused, `no-stream`. The block of a recorded run
+shows the first 16 characters of the SHA-256 of the key it is locked for, as `sally manifest
+summary --model` does: compare them with what the setup printed.
 
 ### 1.1 Approval gates, acknowledgements, and `[data-can-leave]` (SI-5)
 
@@ -245,7 +247,8 @@ it only reports). In order:
     changed under the same name no longer matches. Those lines are no manifest, so the value is
     never the hash of one: `sally run` refuses the text's own hash, saying so, and
     `sally session start` and `sally sandbox run` refuse this value. It does not cover the task,
-    which the user types in the same line. Every mount host must be written as its folder here too.
+    which the user types in the same line, nor the key that a recorded run is locked for, which the
+    block shows. Every mount host must be written as its folder here too.
 - **A chat.** `sally chat` starts a session from a manifest of its own, which grants nothing: no
   mount, network, secret or tool. It needs the same consent, by the same block and the same
   question, with the model's name, its SHA-256 and that of its chat templates among the lines,
