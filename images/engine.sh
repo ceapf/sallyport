@@ -200,16 +200,20 @@ engine_built() {
   printf '%s %s' "$commit" "$sha"
 }
 
-# elf_needs <file>: over what readelf printed of a program's header, program headers and dynamic
-# section: what it would load at its start, one line each (a library, a search path, a loader),
-# or `none`. Refused unless it is position-independent, its dynamic section was read and the
-# search itself ran, so an empty answer never stands for a program that could not be read.
+# elf_needs <file> [library]: over what readelf printed of a program's header, program headers and
+# dynamic section: what it would load at its start, one line each (a library, a search path, a
+# loader), or `none`. Refused unless it is position-independent (or, with `library`, a shared
+# library), its dynamic section was read and the search itself ran, so an empty answer never stands
+# for a program that could not be read.
 elf_needs() {
-  local found rc=0
+  local found rc=0 type='Position-Independent Executable' what="the engine" as="program"
   local entries='NEEDED|RPATH|RUNPATH|AUXILIARY|FILTER|AUDIT|DEPAUDIT'
-  if ! grep -Eq '^ *Type: +DYN \(Position-Independent Executable file\)$' "$1" ||
+  if [[ "${2:-}" == library ]]; then
+    type='Shared object' what="a library" as="shared one"
+  fi
+  if ! grep -Eq "^ *Type: +DYN \\($type file\\)\$" "$1" ||
     ! grep -Eq '^Dynamic section at offset 0x[0-9a-f]+ contains [0-9]+ entr(y|ies):$' "$1"; then
-    echo "images: inference: the engine was not read as a position-independent program" >&2
+    echo "images: inference: $what was not read as a position-independent $as" >&2
     return 1
   fi
   found="$(grep -aE "\\(($entries)\\)|^ *INTERP |program interpreter" "$1")" || rc=$?
@@ -225,42 +229,67 @@ elf_needs() {
   printf '%s\n' "$found"
 }
 
-# check_engine_image <helper> <ref> <committed> <dir>: the inference image from outside, running
-# nothing from it, after check_image: every path in it, with its type, mode, owner and link
-# target, equals <committed>/files, and what the engine would load equals <committed>/libs. What
-# was read stays in <dir>. A byte of a name that is not printable is shown as `?`. The list of
-# libraries does not show what is linked into the program itself. RT-SUP-03, the image build's part.
+# check_engine_image <helper> <ref> <committed> <dir> [<image>]: the inference image from outside,
+# running nothing from it, after check_image: every path in it, with its type, mode, owner and link
+# target, equals <committed>/files, and what the engine would load equals <committed>/libs. With
+# inference-gpu, that list has the needs of each file of ours in the image, the loader and the
+# libraries too, each line after the file's path. What was read stays in <dir>. A byte of a name
+# that is not printable is shown as `?`. The list of libraries does not show what is linked into the
+# program itself. RT-SUP-03, the image build's part.
 check_engine_image() (
   set -euo pipefail
-  local helper="$1" ref="$2" committed="$3" dir="$4" mounted what
+  local helper="$1" ref="$2" committed="$3" dir="$4" img="${5:-inference}" mounted what name path
+  local launched needs n=0 paths=()
   for what in find readelf; do
     if [[ ! -x "/usr/bin/$what" ]]; then
-      echo "images: inference: the checks need /usr/bin/$what" >&2
+      echo "images: $img: the checks need /usr/bin/$what" >&2
       exit 1
     fi
   done
+  launched="$(_launched "$img")" || exit 1
+  while read -r name path; do
+    paths+=("$path")
+  done <<<"$launched"
   # shellcheck disable=SC2016 # expanded by the shell inside podman unshare
   if ! mounted="$("$helper" unshare /bin/sh -c "$FIRST_LINK_SH"'
     set -eu
-    r="$1" d="$2" e="$3"
+    r="$1" d="$2"
+    shift 2
     m="$(podman image mount "$r")"
     trap "podman image umount \"$r\" >/dev/null" EXIT
     printf "%s\n" "$m"
     /usr/bin/find "$m" -xdev \( -type l -printf "%y %m %U:%G /%P -> %l\0" \) \
       -o -printf "%y %m %U:%G /%P\0" >"$d/.paths.tmp"
-    l="$(first_link "$m" "$e")"
-    [ -z "$l" ] || { echo "a link at $l" >&2; exit 1; }
-    # A file readelf cannot read is judged by what it printed, not by its status.
-    LC_ALL=C /usr/bin/readelf -W -h -l -d "$m$e" >"$d/.elf.tmp" 2>&1 || true
-  ' sh "$ref" "$dir" "$ENGINE_ENTRY")"; then
-    echo "images: inference: the image was not read from outside" >&2
+    n=0
+    for e in "$@"; do
+      l="$(first_link "$m" "$e")"
+      [ -z "$l" ] || { echo "a link at $l" >&2; exit 1; }
+      # A file readelf cannot read is judged by what it printed, not by its status.
+      LC_ALL=C /usr/bin/readelf -W -h -l -d "$m$e" >"$d/.elf.$n.tmp" 2>&1 || true
+      n=$((n + 1))
+    done
+  ' sh "$ref" "$dir" "${paths[@]}")"; then
+    echo "images: $img: the image was not read from outside" >&2
     exit 1
   fi
-  no_mount_left "$helper" inference "$mounted" || exit 1
+  no_mount_left "$helper" "$img" "$mounted" || exit 1
   LC_ALL=C tr '\0\001-\037\177-\377' '\n?' <"$dir/.paths.tmp" | LC_ALL=C sort >"$dir/files" ||
     exit 1
-  elf_needs "$dir/.elf.tmp" >"$dir/libs" || exit 1
+  if is_card "$img"; then
+    : >"$dir/libs" || exit 1
+    while read -r name path; do
+      what=""
+      [[ "$name" == llama-server ]] || what=library
+      needs="$(elf_needs "$dir/.elf.$n.tmp" "$what")" || exit 1
+      while IFS= read -r what; do
+        printf '%s: %s\n' "$path" "$what"
+      done <<<"$needs" >>"$dir/libs" || exit 1
+      n=$((n + 1))
+    done <<<"$launched"
+  else
+    elf_needs "$dir/.elf.0.tmp" >"$dir/libs" || exit 1
+  fi
   for what in files libs; do
-    as_committed inference "$committed/$what" "$dir/$what" || exit 1
+    as_committed "$img" "$committed/$what" "$dir/$what" || exit 1
   done
 )

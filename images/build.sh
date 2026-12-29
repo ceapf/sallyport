@@ -142,8 +142,8 @@ print("clean")
 # Compares an image's decoded environment and labels (argv[1], argv[2]: JSON from `image
 # inspect`) with the committed list (argv[3]: read_env's lines) and the contract (argv[4]), and
 # prints `equal` only when the environment is that list in that order and the labels are exactly
-# the contract label and, when the engine's commit is given (argv[5]), its label. The arrays are
-# compared decoded, so a value holding a newline cannot pass as two entries. Any exception
+# the contract label and, when the engine's commit is given (argv[5]), its label, and when a kind of
+# engine is given too (argv[6]), the kind's. The arrays are compared decoded, so a value holding a newline cannot pass as two entries. Any exception
 # refuses: nothing is printed.
 # shellcheck disable=SC2016 # Python source
 IMAGE_CONFIG_PY='
@@ -166,6 +166,8 @@ if env != want:
 want = {"sallyport.contract": sys.argv[4]}
 if len(sys.argv) > 5:
     want["sallyport.engine-commit"] = sys.argv[5]
+if len(sys.argv) > 6:
+    want["sallyport.engine-kind"] = sys.argv[6]
 if labels != want:
     raise ValueError("labels " + repr(labels))
 print("equal")
@@ -379,12 +381,19 @@ _has_command() {
 
 # _launched <image>: "name path" lines: each file of the context that the launch starts, and where
 # it lies in the image. The relay, and in the harness image its command; in the inference image
-# the engine. The walk from outside and the comparison of the bytes both take their paths here.
+# the engine, and in the graphics card's the loader and the libraries too. The walk from outside and the comparison of the bytes both take their paths here.
 _launched() {
-  if [[ "$1" == inference ]]; then
-    printf 'llama-server %s\n' "$ENGINE_ENTRY"
-    return
-  fi
+  case "$1" in
+    inference)
+      printf 'llama-server %s\n' "$ENGINE_ENTRY"
+      return
+      ;;
+    inference-gpu)
+      printf 'llama-server %s\n' "$ENGINE_ENTRY"
+      card_libs_at
+      return
+      ;;
+  esac
   printf 'sally-shim %s\n' "$ENTRY"
   if _has_command "$1"; then
     printf 'harness %s\n' "$HARNESS_COMMAND"
@@ -410,6 +419,13 @@ _sources() {
       printf 'tables.cpp 644 %s\n' "$src/engine/tables.cpp"
       ;;
     inference) printf 'llama-server 755 %s\n' "$entry" ;;
+    inference-gpu)
+      printf 'llama-server 755 %s\n' "$entry"
+      # From the folder of the engine, where its build left them.
+      for i in "${CARD_LIBS[@]}"; do
+        printf '%s 755 %s\n' "$i" "${entry%/*}/$i"
+      done
+      ;;
     *) printf 'sally-shim 755 %s\n' "$entry" ;;
   esac
   if _has_command "$img"; then
@@ -591,14 +607,14 @@ check_base() (
   printf '%s\n' "$id"
 )
 
-# check_image <helper> <image> <ref> <contract> <env list> [<engine commit>]: the image's config,
-# labels and environment, then its files from outside, running nothing from it. The walk mounts
+# check_image <helper> <image> <ref> <contract> <env list> [<engine commit> [<kind of engine>]]: the
+# image's config, labels and environment, then its files from outside, running nothing from it. The walk mounts
 # the image under `podman unshare`, unmounts it on exit, and then confirms its mount point is no
 # longer listed (another image's mount is not its own).
 check_image() (
   set -euo pipefail
   local helper="$1" img="$2" ref="$3" contract="$4" envfile="$5" commit="${6:-}" cfg want mounted
-  local list env labels verdict
+  local list env labels verdict kind="${7:-}"
   # No health check and no volume (RT-SUP-05); no entrypoint and the non-root user (no row yet).
   cfg="$("$helper" image inspect --format \
     'entrypoint={{json .Config.Entrypoint}} health={{json .Config.Healthcheck}} volumes={{len .Config.Volumes}} user={{.Config.User}}' \
@@ -616,10 +632,10 @@ check_image() (
   env="$("$helper" image inspect --format '{{json .Config.Env}}' "$ref")" || exit 1
   labels="$("$helper" image inspect --format '{{json .Config.Labels}}' "$ref")" || exit 1
   verdict="$(env -i /usr/bin/python3 -I -c "$IMAGE_CONFIG_PY" "$env" "$labels" "$list" \
-    "$contract" ${commit:+"$commit"})" || verdict=""
+    "$contract" ${commit:+"$commit"} ${kind:+"$kind"})" || verdict=""
   if [[ "$verdict" != equal ]]; then
     echo "images: $img: environment $env and labels $labels: want $envfile's list in order and" \
-      "exactly $CONTRACT_LABEL=$contract${commit:+ and $ENGINE_LABEL=$commit}" >&2
+      "exactly $CONTRACT_LABEL=$contract${commit:+ and $ENGINE_LABEL=$commit}${kind:+ and $CARD_LABEL=$kind}" >&2
     exit 1
   fi
   if [[ ! -x /usr/bin/find || ! -x /usr/sbin/getcap ]]; then
@@ -821,14 +837,15 @@ podman_tools() (
 # and every tool line reads writes <out>/images.lock (one <image>=<repo>@<digest> line each) and
 # the record <out>/images.fetched. The inference image needs build_engine to have run: it holds
 # the engine of <out>/engine and is checked against <src>/inference besides, and its lock line is
-# followed by the engine's commit.
+# followed by the engine's commit. The graphics card's (inference-gpu) comes after it, goes by pins
+# of its own (images/card.sh) and holds the engine of <out>/engine-gpu, at the same commit.
 build_images() (
   set -euo pipefail
   local pins="$1" src="$2" out="$3" inputs="$4" helper="$5" mounts="$6" shim="$7" repo="$8"
   local prefix="$9"
   shift 9
   local img line ctx key name tag digest lock=() rec=() i id contract file t sha
-  local entry envfile commit held launched runs=()
+  local entry envfile commit held launched runs=() by kind plain=""
   local -A sums=()
   local tools=(/usr/bin/find /usr/sbin/getcap /usr/bin/python3)
   # The comparison's own (launched_bytes), named beside the one this shell finds when they differ.
@@ -849,14 +866,23 @@ build_images() (
   for i in "${!PIN_FILE_NAMES[@]}"; do
     rec+=("file ${PIN_FILE_NAMES[$i]} ${PIN_FILE_SHAS[$i]} ${PIN_FILE_URLS[$i]}")
   done
+  if [[ " $* " == *" inference-gpu "* ]]; then
+    line="$(card_inputs "$pins" "$src")" || exit 1
+    while IFS= read -r line; do
+      [[ -z "$line" ]] || rec+=("$line")
+    done <<<"$line"
+  fi
   for img in "$@"; do
-    entry="$shim" envfile="$src/env" commit=""
-    if [[ "$img" == inference ]]; then
-      entry="$out/engine/llama-server" envfile="$src/inference/env"
-    fi
-    line="$(assemble "$pins" "$src" "$img" "$entry" "$inputs" "$out")" || exit 1
+    entry="$shim" envfile="$src/env" commit="" kind="" by="$(pins_of "$pins" "$img")"
+    case "$img" in
+      inference) entry="$out/engine/llama-server" envfile="$src/inference/env" ;;
+      inference-gpu)
+        entry="$out/engine-gpu/llama-server" envfile="$src/inference-gpu/env" kind="$CARD_KIND"
+        ;;
+    esac
+    line="$(assemble "$by" "$src" "$img" "$entry" "$inputs" "$out")" || exit 1
     read -r ctx key <<<"$line"
-    held="$(context_at_use "$pins" "$src" "$img" "$entry" "$inputs" "$ctx")" || exit 1
+    held="$(context_at_use "$by" "$src" "$img" "$entry" "$inputs" "$ctx")" || exit 1
     sums=()
     while read -r name sha; do
       rec+=("context $img $name $sha")
@@ -866,6 +892,9 @@ build_images() (
       line="$(engine_built "$out" "$ctx/llama-server")" || exit 1
       read -r commit sha <<<"$line"
       sums[llama-server]="$sha"
+      plain="$commit"
+    elif [[ "$img" == inference-gpu ]]; then
+      commit="$(card_built "$out" "$ctx" "$plain")" || exit 1
     fi
     # A file with no hash here has none to equal, and is refused.
     launched="$(_launched "$img")" || exit 1
@@ -873,7 +902,7 @@ build_images() (
     while read -r name file; do
       runs+=("$file=${sums["$name"]:-}")
     done <<<"$launched"
-    bash "$IMAGES_SRC/check-containerfile.sh" "$ctx/Containerfile" "$pins" "$img" "$src/bases" ||
+    bash "$IMAGES_SRC/check-containerfile.sh" "$ctx/Containerfile" "$by" "$img" "$src/bases" ||
       exit 1
     name="${repo//\{\}/$img}"
     tag="$name:$prefix$key"
@@ -888,8 +917,8 @@ build_images() (
       echo "images: $img: digest '$digest'" >&2
       exit 1
     fi
-    check_image "$helper" "$img" "$name@$digest" "$contract" "$envfile" ${commit:+"$commit"} ||
-      exit 1
+    check_image "$helper" "$img" "$name@$digest" "$contract" "$envfile" ${commit:+"$commit"} \
+      ${kind:+"$kind"} || exit 1
     lock+=("$img=$name@$digest")
     if [[ "$img" == inference ]]; then
       check_engine_image "$helper" "$name@$digest" "$src/inference" "$out/engine" || exit 1
@@ -898,6 +927,11 @@ build_images() (
         rec+=("$line")
       done <"$out/engine/record" || exit 1
       tools+=(/usr/bin/readelf)
+    elif [[ "$img" == inference-gpu ]]; then
+      check_engine_image "$helper" "$name@$digest" "$src/$img" "$out/engine-gpu" "$img" || exit 1
+      while IFS= read -r line; do
+        rec+=("$line")
+      done <"$out/engine-gpu/record" || exit 1
     fi
     launched_bytes "$helper" "$img" "$name@$digest" "${runs[@]}" || exit 1
   done

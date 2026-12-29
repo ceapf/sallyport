@@ -1,0 +1,16 @@
+# The engine image for the graphics card: the engine that images/engine-gpu compiles, the loader and
+# the C libraries that it or a file of the driver names, and nothing else. No shell, no file of the
+# driver, no configuration file. images/build.sh compares every path, every byte, what each file
+# would load and the labels. No launch uses this image.
+#
+# No step can set a mode here: 0755 is the build context's, for all of them.
+FROM scratch
+COPY llama-server /usr/local/bin/llama-server
+COPY ld-linux-x86-64.so.2 /lib64/ld-linux-x86-64.so.2
+COPY libc.so.6 libm.so.6 libdl.so.2 libpthread.so.0 librt.so.1 /lib/x86_64-linux-gnu/
+ENV PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ENV LD_LIBRARY_PATH=/usr/lib/wsl/lib
+LABEL sallyport.engine-kind=card
+USER 65534:65534
+ENTRYPOINT []
+CMD []

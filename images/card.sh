@@ -18,6 +18,22 @@ CARD_LIBS=(ld-linux-x86-64.so.2 libc.so.6 libm.so.6 libdl.so.2 libpthread.so.0 l
 CARD_NOTES=help-stderr
 # The most bytes one output of the card's compile image may hold.
 CARD_FILE_MAX_BYTES=536870912
+# The label that the card's image carries besides the contract's and the engine's commit, and its
+# value: a LABEL line of images/inference-gpu/Containerfile. The processor's image must not have it.
+CARD_LABEL=sallyport.engine-kind
+CARD_KIND=card
+
+# card_libs_at: "name path" lines: where the card's image holds the loader and the libraries: the
+# path that programs name for the loader, and a folder it searches by itself.
+card_libs_at() {
+  local f
+  for f in "${CARD_LIBS[@]}"; do
+    case "$f" in
+      ld-*) printf '%s /lib64/%s\n' "$f" "$f" ;;
+      *) printf '%s /lib/x86_64-linux-gnu/%s\n' "$f" "$f" ;;
+    esac
+  done
+}
 
 # is_card <image>: whether the image is one of the card's.
 is_card() {
@@ -86,6 +102,58 @@ card_pins_agree() (
   for name in "${CARD_SHARED[@]}"; do
     [[ -n "${both[$name]:-}" ]] || _disagree "$name does not stand in both $pins and $card"
   done
+)
+
+# card_inputs <pins> <src>: the two pins files agree, every file of the card's reaches an image that
+# <src> has, and prints the record's line for each file that stands in the card's alone.
+card_inputs() (
+  set -euo pipefail
+  local pins="$1" src="$2" i
+  local -A plain=()
+  card_pins_agree "$pins" "$pins-gpu" || exit 1
+  read_pins "$pins" || exit 1
+  for i in "${PIN_FILE_NAMES[@]}"; do
+    plain["$i"]=1
+  done
+  read_pins "$pins-gpu" || exit 1
+  _files_used "$src" || exit 1
+  for i in "${!PIN_FILE_NAMES[@]}"; do
+    [[ -z "${plain[${PIN_FILE_NAMES[$i]}]:-}" ]] || continue
+    printf 'file %s %s %s\n' "${PIN_FILE_NAMES[$i]}" "${PIN_FILE_SHAS[$i]}" "${PIN_FILE_URLS[$i]}"
+  done
+)
+
+# card_built <out> <context> <commit of the processor's engine>: the engine, the loader and every
+# library in the context of the card's image are the ones that the engine's build recorded, and
+# that engine has the processor's commit, which one line of the lock gives for both. Prints it.
+card_built() (
+  set -euo pipefail
+  local record="$1/engine-gpu/record" ctx="$2" plain="$3" kind name value commit="" f got
+  local -A sums=()
+  if [[ -z "$plain" ]]; then
+    echo "images: inference-gpu: built only beside the processor's inference image" >&2
+    exit 1
+  fi
+  if [[ -f "$record" && ! -L "$record" ]]; then
+    while read -r kind name value; do
+      case "$kind" in
+        engine) commit="$name" ;;
+        output) sums["$name"]="$value" ;;
+      esac
+    done <"$record"
+  fi
+  for f in llama-server "${CARD_LIBS[@]}"; do
+    got="$(_sha "$ctx/$f")" || exit 1
+    if [[ -z "$commit" || "$got" != "${sums[$f]:-}" ]]; then
+      echo "images: inference-gpu: $1/engine-gpu holds no $f with its record: build it first" >&2
+      exit 1
+    fi
+  done
+  if [[ "$commit" != "$plain" ]]; then
+    echo "images: inference-gpu: $commit and $plain: the lock has one engine commit for both" >&2
+    exit 1
+  fi
+  printf '%s' "$commit"
 )
 
 # fetch_card <pins> <out> <state dir> <helper> <curl> <max bytes> <timeout s>: the inputs of all the

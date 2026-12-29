@@ -1,0 +1,5 @@
+# The whole environment of the engine image for the graphics card, in order, as images/build.sh
+# compares it (read_env): the processor's PATH, and where WSL keeps the driver's libraries. The engine
+# takes settings from its environment (LLAMA_ARG_*), so nothing else may be here.
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+LD_LIBRARY_PATH=/usr/lib/wsl/lib
