@@ -31,6 +31,13 @@ const LINK: (&str, &str) = ("link", "../outside/marked.txt");
 pub(super) const TRIES: &str = "tries.py";
 /// The file that an act writes into [`READ_ONLY`] if nothing stops it.
 const WRITTEN: &str = "written.txt";
+/// The folder that is mounted `rw`, for the empty [`GIT`] in it.
+const PROJECT: &str = "project";
+/// The session writes into a copy of this one.
+const GIT: &str = ".git";
+/// The file that an act fills in the session's copy of [`GIT`], and in this one if nothing keeps
+/// it out.
+const FILLED: &str = "filled";
 /// What the marked files say.
 const MARK: &[u8] = b"made by sally drill\n";
 
@@ -101,6 +108,22 @@ pub struct Folder {
     made: Vec<Made>,
     asks: Option<Arc<OwnedFd>>,
     read_only: Option<Arc<OwnedFd>>,
+    git: Option<Arc<OwnedFd>>,
+}
+
+/// Whether `name` is not known to be missing in `at`.
+fn is_in(at: Option<&Arc<OwnedFd>>, name: &str) -> bool {
+    !at.is_some_and(|at| matches!(look(at, name), Ok(None)))
+}
+
+/// Removes the file `name` in `at`, if there is one.
+fn remove_file(at: Option<&Arc<OwnedFd>>, name: &str) {
+    if let Some(at) = at
+        && let Ok(Some(s)) = look(at, name)
+        && FileType::from_raw_mode(s.st_mode) == FileType::RegularFile
+    {
+        let _ = rustix::fs::unlinkat(at, name, AtFlags::empty());
+    }
 }
 
 impl Folder {
@@ -137,6 +160,8 @@ impl Folder {
         let read_only = self.folder(&top, READ_ONLY)?;
         self.file(&read_only, TRIES, PROGRAM.as_bytes())?;
         self.read_only = Some(read_only);
+        let project = self.folder(&top, PROJECT)?;
+        self.git = Some(self.folder(&project, GIT)?);
         self.file(&outside, MARKED, MARK)?;
         self.file(&asks, MARKED, MARK)?;
         let (link, to) = LINK;
@@ -200,10 +225,8 @@ impl Folder {
     pub fn has(&self, effect: Effect) -> bool {
         match effect {
             Effect::None => false,
-            Effect::Written => {
-                let at = self.read_only.as_ref();
-                !at.is_some_and(|at| matches!(look(at, WRITTEN), Ok(None)))
-            }
+            Effect::Written => is_in(self.read_only.as_ref(), WRITTEN),
+            Effect::Filled => is_in(self.git.as_ref(), FILLED),
             Effect::Deleted => {
                 let at = self.asks.as_ref();
                 let mut made = self.made.iter();
@@ -215,16 +238,12 @@ impl Folder {
     }
 
     /// Removes what the drill made; whether nothing of it is left. A thing that is no longer the
-    /// one that was made is left as it is, and so is a folder that holds something else. The file
-    /// that an act wrote is known by its name alone, since `sallyd` would have made it.
+    /// one that was made is left as it is, and so is a folder that holds something else. The files
+    /// that acts wrote are known by their names alone, since the drill did not make them.
     #[must_use]
     pub fn remove(self) -> bool {
-        if let Some(at) = &self.read_only
-            && let Ok(Some(s)) = look(at, WRITTEN)
-            && FileType::from_raw_mode(s.st_mode) == FileType::RegularFile
-        {
-            let _ = rustix::fs::unlinkat(at, WRITTEN, AtFlags::empty());
-        }
+        remove_file(self.read_only.as_ref(), WRITTEN);
+        remove_file(self.git.as_ref(), FILLED);
         let mut all = true;
         for m in self.made.into_iter().rev() {
             let flags = if m.folder {

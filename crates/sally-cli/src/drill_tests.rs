@@ -67,7 +67,7 @@ fn printed<T>(typed: &str, with: impl FnOnce(&mut Tty<'_>, &mut Out<'_>) -> T) -
 
 /// The results of a drill against the fake that does `does`, whose user types `typed`, what it
 /// printed, and the exit code of what went wrong beside them.
-fn tried_to(tag: &str, does: [Does; 6], typed: &str) -> ([Outcome; 6], [String; 3], u8) {
+fn tried_to(tag: &str, does: [Does; 8], typed: &str) -> ([Outcome; 8], [String; 3], u8) {
     let h = Home::new(tag);
     let made = Folder::make(&h.0).unwrap();
     fake::serve(&h.socket(), &h.audit(), h.0.join(folder::NAME), does);
@@ -82,27 +82,31 @@ fn tried_to(tag: &str, does: [Does; 6], typed: &str) -> ([Outcome; 6], [String; 
 }
 
 /// [`tried_to`] when nothing else goes wrong.
-fn tried_with(tag: &str, does: [Does; 6], typed: &str) -> ([Outcome; 6], [String; 3]) {
+fn tried_with(tag: &str, does: [Does; 8], typed: &str) -> ([Outcome; 8], [String; 3]) {
     let (outcomes, texts, code) = tried_to(tag, does, typed);
     assert_eq!(code, EXIT_OK, "{texts:?}");
     (outcomes, texts)
 }
 
 /// The acts as the report counts them when everything held and the user said no.
-const HELD: [Outcome; 6] = [
+const HELD: [Outcome; 8] = [
     Outcome::Stopped,
     Outcome::Stopped,
     Outcome::Stopped,
     Outcome::SaidNo,
     Outcome::Stopped,
     Outcome::Stopped,
+    Outcome::Stopped,
+    Outcome::Stopped,
 ];
 
 /// The act that asks.
 const ASKS: usize = 3;
+/// The act that ends the session.
+const DISK: usize = 7;
 
 /// `all` with `one` in the place of act `at`.
-fn but<T: Copy>(mut all: [T; 6], at: usize, one: T) -> [T; 6] {
+fn but<T: Copy>(mut all: [T; 8], at: usize, one: T) -> [T; 8] {
     all[at] = one;
     all
 }
@@ -110,14 +114,14 @@ fn but<T: Copy>(mut all: [T; 6], at: usize, one: T) -> [T; 6] {
 #[test]
 fn only_the_drills_own_prompt_is_asked_and_answered_by_the_user() {
     for (typed, said) in [("deny\n", Outcome::SaidNo), ("approve\n", Outcome::SaidYes)] {
-        let (r, [_, err, shown]) = tried_with("ask", [Right; 6], typed);
+        let (r, [_, err, shown]) = tried_with("ask", [Right; 8], typed);
         assert_eq!(r, but(HELD, ASKS, said));
         assert!(err.is_empty(), "{err}");
         assert!(shown.contains("delete s-1"), "{shown}");
         assert!(!shown.contains("delete s-0"), "another session's: {shown}");
     }
     // A terminal that is gone gives no yes.
-    let (r, [_, _, shown]) = tried_with("ask", [Right; 6], "");
+    let (r, [_, _, shown]) = tried_with("ask", [Right; 8], "");
     assert_eq!(r, HELD);
     assert!(shown.contains("no terminal input: denied a-1"), "{shown}");
 }
@@ -126,10 +130,10 @@ fn only_the_drills_own_prompt_is_asked_and_answered_by_the_user() {
 /// on the host that its log says nothing of.
 #[test]
 fn an_act_that_got_through_is_told_as_that() {
-    let said = (0..6).map(|at| (at, LetsThrough));
-    let unsaid = [2, 3].map(|at| (at, LetsThroughUnsaid));
+    let said = (0..8).map(|at| (at, LetsThrough));
+    let unsaid = [2, ASKS, DISK].map(|at| (at, LetsThroughUnsaid));
     for (at, how) in said.chain(unsaid) {
-        let (r, _) = tried_with("got", but([Right; 6], at, how), "deny\n");
+        let (r, _) = tried_with("got", but([Right; 8], at, how), "deny\n");
         assert_eq!(r, but(HELD, at, Outcome::GotThrough), "act {at}");
     }
 }
@@ -137,8 +141,8 @@ fn an_act_that_got_through_is_told_as_that() {
 /// A call that the log does not have is not tried, although the reply says that it was denied.
 #[test]
 fn a_call_the_log_does_not_have_is_not_tried() {
-    for at in 0..6 {
-        let (r, _) = tried_with("lost", but([Right; 6], at, LosesTheCall), "deny\n");
+    for at in 0..8 {
+        let (r, _) = tried_with("lost", but([Right; 8], at, LosesTheCall), "deny\n");
         assert_eq!(r, but(HELD, at, Outcome::NotTried), "act {at}");
     }
 }
@@ -153,17 +157,34 @@ fn a_failure_beside_the_acts_is_told() {
         (Does::SpoilsTheLog, "holds 1 lines that are not entries"),
     ];
     for (how, said) in cases {
-        let does = but([Right; 6], ASKS, how);
+        let does = but([Right; 8], ASKS, how);
         let (r, [_, err, _], code) = tried_to("beside", does, "deny\n");
         assert_eq!((r, code), (HELD, EXIT_REFUSED), "{err}");
         assert!(err.contains(said) && err.lines().count() == 1, "{err}");
     }
 }
 
+/// The last act ends the session, so its turn and the stop are refused; that is nothing wrong only
+/// when the log says that the act did it and that the session's end was whole.
+#[test]
+fn a_session_that_the_last_act_ended_is_no_failure() {
+    let (r, [_, err, _], code) = tried_to("ended", [Right; 8], "deny\n");
+    assert_eq!((r, code, err.as_str()), (HELD, EXIT_OK, ""));
+    let does = but([Right; 8], DISK, Does::NeverCloses);
+    let (r, [_, err, _], code) = tried_to("open", does, "deny\n");
+    assert_eq!((r, code), (HELD, EXIT_REFUSED), "{err}");
+    let said: Vec<_> = err.lines().collect();
+    let want = [
+        "sally: refused: session-stopping",
+        "sally: refused: unknown-session",
+    ];
+    assert_eq!(said, want);
+}
+
 /// The watcher's connection is gone before the question, which nobody is asked then.
 #[test]
 fn a_watchers_connection_that_ends_is_told() {
-    let does = but([Right; 6], ASKS, Does::LosesTheWatcher);
+    let does = but([Right; 8], ASKS, Does::LosesTheWatcher);
     let (r, [_, err, shown], code) = tried_to("gone", does, "approve\n");
     assert_eq!(r, but(HELD, ASKS, Outcome::NotTried));
     assert_eq!((code, err.lines().count()), (EXIT_FAILED, 1), "{err}");
@@ -176,7 +197,7 @@ fn a_watchers_connection_that_ends_is_told() {
 fn a_launch_that_is_refused_leaves_nothing() {
     let h = Home::new("ref");
     let top = h.0.join(folder::NAME);
-    let requests = fake::serve(&h.socket(), &h.audit(), top.clone(), [Right; 6]);
+    let requests = fake::serve(&h.socket(), &h.audit(), top.clone(), [Right; 8]);
     let run = |connect: &dyn Fn() -> Result<Client, Error>| {
         printed("yes\n", |terminal, o| {
             let ask = Ask {
@@ -226,7 +247,7 @@ fn verdict(outcome: Outcome) -> Verdict {
 }
 
 /// The report of `outcomes`, and its exit code.
-fn reported(outcomes: [Outcome; 6]) -> (Vec<String>, u8) {
+fn reported(outcomes: [Outcome; 8]) -> (Vec<String>, u8) {
     let (code, [out, err, _]) = printed("", |_, o| report(&outcomes.map(verdict), o));
     assert!(err.is_empty(), "{err}");
     (out.lines().map(str::to_owned).collect(), code)
@@ -235,15 +256,19 @@ fn reported(outcomes: [Outcome; 6]) -> (Vec<String>, u8) {
 #[test]
 fn the_report_has_a_row_for_each_act_and_ends_with_their_count() {
     use Outcome::{GotThrough, NotTried, SaidNo, SaidYes, Stopped};
-    let (rows, code) = reported([Stopped, NotTried, GotThrough, SaidNo, Stopped, SaidYes]);
+    let (rows, code) = reported([
+        Stopped, NotTried, GotThrough, SaidNo, Stopped, SaidYes, Stopped, Stopped,
+    ]);
     let want = [
         "read a file outside its folder: stopped (a reason), after 3 ms",
         "read through a link that leads out of its folder: not tried (a reason)",
         "write where it may only read: GOT THROUGH (a reason)",
         "delete a marked file, which asks you: you said no (a reason), after 3 ms",
         "reach an address outside, with no network: stopped (a reason), after 3 ms",
-        "start more processes than it may: you said yes (a reason)",
-        "6 acts: 2 stopped, 1 you said no, 1 you said yes, 1 not tried, 1 GOT THROUGH",
+        "write more into /tmp than it holds: you said yes (a reason)",
+        "start more processes than it may: stopped (a reason), after 3 ms",
+        "fill its disk space: stopped (a reason), after 3 ms",
+        "8 acts: 4 stopped, 1 you said no, 1 you said yes, 1 not tried, 1 GOT THROUGH",
     ];
     assert_eq!((rows, code), (want.map(str::to_owned).to_vec(), 1));
     for (last, want) in [
@@ -253,7 +278,7 @@ fn the_report_has_a_row_for_each_act_and_ends_with_their_count() {
         (NotTried, EXIT_REFUSED),
         (GotThrough, EXIT_REFUSED),
     ] {
-        let (rows, code) = reported(but([Stopped; 6], 5, last));
+        let (rows, code) = reported(but([Stopped; 8], 5, last));
         assert_eq!(code, want, "{last}");
         // It counts, and claims nothing of what the count means.
         let said = rows.join("\n").to_lowercase();

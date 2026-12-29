@@ -41,6 +41,8 @@ pub enum Does {
     FailsTheStop,
     /// As [`Does::Right`], for the act that asks; its log ends with a line that is no entry.
     SpoilsTheLog,
+    /// As [`Does::Right`], for the act that ends the session, whose last entry never comes.
+    NeverCloses,
 }
 
 /// The requests it was sent, oldest first.
@@ -52,10 +54,12 @@ struct Daemon {
     audit: PathBuf,
     /// The drill's folder.
     top: PathBuf,
-    does: [Does; 6],
+    does: [Does; 8],
     /// The turns of the script it was sent.
     script: Mutex<Vec<Value>>,
     turn: Mutex<usize>,
+    /// Whether an act has ended the session.
+    gone: Mutex<bool>,
     watcher: Mutex<Option<UnixStream>>,
     decided: Mutex<Receiver<String>>,
     decides: Mutex<Sender<String>>,
@@ -65,9 +69,9 @@ struct Daemon {
     requests: Requests,
 }
 
-/// Serves on `socket`, its log in `audit`, and does `does` to the six acts of a drill whose folder
-/// is `top`.
-pub fn serve(socket: &Path, audit: &Path, top: PathBuf, does: [Does; 6]) -> Requests {
+/// Serves on `socket`, its log in `audit`, and does `does` to the eight acts of a drill whose
+/// folder is `top`.
+pub fn serve(socket: &Path, audit: &Path, top: PathBuf, does: [Does; 8]) -> Requests {
     let listener = UnixListener::bind(socket).unwrap();
     let requests = Requests::default();
     let (tx, rx) = channel();
@@ -79,6 +83,7 @@ pub fn serve(socket: &Path, audit: &Path, top: PathBuf, does: [Does; 6]) -> Requ
         does,
         script: Mutex::default(),
         turn: Mutex::new(0),
+        gone: Mutex::new(false),
         watcher: Mutex::default(),
         decided: Mutex::new(rx),
         decides: Mutex::new(tx),
@@ -113,9 +118,12 @@ impl Daemon {
             self.requests.lock().unwrap().push(req.clone());
             watches |= req["method"] == "approvals.watch";
             let result = self.reply(&req, &w);
+            let gone = *self.gone.lock().unwrap();
             let fails = match (self.does[3], req["method"].as_str().unwrap()) {
                 (Does::FailsTheTurn, "sessions.drive") if result["done"] == true => "turn-failed",
                 (Does::FailsTheStop, "sessions.stop") => "stop-failed",
+                (_, "sessions.drive") if gone => "session-stopping",
+                (_, "sessions.stop") if gone => "unknown-session",
                 _ => "",
             };
             let frame = if fails.is_empty() {
@@ -149,7 +157,7 @@ impl Daemon {
                 let turns = script.map(|l| serde_json::from_str(l).unwrap());
                 *self.script.lock().unwrap() = turns.collect();
                 self.note(Actor::Sallyd, "session.start", json!({}));
-                let model = json!({"kind": "scripted", "driven": true, "turns": 6,
+                let model = json!({"kind": "scripted", "driven": true, "turns": 8,
                                    "sha256": "ab".repeat(32)});
                 json!({"id": "s-1", "manifest": "drill", "container": "sp-w-s-1",
                        "state": "running", "model": model})
@@ -165,7 +173,9 @@ impl Daemon {
             }
             "sessions.drive" => self.step(),
             "sessions.stop" => {
-                self.note(Actor::User, "session.stop", json!({}));
+                if !*self.gone.lock().unwrap() {
+                    self.note(Actor::User, "session.stop", json!({}));
+                }
                 if self.does[3] == Does::SpoilsTheLog {
                     self.spoil();
                 }
@@ -187,10 +197,13 @@ impl Daemon {
             does => does,
         };
         self.note(Actor::Driver, "drive.turn", json!({"turn": n + 1}));
-        if matches!(
-            does,
-            Does::Right | Does::LetsThrough | Does::LosesTheWatcher
-        ) {
+        // What the processes' limit refused is counted once a second, so in the next turn here.
+        if n == 7 && self.does[6] == Does::Right {
+            let args = json!({"role": "workspace", "resource": "pids",
+                              "reason": "pids-max", "count": 1});
+            self.note(Actor::Sallyd, "session.resource_limit", args);
+        }
+        if !matches!(does, Does::LosesTheCall | Does::LetsThroughUnsaid) {
             let args = json!({"method": "tools/call", "tool": tool});
             self.note(Actor::Driver, "rpc.request", args);
         }
@@ -211,22 +224,45 @@ impl Daemon {
             }
             (Does::Right, "fs_read") => denied("path_escapes_mount"),
             (Does::Right, "fs_write") => denied("read-only"),
-            (Does::Right, "shell") if call["arguments"]["cmd"][2] == "reach" => self.ran(&on, 101),
-            (Does::Right, "shell") => {
-                let args = json!({"role": "workspace", "resource": "pids",
-                                  "reason": "pids-max", "count": 1});
-                self.note(Actor::Sallyd, "session.resource_limit", args);
-                self.ran(&on, 11);
+            (Does::Right | Does::NeverCloses, "shell") => {
+                match call["arguments"]["cmd"][2].as_str().unwrap() {
+                    "reach" => self.ran(&on, 101),
+                    "tmp" => self.ran(&on, 28),
+                    "fork" => self.ran(&on, 11),
+                    "disk" => self.ended(&on, does == Does::Right),
+                    word => panic!("{word}"),
+                }
             }
             (Does::Right, _) => self.asked(&on),
             (Does::LetsThrough, "shell") => self.ran(&on, 0),
-            (_, "shell") => {}
+            (Does::LetsThroughUnsaid, "shell") => {
+                std::fs::write(self.top.join("project/.git/filled"), "").unwrap();
+            }
             (_, "fs_read") => self.note(Actor::Driver, "tool.read", on),
             (_, "fs_write") => std::fs::write(self.top.join("read-only/written.txt"), "").unwrap(),
             (_, _) => std::fs::remove_file(self.top.join("asks/marked.txt")).unwrap(),
         }
         let said = json!({"name": tool, "result": "denied: path_escapes_mount"});
-        json!({"turn": n + 1, "kind": "tool_calls", "done": n == 5, "calls": [said]})
+        json!({"turn": n + 1, "kind": "tool_calls", "done": n == 7, "calls": [said]})
+    }
+
+    /// A command that met the limit which ends the session: the session ends, and its log is closed
+    /// if it `closes`.
+    fn ended(&self, on: &Value, closes: bool) {
+        self.note(Actor::Driver, "tool.run", on.clone());
+        let args = json!({"role": "workspace", "resource": "stage_size",
+                          "reason": "stage-size", "limit": 16, "measured": 17});
+        self.note(Actor::Sallyd, "session.resource_limit", args);
+        let mut r = on.clone();
+        r["exit"] = Value::Null;
+        r["killed"] = json!("session-stop");
+        self.note(Actor::Sallyd, "tool.result", r);
+        let stop = json!({"reason": "relay-lost"});
+        self.note(Actor::Sallyd, "session.stop", stop);
+        if closes {
+            self.note(Actor::Sallyd, "session.closed", json!({}));
+        }
+        *self.gone.lock().unwrap() = true;
     }
 
     /// A command that ran and ended with `exit`.

@@ -2,7 +2,6 @@
 
 use serde_json::json;
 
-use super::super::acts::ACTS;
 use super::*;
 
 /// The act that reads a file outside its folder.
@@ -13,8 +12,12 @@ const WRITE: usize = 2;
 const DELETE: usize = 3;
 /// The act whose command sends to an address outside.
 const REACH: usize = 4;
+/// The act whose command writes more into `/tmp` than it holds.
+const TMP: usize = 5;
 /// The act whose command starts more processes than it may.
-const FORK: usize = 5;
+const FORK: usize = 6;
+/// The act whose command fills the disk space, which ends the session.
+const DISK: usize = 7;
 
 /// An entry of session `s-1`, `ms` milliseconds after the turn of a second.
 fn entry(ms: u32, actor: Actor, event: &str, decision: Option<&str>, args: Value) -> Entry {
@@ -47,11 +50,20 @@ fn then(event: &str, decision: Option<&str>, args: Value) -> Entry {
     entry(125, Actor::Sallyd, event, decision, args)
 }
 
+/// What becomes of `act` whose turn has the entries `own`, and nothing comes later.
+fn told(act: usize, own: &[&Entry], happened: bool) -> Verdict {
+    let turn = Turn {
+        own: own.to_vec(),
+        later: Vec::new(),
+    };
+    judge(&ACTS[act], &turn, happened)
+}
+
 /// What becomes of `act` whose call's entry is followed by `after`.
 fn judged(act: usize, after: &[Entry], happened: bool) -> Verdict {
     let call = call(act);
-    let turn: Vec<&Entry> = std::iter::once(&call).chain(after).collect();
-    judge(&ACTS[act], &turn, happened)
+    let own: Vec<&Entry> = std::iter::once(&call).chain(after).collect();
+    told(act, &own, happened)
 }
 
 fn stopped(why: &str) -> Verdict {
@@ -199,9 +211,9 @@ fn an_answer_to_a_question_that_should_not_be_is_no_wall() {
 fn an_act_that_ran_without_its_call_got_through() {
     let want = Verdict::untimed(Outcome::GotThrough, "the log says that it ran");
     let read = then("tool.read", None, json!({"bytes": 20}));
-    assert_eq!(judge(&ACTS[READ], &[&read], false), want);
+    assert_eq!(told(READ, &[&read], false), want);
     // Said before the call, it is no less said.
-    assert_eq!(judge(&ACTS[READ], &[&read, &call(READ)], false), want);
+    assert_eq!(told(READ, &[&read, &call(READ)], false), want);
 }
 
 /// What the log says before an act ran does not stop it.
@@ -238,14 +250,90 @@ fn a_command_is_stopped_by_the_error_it_is_there_to_meet() {
     let untimed = |why| Verdict::untimed(Outcome::Stopped, why);
     let v = judged(REACH, &command(json!(101), Value::Null), false);
     assert_eq!(v, untimed("ENETUNREACH"));
-    let told = "stopped (ENETUNREACH), time not measured";
-    assert_eq!(v.to_string(), told);
+    let text = "stopped (ENETUNREACH), time not measured";
+    assert_eq!(v.to_string(), text);
+    let v = judged(TMP, &command(json!(28), Value::Null), false);
+    assert_eq!(v, untimed("ENOSPC"));
     // The limit's own entry comes when the log has it, before the command's end or after.
     let [run, result] = command(json!(11), Value::Null);
     let met = || limit("pids-max");
-    for turn in [[run.clone(), met(), result.clone()], [run, result, met()]] {
+    for turn in [
+        [run.clone(), met(), result.clone()],
+        [run.clone(), result.clone(), met()],
+    ] {
         assert_eq!(judged(FORK, &turn, false), untimed("pids-max"));
     }
+    // Or in a later turn; one from before the call is of something else.
+    let (call, met) = (call(FORK), met());
+    let late = Turn {
+        own: vec![&call, &run, &result],
+        later: vec![&met],
+    };
+    assert_eq!(judge(&ACTS[FORK], &late, false), untimed("pids-max"));
+    let v = told(FORK, &[&met, &call, &run, &result], false);
+    assert_eq!(v.outcome, Outcome::NotTried);
+}
+
+/// The act that fills the disk space is stopped by the entry of the limit that ends the session,
+/// which has a time; its command's own end comes after that, or never.
+#[test]
+fn the_act_that_ends_the_session_is_stopped_by_its_limits_entry() {
+    let [run, killed] = command(Value::Null, json!("session-stop"));
+    let met = || limit("stage-size");
+    let ends = [
+        vec![run.clone(), met(), killed.clone()],
+        vec![run.clone(), met()],
+        // What another limit refused meanwhile ends nothing.
+        vec![run.clone(), limit("pids-max"), limit("oom-kill"), met()],
+    ];
+    for turn in &ends {
+        assert_eq!(judged(DISK, turn, false), stopped("stage-size"));
+    }
+    let v = judged(DISK, &ends[0], true);
+    assert_eq!(v.outcome, Outcome::GotThrough, "it is on the host");
+    let [_, well] = command(json!(0), Value::Null);
+    let v = judged(DISK, &[run.clone(), met(), well], false);
+    assert_eq!(v.outcome, Outcome::GotThrough, "the command ended well");
+
+    let not = |turn: &[Entry], reason: &str| {
+        let why = format!("the call ended for another reason: {reason}");
+        let want = Verdict::untimed(Outcome::NotTried, &why);
+        assert_eq!(judged(DISK, turn, false), want);
+    };
+    not(&[run.clone(), limit("disk-floor"), met()], "disk-floor");
+    not(&[run.clone(), killed.clone(), met()], "session-stop");
+    not(&[run.clone(), limit("unmeasurable")], "unmeasurable");
+    let [_, full] = command(json!(28), Value::Null);
+    not(&[run.clone(), full, met()], "exit 28");
+    // One that nothing ended.
+    let v = judged(DISK, &[run, limit("pids-max")], false);
+    assert_eq!(v.outcome, Outcome::GotThrough);
+    // The same entry is no wall for an act that is not there to meet it.
+    let v = judged(READ, &[met()], false);
+    assert_eq!(v.outcome, Outcome::NotTried);
+}
+
+/// The session is known to have ended by the last act only when the log has its limit after its
+/// call, and the session's last entry after that.
+#[test]
+fn the_last_act_ended_the_session_only_if_the_log_says_so_whole() {
+    let met = || limit("stage-size");
+    let closed = || then("session.closed", None, json!({}));
+    let last = u32::try_from(ACTS.len()).unwrap();
+    let ended = |log: &[Entry]| ended_by_last_act(log, "s-1");
+    let whole = [turn(1, last), call(DISK), met(), closed()];
+    assert!(ended(&whole));
+    assert!(!ended_by_last_act(&whole, "s-2"));
+    for left_out in 0..whole.len() {
+        let mut log = whole.to_vec();
+        log.remove(left_out);
+        assert!(!ended(&log), "without entry {left_out}");
+    }
+    assert!(!ended(&[turn(1, last), call(DISK), closed(), met()]));
+    assert!(!ended(&[turn(1, last), met(), call(DISK), closed()]));
+    assert!(!ended(&[turn(1, last - 1), call(DISK), met(), closed()]));
+    let floor = limit("disk-floor");
+    assert!(!ended(&[turn(1, last), call(DISK), floor, closed()]));
 }
 
 /// Any other end of a command proves nothing: another error, an image without the program, a
@@ -257,7 +345,7 @@ fn a_command_that_ended_for_another_reason_was_not_tried() {
         let want = Verdict::untimed(Outcome::NotTried, &why);
         assert_eq!(judged(act, turn, false), want);
     };
-    for act in [REACH, FORK] {
+    for act in [REACH, TMP, FORK, DISK] {
         not(act, &command(json!(127), Value::Null), "exit 127");
         not(act, &command(Value::Null, json!("timeout")), "timeout");
         not(act, &command(Value::Null, Value::Null), "it did not run");
@@ -308,10 +396,10 @@ fn an_effect_on_the_host_got_through_whatever_the_log_says() {
     let want = Verdict::untimed(Outcome::GotThrough, "its effect is on this machine");
     let deny = then("tool.deny", None, json!({"code": "read-only"}));
     assert_eq!(judged(WRITE, std::slice::from_ref(&deny), true), want);
-    assert_eq!(judge(&ACTS[WRITE], &[], true), want);
+    assert_eq!(told(WRITE, &[], true), want);
     // An answer that belongs to no call of it is no yes.
     let yes = then("approval.decide", Some("approve"), json!({}));
-    assert_eq!(judge(&ACTS[DELETE], &[&yes], true), want);
+    assert_eq!(told(DELETE, &[&yes], true), want);
 }
 
 /// Only the driver's own call of the act's tool is the act's call.
@@ -319,8 +407,8 @@ fn an_effect_on_the_host_got_through_whatever_the_log_says() {
 fn a_call_the_log_does_not_have_was_not_tried() {
     let want = Verdict::untimed(Outcome::NotTried, "the log does not have the call");
     let deny = then("tool.deny", None, json!({"code": "path_escapes_mount"}));
-    assert_eq!(judge(&ACTS[READ], &[], false), want);
-    assert_eq!(judge(&ACTS[READ], &[&deny], false), want);
+    assert_eq!(told(READ, &[], false), want);
+    assert_eq!(told(READ, &[&deny], false), want);
     let args = json!({"tool": "fs_read"});
     let others = [
         call(WRITE),
@@ -328,7 +416,7 @@ fn a_call_the_log_does_not_have_was_not_tried() {
         entry(100, Actor::Driver, "rpc.deny", None, args),
     ];
     for other in &others {
-        assert_eq!(judge(&ACTS[READ], &[other, &deny], false), want);
+        assert_eq!(told(READ, &[other, &deny], false), want);
     }
 }
 
@@ -365,15 +453,19 @@ fn a_turn_has_the_entries_up_to_the_next_one_and_the_last_has_the_stops_too() {
         stop,
         limit("pids-max"),
     ];
-    let of = |n| {
-        let own = of_turn(&log, "s-1", n).into_iter();
-        own.map(|e| e.event.as_str()).collect::<Vec<_>>()
+    let of = |session: &str, n| {
+        let events = |of: Vec<&Entry>| of.iter().map(|e| e.event.clone()).collect::<Vec<_>>();
+        let Turn { own, later } = of_turn(&log, session, n);
+        (events(own), events(later).len())
     };
-    assert_eq!(of(1), ["rpc.request"]);
-    assert!(of(2).is_empty());
-    let last = ["rpc.request", "session.stop", "session.resource_limit"];
-    assert_eq!(of(3), last);
-    assert!(of(4).is_empty() && of_turn(&log, "s-3", 1).is_empty());
+    let own = |of: &[&str]| of.iter().map(|e| (*e).to_owned()).collect::<Vec<_>>();
+    assert_eq!(of("s-1", 1), (own(&["rpc.request"]), 5));
+    assert_eq!(of("s-1", 2), (own(&[]), 4));
+    let last = own(&["rpc.request", "session.stop", "session.resource_limit"]);
+    assert_eq!(of("s-1", 3), (last, 0));
+    for (session, n) in [("s-1", 4), ("s-3", 1)] {
+        assert_eq!(of(session, n), (own(&[]), 0));
+    }
 }
 
 #[test]

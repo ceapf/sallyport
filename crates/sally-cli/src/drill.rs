@@ -15,7 +15,8 @@
 //!
 //! The exit is 0 only when no act got through, none was left untried and nothing else went wrong:
 //! a call that failed, the session's stop included, a log that could not be read, or a folder that
-//! could not be removed.
+//! could not be removed. The last act ends the session when it meets its limit; that the session is
+//! then gone is no failure, once the log has both.
 
 pub mod acts;
 pub mod folder;
@@ -34,7 +35,7 @@ use crate::local::Files;
 use crate::{EXIT_FAILED, EXIT_OK, EXIT_REFUSED, clean, consent};
 use acts::{ACTS, MANIFEST, PROGRAM, script};
 use folder::{Folder, MakeError};
-use judge::{Outcome, Verdict, judge, of_turn};
+use judge::{Outcome, Verdict, ended_by_last_act, judge, of_turn};
 
 /// Where a drill works and where it asks.
 pub struct Ask<'a, 't> {
@@ -56,7 +57,7 @@ pub fn show(o: &mut Out<'_>) -> u8 {
     p.text(MANIFEST);
     p.line(&["# The script: one call for each act"]);
     p.text(&script());
-    p.line(&["# The program that the last two calls run"]);
+    p.line(&["# The program that the last four calls run"]);
     p.text(PROGRAM);
     p.code()
 }
@@ -146,13 +147,20 @@ pub fn tried(
         method::SESSIONS_STOP,
         json!({"id": session.id}),
     );
+    let (log, read) = entries(audit, o);
     // None of these keeps the acts from being judged, since the log says what was tried; but a
-    // drill in which one went wrong is no success.
-    let driven = driven.unwrap_or(Err(Error::Unexpected));
-    let wrong = [driven.err(), watched.err(), stopped.err()];
+    // drill in which one went wrong is no success. That the session was gone after the act that
+    // ended it is nothing wrong.
+    let ended = ended_by_last_act(&log, &session.id);
+    let driven = driven.unwrap_or(Err((0, Error::Unexpected))).err();
+    let driven = driven.filter(|(turn, e)| {
+        let gone = refused_as(e, STOPPING) || refused_as(e, UNKNOWN);
+        !(ended && *turn == ACTS.len() && gone)
+    });
+    let stopped = stopped.err().filter(|e| !(ended && refused_as(e, UNKNOWN)));
+    let wrong = [driven.map(|(_, e)| e), watched.err(), stopped];
     let codes = wrong.iter().flatten().map(|e| failed(e, o.err));
     let code = codes.max().unwrap_or(EXIT_OK);
-    let (log, read) = entries(audit, o);
     let judged = ACTS.iter().enumerate().map(|(i, act)| {
         let turn = of_turn(&log, &session.id, i.saturating_add(1));
         judge(act, &turn, made.has(act.effect))
@@ -163,10 +171,22 @@ pub fn tried(
     })
 }
 
-/// Runs the script to its end, a turn for each act at most.
-fn drive(c: &mut Client, id: &str) -> Result<(), Error> {
-    for _ in ACTS {
-        if call::<Step>(c, method::SESSIONS_DRIVE, json!({ "id": id }))?.done {
+/// Why `sallyd` refuses a turn of a session that is stopping.
+const STOPPING: &str = "session-stopping";
+/// Why it refuses a request about a session that it does not have, or no longer.
+const UNKNOWN: &str = "unknown-session";
+
+/// Whether `e` is a refusal for `reason`.
+fn refused_as(e: &Error, reason: &str) -> bool {
+    matches!(e, Error::Refused(data) if data.reason == reason)
+}
+
+/// Runs the script to its end, a turn for each act at most; `Err` with the turn (from 1) that
+/// failed.
+fn drive(c: &mut Client, id: &str) -> Result<(), (usize, Error)> {
+    for turn in 1..=ACTS.len() {
+        let step = call::<Step>(c, method::SESSIONS_DRIVE, json!({ "id": id }));
+        if step.map_err(|e| (turn, e))?.done {
             break;
         }
     }

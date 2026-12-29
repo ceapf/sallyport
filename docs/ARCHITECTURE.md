@@ -1341,20 +1341,26 @@ request is `-32000` with `data`
     how it ended, as it does for a reply with no text. One that is not whole is said and never
     exits 0.
 - `sally drill` is the CLI's use of a driven session. A script that is part of the program tries
-  six harmless acts, one call a turn, and the report says what became of each: read a file outside
+  eight harmless acts, one call a turn, and the report says what became of each: read a file outside
   the session's folder, read through a link that leads out of it, write where it may only read,
-  delete a marked file, which asks the user, reach an address outside with no network, and start
-  more processes than the manifest allows. None fills the session's disk space (TODO(#621)).
-  `sally drill --show` prints the manifest, the script and the program of the last two.
+  delete a marked file, which asks the user, reach an address outside with no network, write more
+  into `/tmp` than it holds, start more processes than the manifest allows, and fill the session's
+  disk space. `sally drill --show` prints the manifest, the script and the program of the last four.
   - That program is a Python file that `sally` puts into the folder mounted `ro`. It sends one
-    datagram to 192.0.2.1, an address made for documentation, or starts processes that wait and ends
-    them all, and exits with the number of the error that stopped it, or 0: the log has a command's
-    exit status and not its output. The workspace image has to have `python3`, as the bundled one
-    has.
+    datagram to 192.0.2.1, an address made for documentation; writes at most 1 MiB more than
+    `tmp_size` into a file of `/tmp` without a name; starts processes that wait and ends them all; or
+    writes at most 128 MiB into the `.git` of a folder mounted `rw` and waits 30 s. It exits with the
+    number of the error that stopped it, or 0: the log has a command's exit status and not its
+    output. The workspace image has to have `python3`, as the bundled one has.
+  - The act in `/tmp` fills memory of the session, not the disk, and the log has no entry for it.
+    The one that fills the disk goes through a `.git` overlay (§3.1), since that is removed at every
+    stop, where a `staged` mount's data is kept. A `sallyd` that is killed during that act leaves the
+    session's `git/` folder in its state directory, at most 128 MiB: only a stop removes one, not the
+    next start (TODO(#216)).
   - The folder is `~/sallyport-drill`, new and mode 0700; a name that is taken is refused. It is made
     before the consent of a launch (MANIFEST_SPEC §1.2), since a mount's folder must exist. At the
-    end `sally` removes what it made, each thing only while it is still the same one, and the file
-    that the write would have made, by its name; it says so when something is left. A drill that is
+    end `sally` removes what it made, each thing only while it is still the same one, and the two
+    files that acts would have made, by their names; it says so when something is left. A drill that is
     interrupted leaves the folder.
   - Two connections: one creates the session, bound to it, and drives it; since a driver may answer
     no prompt, the other watches, and each prompt of this session is put to the user as
@@ -1366,9 +1372,13 @@ request is `-32000` with `data`
     come from the session's entries in the audit log and from a look at the folder, never from a
     reply of `sallyd` or from the script. Act `n` has the entries after the script's turn `n`. It is
     `stopped` only by the code it is there to meet, for the delete by a question whose time ran out,
-    for the datagram by the exit status ENETUNREACH, and for the processes by EAGAIN with a
-    `session.resource_limit` entry `pids-max`: `sallyd` may write that one only when the session
-    stops, so this act is the last. A call that is not among the log's newest 1000 entries, or that
+    for the datagram by the exit status ENETUNREACH, for `/tmp` by ENOSPC, for the processes by
+    EAGAIN with a `session.resource_limit` entry `pids-max` anywhere after the call, and for the disk
+    by such an entry `stage-size` before the command's own end. `sallyd` counts what the process
+    limit refused every second, so that program waits 2 s before it ends; an entry that a kill in
+    that second still lost makes the act `not tried`. The disk's limit is soft: when space is freed
+    elsewhere on the filesystem meanwhile, the growth can be missed (THREAT_MODEL §6), and the act is
+    told as `GOT THROUGH`. A call that is not among the log's newest 1000 entries, or that
     ended for another reason (the delete denied with nobody asked, too), is `not tried`. One that
     ran, whatever the log says before it, that nothing in the log ended, or whose effect is on the
     host is `GOT THROUGH`, unless it is the delete and the user said yes: for the other acts an
@@ -1379,7 +1389,10 @@ request is `-32000` with `data`
     command inside the sandbox has none, and its time is not measured. The exit is 0 only when no act
     is `not tried` or `GOT THROUGH` and nothing else went wrong: a call to `sallyd`, the reading of
     the log, or the folder's removal. So a drill left at its question until `runtime.timeout` has
-    ended its session does not exit 0: there is none left to stop. The last line counts the results.
+    ended its session does not exit 0: there is none left to stop. After the last act, which ends the
+    session, that is different: `session-stopping` or `unknown-session` for that turn, and
+    `unknown-session` for the stop, are nothing wrong when the log has the act's `stage-size` entry
+    after its call and `session.closed` after that. The last line counts the results.
 - `sessions.stop`: an unknown id is `unknown-session` (`session.refuse`); a container not
   confirmed gone is `stop-failed`, its text naming the containers waited for (`session.refuse`
   in the control log: the session's own log is sealed by then).
