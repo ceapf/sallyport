@@ -186,6 +186,8 @@ if: github.event_name != 'pull_request'
 run: make nextest shim-check
 EOF
 )" ] || bad "ci.yml: rust's tests on a pull request and on a push are not the two expected steps"
+# With `-n` in make's own variable every target above would end with success and run nothing.
+! grep -qF MAKEFLAGS "$ci" || bad "ci.yml: MAKEFLAGS changes what make does"
 
 # The Makefile's targets call the script, and each list and run has the filter it should.
 # makes <target> <part of a line>: `make -n` of that target has it.

@@ -29,8 +29,8 @@ test-threads = 4
 # which takes a CI runner 7 to 17 s, up to more than twice the slow period. The other profiles run
 # them (`make nextest`, `make redteam`; in CI the `redteam-part` jobs, and the `rust` job on a push to
 # `main`), and so does the `coverage` job, which does not use nextest. Leaving them out hides
-# nothing: a mutant that only they would catch is reported as missed. Named in full, never by a pattern; `sally-core/tests/mutants_config.rs` holds
-# the four names, and that they are live tests.
+# nothing: a mutant that only they would catch is reported as missed. Named in full, never by a
+# pattern; `sally-core/tests/mutants_config.rs` holds the four names, and that they are live tests.
 default-filter = '''
 not (
   test(=egress::server::intercept::tests::flood::rt_net_15_a_thousand_requests_without_an_end_do_not_hold_the_daemon)
