@@ -463,6 +463,21 @@ impl Default for Approvals {
 pub struct Audit {
     /// Verbosity.
     pub level: AuditLevel,
+    /// Whether the session's conversation is recorded, beside the log and never in it.
+    pub record: AuditRecord,
+}
+
+/// What of a session is recorded, locked for the owner's key alone (`config.toml`,
+/// `[recording]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum AuditRecord {
+    /// Nothing.
+    #[default]
+    None,
+    /// Every chat with the session's model: the exact bytes sent to the engine, and its raw
+    /// answer. Refused beside `level: actions` and beside any `secrets` entry.
+    Conversation,
 }
 
 /// Audit verbosity. Levels control detail, never coverage (SI-4): every decision is recorded

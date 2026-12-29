@@ -36,9 +36,9 @@ pub use mountinfo::{MountInfoError, mount_fs_type};
 pub use parse::{MAX_MANIFEST_BYTES, parse, parse_bytes, to_yaml};
 pub use summary::{recap, summary};
 pub use types::{
-    ApiVersion, Approvals, ApproveGlobs, Audit, AuditLevel, BuiltinTool, FetchWrites, Filesystem,
-    Harness, HostRule, Inject, Kind, Manifest, McpApproval, McpServer, Model, Mount, MountMode,
-    Network, NetworkMode, Policy, Runtime, SecretGrant, ShellPolicy, Tools,
+    ApiVersion, Approvals, ApproveGlobs, Audit, AuditLevel, AuditRecord, BuiltinTool, FetchWrites,
+    Filesystem, Harness, HostRule, Inject, Kind, Manifest, McpApproval, McpServer, Model, Mount,
+    MountMode, Network, NetworkMode, Policy, Runtime, SecretGrant, ShellPolicy, Tools,
 };
 pub use units::{ByteSize, Cpus, Duration, GpuLayers};
 pub use validate::{

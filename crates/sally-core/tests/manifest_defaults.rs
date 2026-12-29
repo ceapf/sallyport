@@ -14,8 +14,8 @@
 mod common;
 
 use sally_core::manifest::{
-    Approvals, Audit, AuditLevel, FetchWrites, Filesystem, GpuLayers, Manifest, Model, Network,
-    NetworkMode, Policy, Runtime, ShellPolicy, Tools, parse,
+    Approvals, Audit, AuditLevel, AuditRecord, FetchWrites, Filesystem, GpuLayers, Manifest, Model,
+    Network, NetworkMode, Policy, Runtime, ShellPolicy, Tools, parse,
 };
 
 /// Asserts that every field `m` took from a default holds the spec's value.
@@ -110,8 +110,9 @@ fn assert_spec_defaults(m: Manifest) {
     assert_eq!(timeout.as_secs(), 300); // 5m
     assert_eq!(max_pending, 5);
 
-    let Audit { level } = audit;
+    let Audit { level, record } = audit;
     assert_eq!(level, AuditLevel::Full);
+    assert_eq!(record, AuditRecord::None);
 
     let Policy {
         signed_by,

@@ -199,6 +199,7 @@ pub fn validate(
     rest::check_tools(&manifest, &mut d);
     secrets::check_mcp(&manifest.tools.mcp, &mut d);
     rest::check_approvals_and_policy(&manifest, &mut d);
+    rest::check_record(&manifest, &mut d);
     let wildcard_live = wildcard_acknowledged(&manifest, &egress);
     let egress = match manifest.network.mode {
         super::types::NetworkMode::Proxy => egress,
