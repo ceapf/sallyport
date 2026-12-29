@@ -140,6 +140,61 @@ fn rt_cli_01_what_a_sandbox_prints_on_standard_error_is_marked_on_a_terminal() {
     }
 }
 
+/// `sally sandbox run` draws its output on marked rows, so a terminal that tells a width under 40 is
+/// refused, whichever of the two streams it is: before the manifest is read, with nothing asked and
+/// nothing sent, also when the launch is accepted by its value. Control: 40 columns start it, and
+/// so does a terminal that does not tell its width.
+#[test]
+fn a_command_on_a_narrow_terminal_is_not_started() {
+    const NARROW: &str = "sally: the terminal is narrower than 40 columns; not started\n";
+    let h = Home::new("narrow");
+    let path = h.write("m.yaml", MANIFEST);
+    let absent = h.join("absent.yaml");
+    let args = |m: &std::path::Path, accept: Option<&str>| {
+        let [_, mut args] = commands(m.to_str().unwrap());
+        if let Some(value) = accept {
+            let at = args.iter().position(|a| a == "--").unwrap();
+            args.splice(at..at, ["--accept-manifest", value].map(str::to_owned));
+        }
+        args
+    };
+    let f = daemon("narrow", "stdout");
+    let mut c = f.command(&["manifest", "summary", path.to_str().unwrap()]);
+    let o = h.apply(&mut c).stdin(Stdio::null()).output().unwrap();
+    let out = stdout(&o);
+    let value = out.trim_end().rsplit(' ').next().unwrap();
+
+    for (case, args) in [
+        ("accepted", args(&path, Some(value))),
+        ("asked", args(&path, None)),
+        ("no file", args(&absent, None)),
+    ] {
+        for columns in [1, 39] {
+            let (code, err, screen) =
+                OnTerminal::spawn(&f, &h, &args, "yes\n", Some(columns)).end_seen();
+            assert_eq!((code, err.as_str()), (Some(1), NARROW), "{case}, {columns}");
+            assert!(!screen.contains(QUESTION), "{case}, {columns}: {screen:?}");
+            for spawn in [OnTerminal::spawn_on_both, OnTerminal::spawn_on_err] {
+                let (code, _, screen) = spawn(&f, &h, &args, "", columns).end_seen();
+                assert_eq!(code, Some(1), "{case}, {columns}: {screen:?}");
+                // On standard error the line is on the screen, where the terminal ends it with CR
+                // LF.
+                assert_eq!(screen.replace('\r', ""), NARROW, "{case}, {columns}");
+            }
+        }
+    }
+    assert!(f.requests.lock().unwrap().is_empty(), "something was sent");
+
+    for columns in [40, 0] {
+        let (code, err, screen) =
+            OnTerminal::spawn(&f, &h, &args(&path, Some(value)), "", Some(columns)).end_seen();
+        assert_eq!(code, Some(0), "{columns}: {err}");
+        for row in ROWS {
+            assert!(screen.contains(row), "{columns}: {screen:?}");
+        }
+    }
+}
+
 /// Off a terminal the text is written as it came, each command accepted by its own value.
 #[test]
 fn what_a_sandbox_prints_elsewhere_is_written_as_it_came() {

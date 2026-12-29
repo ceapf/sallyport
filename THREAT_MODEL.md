@@ -601,7 +601,8 @@ G5 Get a denied action executed
 │                                                    anything else is shown wholly escaped, said so
 │                                                    on stderr, exit 1 → sally-cli `run_tests.rs`; on
 │                                                    a terminal each row of it is printed with a mark
-│                                                    that none of `sally`'s own lines has → sally-cli
+│                                                    that none of `sally`'s own lines has, and a
+│                                                    terminal under 40 columns is refused → sally-cli
 │                                                    `streams.rs`, `tests/marks.rs`; RESIDUAL: `\n` is
 │                                                    kept, so off a terminal the command can print
 │                                                    lines that look like `sally`'s own or a prompt,

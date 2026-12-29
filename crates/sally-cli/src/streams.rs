@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use crate::clean;
 use crate::client::Error;
 use crate::commands::Out;
-use crate::marked::{Rows, SizeOf};
+use crate::marked::{Rows, SizeOf, check_width};
 
 /// `sally`'s last line after a sandbox's output that failed the clean-check.
 pub(crate) const NOT_CLEAN: &str = "sally: some output was not clean; it is shown escaped";
@@ -27,6 +27,20 @@ pub struct Sizes<'s> {
     pub out: Option<SizeOf<'s>>,
     /// Standard error's.
     pub err: Option<SizeOf<'s>>,
+}
+
+impl Sizes<'_> {
+    /// Whether each stream that is a terminal holds marked rows; if one does not, says so on
+    /// `err`. A terminal that does not tell its width passes ([`check_width`]).
+    ///
+    /// # Errors
+    /// The exit code of a refusal.
+    pub fn check(&self, err: &mut dyn Write) -> Result<(), u8> {
+        for size in [self.out, self.err].into_iter().flatten() {
+            check_width(size(), err)?;
+        }
+        Ok(())
+    }
 }
 
 /// One of the two streams.

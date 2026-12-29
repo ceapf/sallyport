@@ -103,6 +103,15 @@ impl OnTerminal {
         Self::run(f, h, program, args, "", None)
     }
 
+    /// The binary with `args`, its stderr alone the terminal, `columns` wide; its stdout goes
+    /// nowhere, as in `sally … > file`.
+    #[allow(dead_code)] // Not every test binary that includes this module draws on one of them.
+    pub fn spawn_on_err(f: &Fake, h: &Home, args: &[String], ahead: &str, columns: u16) -> Self {
+        let bin = env!("CARGO_BIN_EXE_sally");
+        let run = ["sh", "-c", "exec \"$@\" 2>&1 >/dev/null", "sh", bin];
+        Self::run(f, h, &run, args, ahead, Some(columns))
+    }
+
     /// The binary with `args` and an empty stdin; the terminal is its controlling one all the same.
     #[allow(dead_code)] // Not every test binary that includes this module takes stdin away.
     pub fn spawn_without_stdin(f: &Fake, h: &Home, args: &[String], ahead: &str) -> Self {

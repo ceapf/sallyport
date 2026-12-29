@@ -1275,7 +1275,9 @@ request is `-32000` with `data`
     Anything prompt-like in that terminal is sandbox output: the exit status and `sally audit
     tail` are authoritative. On a terminal each row of the output is printed with `  | ` before
     it, broken before the terminal would break it, on standard output and on standard error
-    alike. A row belongs to one of the two: text of the other ends it first. The mark does not
+    alike. A row belongs to one of the two: text of the other ends it first. When standard output
+    or standard error is a terminal that tells a width under 40 columns, nothing is started: exit
+    1, before the manifest is read. One that does not tell its width counts as 40. The mark does not
     hold against what the terminal does by itself: Enter typed while a row is open lets the next
     text start without it (#581), the ordinary case with `--stdin`, and a terminal made narrower
     breaks rows that are there already. A stream that is no terminal is written as it came, with
