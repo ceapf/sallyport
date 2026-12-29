@@ -2502,7 +2502,8 @@ sallyport/
   - `egress.shed` (decision `deny`): `{reason: "rate", closed, window_ms}`, after the closes it
     counts: `closed` connections over the admission rate were closed unread in the `window_ms`
     milliseconds since the first of them. Written when that window is 1 s old, or at the stop;
-    never while none was closed.
+    after a failed append, 1 s after that append ended, with the longer window; never while none
+    was closed.
   - Inside an intercepted tunnel a refusal carries `{reason, host, port, target, target_bytes,
     target_cut}` (`response-too-large` adds `part: "head" | "body"`) and is written before the
     reply or the cut. Where hyper answers by itself before the proxy sees the head (a head over

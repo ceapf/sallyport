@@ -119,6 +119,6 @@ async fn an_interval_ends_by_its_timer_when_nothing_else_wakes_the_loop() {
     let t0 = Instant::now();
     // Bounded, so that a wait without its timer fails and does not hang.
     let ended = tokio::time::timeout(SHED_INTERVAL * 2, reached(t0 + SHED_INTERVAL)).await;
-    assert!(ended.is_ok(), "no timer woke it");
-    assert_eq!(Instant::now(), t0 + SHED_INTERVAL);
+    assert!(ended.is_ok(), "it never ended");
+    assert_eq!(Instant::now(), t0 + SHED_INTERVAL, "no timer woke it");
 }
