@@ -248,7 +248,8 @@ it only reports). In order:
     never the hash of one: `sally run` refuses the text's own hash, saying so, and
     `sally session start` and `sally sandbox run` refuse this value. It does not cover the task,
     which the user types in the same line, nor the key that a recorded run is locked for, which the
-    block shows. Every mount host must be written as its folder here too.
+    block shows. A manifest that asks for a recording has no such value while no key is configured
+    (exit 2). Every mount host must be written as its folder here too.
 - **A chat.** `sally chat` starts a session from a manifest of its own, which grants nothing: no
   mount, network, secret or tool. It needs the same consent, by the same block and the same
   question, with the model's name, its SHA-256 and that of its chat templates among the lines,

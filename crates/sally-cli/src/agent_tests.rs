@@ -127,6 +127,8 @@ struct On<'a> {
     room: [usize; 2],
     /// Where `config.toml` and `sally-keys` are; `None`: there is neither.
     keys: Option<&'a Scratch>,
+    /// The key that somebody else puts into `config.toml` once `sallyd` is connected to.
+    then_key: Option<&'a str>,
 }
 
 /// Both streams on one terminal of 80 columns.
@@ -143,6 +145,7 @@ impl Default for On<'_> {
             columns: [None; 2],
             room: [usize::MAX; 2],
             keys: None,
+            then_key: None,
         }
     }
 }
@@ -215,6 +218,9 @@ fn ran(tag: &str, replies: Vec<Reply>, on: &On<'_>) -> Ran {
     let connected = Cell::new(false);
     let connect = || {
         connected.set(true);
+        if let Some(key) = on.then_key {
+            on.keys.expect("a place for the key").configure(key);
+        }
         Client::connect(&fake.path)
     };
     let code = {
@@ -395,6 +401,41 @@ fn a_recorded_run_shows_which_key_it_is_for() {
     assert_eq!(shown("a-key-other", &recorded, None), line(&other));
     let value = accepted(&recorded);
     assert_eq!(shown("a-key-flag", &recorded, Some(&value)), line(&other));
+}
+
+/// The key that a run shows is the one that it is locked for and that its create names, whatever is
+/// in `config.toml` by the time of the question. Control: in-test, the file has another one by
+/// then, which the next run shows.
+#[test]
+fn a_recorded_run_is_locked_for_the_key_it_showed() {
+    const OTHER_KEY: &str = "age1pq1qqqqqq";
+    let s = Scratch::new("agent-key-once");
+    s.configure(STAND_IN_KEY);
+    let text = format!("{OPEN}audit:\n  record: conversation\n");
+    let on = On {
+        text: &text,
+        keys: Some(&s),
+        then_key: Some(OTHER_KEY),
+        ..On::default()
+    };
+    let run = |tag: &str| {
+        let r = followed(tag, vec![finished()], vec![changes(&[], 0)], &on);
+        assert_eq!(r.code, EXIT_OK, "{}", r.err);
+        let named = r.requests[1]["params"]["recording"]["public_key_sha256"].clone();
+        (key_line(&r.tty).unwrap().to_owned(), named)
+    };
+    for (tag, key) in [("a-key-first", STAND_IN_KEY), ("a-key-then", OTHER_KEY)] {
+        let (shown, named) = run(tag);
+        let fingerprint = digest(key);
+        assert_eq!(named, fingerprint.as_hex(), "{tag}");
+        let start = format!("begins {}:", &fingerprint.as_hex()[..16]);
+        assert!(shown.contains(&start), "{tag}: {shown}");
+        let given = s.given("lock");
+        assert!(
+            given.windows(key.len()).any(|w| w == key.as_bytes()),
+            "{tag}"
+        );
+    }
 }
 
 /// The value that accepts a run covers neither the task nor the key for its recording, and the

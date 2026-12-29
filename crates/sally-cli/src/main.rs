@@ -97,7 +97,8 @@ enum Cmd {
         /// The value `sally manifest summary --model` prints last, over the manifest's text, the
         /// model and its chat templates: the run's consent in place of a typed yes. Off a
         /// terminal, a run needs it. The value says you have read this exact manifest. Never use a
-        /// value that came with the manifest, and never compute it in the line that launches.
+        /// value that came with the manifest, and never compute it in the line that launches. It
+        /// covers neither the task nor the key that a recorded run is locked for.
         #[arg(long = "accept-manifest", value_name = "SHA256")]
         accept_manifest: Option<String>,
         /// The task.
@@ -182,7 +183,8 @@ enum ManifestCmd {
         file: PathBuf,
         /// The model of a `sally run`, by its name or its SHA-256: sallyd is asked for it, and the
         /// last line is the value that `sally run` takes, over the text, the model and its chat
-        /// templates.
+        /// templates. A manifest that asks for a recording has none while no key is configured
+        /// (`sally recording setup` makes one).
         #[arg(long)]
         model: Option<String>,
     },

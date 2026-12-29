@@ -7,8 +7,9 @@
 //!    the manifest's own `model.ref` (`pick.rs`).
 //! 2. The launch asks for consent as every launch does. The model's name, its digest and the digest
 //!    of its chat templates are among the lines, and so is where this session's approvals are
-//!    answered. A given `--accept-manifest` covers the manifest's text and both digests
-//!    ([`crate::consent::accept_value`]).
+//!    answered and, for a run that is recorded, the start of the SHA-256 of the key that its
+//!    recording is locked for. A given `--accept-manifest` covers the manifest's text and both
+//!    digests ([`crate::consent::accept_value`]), and not that key.
 //! 3. The session is started with those two digests and with the task, bound to this connection:
 //!    Ctrl-C ends `sally`, and with its connection the session.
 //! 4. What the harness prints is shown as it comes, marked on a terminal as far as
@@ -395,7 +396,7 @@ fn nothing_else(c: &mut Client) -> Result<(), Error> {
 /// `sally manifest summary <file> --model <name|sha256>`: the manifest's summary, as without the
 /// flag, then the lines that a run with that model adds to its block, then, last, `accept <hex>`:
 /// what `sally run`'s `--accept-manifest` takes. A block with a line that cannot be shown has no
-/// value.
+/// value, and neither has a manifest that asks for a recording while no key for one is configured.
 pub fn summary(
     connect: impl FnOnce() -> Result<Client, Error>,
     path: &Path,
@@ -417,7 +418,7 @@ fn summarized(
     let (text, valid, env) = validated(path, files, o)?;
     let reference = &valid.manifest.manifest().model.reference;
     let asked = asked_for(reference, Some(model)).map_err(|why| refused(why, o))?;
-    // As for the run: one that cannot be recorded has no value that accepts it.
+    // As for the run: one with no key for its recording has no value that accepts it.
     let key = key_for(valid.manifest.manifest(), files.config).map_err(|why| {
         let _ = writeln!(o.err, "sally: {}", clean::line(&why).text);
         EXIT_FAILED

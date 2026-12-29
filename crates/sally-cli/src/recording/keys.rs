@@ -1,6 +1,6 @@
 //! What `sally` itself holds of the keys for recordings: the public half as the text it is in
 //! `config.toml`, and a session's key. What is done with them is `sally-keys`' part
-//! ([`super::program`]). No command makes a recording yet.
+//! ([`super::program`]).
 
 use std::fmt;
 
