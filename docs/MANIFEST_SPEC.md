@@ -172,8 +172,8 @@ the secret at secrets[i] unlocks": neither value is echoed outside its own error
 ### 1.2 Launching from a manifest file (the CLI's gate, RT-MAN-03)
 
 `sally session start`, `sally sandbox run` and `sally run` read the manifest file once and send
-that text; at launch, the CLI's own validation is a refusing gate (for `sally manifest validate` and `summary`
-it only reports). In order:
+that text; at launch, the CLI's own validation is a refusing gate (for `sally manifest validate` and
+`summary` it only reports). In order:
 
 - **Place.** A manifest kept inside a folder the same manifest mounts `rw` or `brokered` is
   refused (exit 1, nothing sent): the session could rewrite the next session's grants. Two
@@ -205,8 +205,8 @@ it only reports). In order:
   one when `fs_write` or `fs_delete` is granted; `C` each validated `network.allow` rule; `D` each
   `secrets` entry; `E` each `tools.mcp` entry, whatever its `approve` says, since its command
   starts at launch (from M4 on) with no question but the launch's own; `F` each granted tool the
-  broker runs some call of with no question (`shell` under `allow`; `fetch`; `fs_read` and `fs_list` with a
-  mount; `fs_write` and `fs_delete` with an `rw` or `staged` mount, or a `brokered` one whose
+  broker runs some call of with no question (`shell` under `allow`; `fetch`; `fs_read` and `fs_list`
+  with a mount; `fs_write` and `fs_delete` with an `rw` or `staged` mount, or a `brokered` one whose
   list for that operation lacks `**`) and each MCP server with `approve: never`. When a rule
   allows every public hostname (`host: "*"`) the recap says `allowed hosts: any public hostname`
   in place of `allowed host rules C`; otherwise, when a rule's wildcard needs the same
@@ -270,9 +270,9 @@ it only reports). In order:
 Without `--model`, `sally manifest summary` ends with the line `sha256 <hex>`, the hash that the
 `--accept-manifest` of `sally session start` and `sally sandbox run` names. A launch line that
 computes the hash it passes accepts the manifest unread, as a hash that ships with one does; so
-the flags' help says never to do that. Its stderr carries the warnings and acknowledged risks a launch shows,
-and any mount host not written as its folder. A manifest whose launch block holds a line that
-cannot be shown (as above) prints no hash and exits 1.
+the flags' help says never to do that. Its stderr carries the warnings and acknowledged risks a
+launch shows, and any mount host not written as its folder. A manifest whose launch block holds a
+line that cannot be shown (as above) prints no hash and exits 1.
 
 Not covered (#255): what is shown, and what a typed `yes` or a hash accepts, comes from the CLI's
 own validation under its own host facts. `sallyd` validates the text it is sent again under its

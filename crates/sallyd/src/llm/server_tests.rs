@@ -438,9 +438,9 @@ fn held_to(schema: Value) -> Value {
 /// RT-INF-03 on llm.sock: unknown fields, a huge token limit, a 10 MiB body, `n:
 /// 100`, `logit_bias` on 100k tokens; a tool's `parameters` and a `json_schema` one byte past
 /// 65,536 each, 8,193 objects, 1,025 messages, 129 tools, five stop sequences, a tool's name with
-/// a `/`, a repeated key; and a path-like `model`, which is dropped (Task 7
-/// decision 1): its name is in nothing the check hands on, neither the chat the backend gets nor
-/// the request's entries. Each refusal writes one `llm.deny` row, in order.
+/// a `/`, a turn with a client's own members, a repeated key; and a path-like `model`, which is
+/// dropped (Task 7 decision 1): its name is in nothing the check hands on, neither the chat the
+/// backend gets nor the request's entries. Each refusal writes one `llm.deny` row, in order.
 ///
 /// In-test control (first): one valid chat on the same server, with a tool's `parameters` and a
 /// `json_schema` of exactly 65,536 bytes each, reaches the backend, so
