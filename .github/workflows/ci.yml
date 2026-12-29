@@ -192,12 +192,22 @@ jobs:
       - run: make deny
   # Fuzz smoke (required for merge): 60 s per target. Every crash becomes a regression test before
   # its fix merges. Nightly is pinned here only; the workspace stays on rust-toolchain.toml stable.
-  # The limit is sized so a run ends within about two-thirds of it: 60 s per target, plus about
-  # 7 min of toolchain install, tool install and build (24 targets: about 31 min of 45). The job
-  # grows a minute per target; how it should scale is open in #408.
-  fuzz:
+  # Two parts with every second target each; `fuzz` below joins them. The limit is sized so a part
+  # ends within about two-thirds of it: 60 s per target, plus about 7 min of toolchain install, tool
+  # install and build (13 targets: about 20 min of 30). A part grows a minute with every second
+  # target, and nothing reads its time against the limit (#408).
+  fuzz-part:
+    strategy:
+      # A part goes on when the other has failed, so one run finds a crash in each.
+      fail-fast: false
+      matrix:
+        part: [1, 2]
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 30
+    # Each part fills its own: the other's is empty there.
+    outputs:
+      ran_1: ${{ steps.ran.outputs.ran_1 }}
+      ran_2: ${{ steps.ran.outputs.ran_2 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -207,13 +217,44 @@ jobs:
       - name: verify cargo-fuzz version
         run: cargo fuzz --version | grep -Fw "$CARGO_FUZZ_VERSION"
       - run: cargo "+$FUZZ_NIGHTLY" fuzz build --fuzz-dir fuzz
-      - run: make fuzz CARGO_FUZZ_TOOLCHAIN="+$FUZZ_NIGHTLY"
+      - name: the part's targets
+        env:
+          PART: ${{ matrix.part }}
+        run: make fuzz-part PART="$PART" CARGO_FUZZ_TOOLCHAIN="+$FUZZ_NIGHTLY"
+      - name: what this part ran
+        id: ran
+        env:
+          PART: ${{ matrix.part }}
+        run: |
+          {
+            echo "ran_$PART<<END"
+            cat target/fuzz-ran
+            echo END
+          } >>"$GITHUB_OUTPUT"
       - if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: fuzz-artifacts
+          name: fuzz-artifacts-${{ matrix.part }}
           path: fuzz/artifacts/
           if-no-files-found: ignore
+  # The required check. It always runs: a skipped required check would count as passed. It is green
+  # only if both parts ended with success and together ran each target of fuzz/ once
+  # (scripts/fuzz-parts.sh). A part that failed, was cancelled or was skipped makes it red.
+  fuzz:
+    if: always()
+    needs: fuzz-part
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: both parts succeeded and ran every target
+        env:
+          RESULT: ${{ needs.fuzz-part.result }}
+          RAN_1: ${{ needs.fuzz-part.outputs.ran_1 }}
+          RAN_2: ${{ needs.fuzz-part.outputs.ran_2 }}
+        run: make fuzz-both
   doctor-syntax:
     runs-on: ubuntu-24.04
     timeout-minutes: 15

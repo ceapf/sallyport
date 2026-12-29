@@ -2,7 +2,7 @@
 CARGO ?= cargo --locked
 MUSL  := x86_64-unknown-linux-musl
 
-.PHONY: lint fmt clippy fuzz-check deny forbid-unsafe test test-scripts test-harness nextest nextest-rest coverage mutants mutants-wide-core mutants-wide-sallyd mutants-wide-shim mutants-wide-cli mutants-paths zizmor shim shim-check images images-install fuzz redteam redteam-lists redteam-part redteam-both engine-rows engine-rows-lint loaded-repeat redteam-gpu e2e-gpu doctor
+.PHONY: lint fmt clippy fuzz-check deny forbid-unsafe test test-scripts test-harness nextest nextest-rest coverage mutants mutants-wide-core mutants-wide-sallyd mutants-wide-shim mutants-wide-cli mutants-paths zizmor shim shim-check images images-install fuzz fuzz-part fuzz-both redteam redteam-lists redteam-part redteam-both engine-rows engine-rows-lint loaded-repeat redteam-gpu e2e-gpu doctor
 
 lint: fmt clippy engine-rows-lint fuzz-check forbid-unsafe deny mutants-paths
 
@@ -57,8 +57,9 @@ test: test-scripts shim-check
 
 # Shell-script tests (doctor's --redact filter, the commit trailer check, the mutation and
 # coverage gates, the mutation lists' path and reach checks, the nightly's shard matrix, the
-# test-run sweep, the CI disk check, CI's install of cargo-nextest, the red-team guard, the check
-# that CI's divided test runs lose no test, the loaded repeat's verdicts, the image build's
+# test-run sweep, the CI disk check, CI's install of cargo-nextest, the red-team guard, the checks
+# that CI's divided test runs lose no test and its divided fuzz run no target, the loaded repeat's
+# verdicts, the image build's
 # Containerfile check and pins reader, its fetcher, its context checks and lock install, its engine
 # build, its checks of the inference image, and the image job's rows), and the check that the
 # red-team tests, the suite document and the threat model name each other (scripts/suite_names.py,
@@ -77,6 +78,7 @@ test-scripts:
 	bash tests/scripts/install_nextest_test.sh
 	bash tests/scripts/redteam_guard_test.sh
 	bash tests/scripts/test_parts_test.sh
+	bash tests/scripts/fuzz_parts_test.sh
 	bash tests/scripts/loaded_repeat_test.sh
 	bash tests/scripts/image_check_test.sh
 	bash tests/scripts/image_fetch_test.sh
@@ -299,17 +301,25 @@ mutants-paths:
 zizmor:
 	zizmor --min-severity low .github/workflows
 
-# Fuzz smoke: 60 s per target (needs nightly + cargo-fuzz; CI pins both).
-FUZZ_TARGETS := manifest secrets audit_line egress_head egress_hello egress_rewrite egress_redact \
-                jsonrpc_message llm_request engine_reply tool_path tool_args proc_stat fetch_url cli_frame \
-                oci_config oci_facts model_script gguf hf host_tables mountinfo shown_line \
-                storage_roots spelling harness_report
+# Fuzz smoke: 60 s per target (needs nightly + cargo-fuzz; CI pins both). The targets are those of
+# fuzz/Cargo.toml, every second one in each of two parts (scripts/fuzz-parts.sh). CI runs the parts
+# in two jobs, each with `fuzz-part`; `fuzz-both`, its last job, takes what they ran (RESULT, RAN_1
+# and RAN_2 in its environment) and fails unless both succeeded and every target ran once.
 FUZZ_SECS ?= 60
 CARGO_FUZZ_TOOLCHAIN ?= +nightly
+FUZZ_RAN := target/fuzz-ran
+FUZZ_PART = FUZZ_SECS='$(FUZZ_SECS)' CARGO_FUZZ_TOOLCHAIN='$(CARGO_FUZZ_TOOLCHAIN)' bash scripts/fuzz-parts.sh run
 fuzz:
-	@for t in $(FUZZ_TARGETS); do \
-	  cargo $(CARGO_FUZZ_TOOLCHAIN) fuzz run --fuzz-dir fuzz $$t fuzz/corpus/$$t -- -max_total_time=$(FUZZ_SECS) || exit 1; \
-	done
+	@mkdir -p target
+	$(FUZZ_PART) 1 $(FUZZ_RAN)
+	$(FUZZ_PART) 2 $(FUZZ_RAN)
+
+fuzz-part:
+	@mkdir -p target
+	$(FUZZ_PART) $(PART) $(FUZZ_RAN)
+
+fuzz-both:
+	@bash scripts/fuzz-parts.sh both
 
 # Static shim for the workspace and harness images (images/build.sh copies it into each build
 # context).

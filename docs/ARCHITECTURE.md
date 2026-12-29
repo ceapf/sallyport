@@ -3030,7 +3030,7 @@ binary, once its archive has the SHA-256 that `ci.yml` commits, and fails on any
 | `redteam` | the red-team tests, run by `redteam-part` in two jobs of about half each (`make redteam-part`, nextest's own partition) on both events. This job always runs, and is green only if both parts succeeded and ran `REDTEAM_COUNT` different tests together; a part that failed, was cancelled or was skipped makes it red |
 | `deny` | `cargo deny check` for the workspace and `fuzz/` |
 | `coverage` | `make coverage`: cargo-llvm-cov, `sally-core` ≥ 90 % lines; each of `sallyd/src/{egress,rpc,llm,approvals,tools}/` ≥ 85 % over its files together (lib tests, `scripts/coverage-gate.sh`) |
-| `fuzz` | 60 s per cargo-fuzz target on a pinned nightly |
+| `fuzz` | 60 s per cargo-fuzz target on a pinned nightly, run by `fuzz-part` in two jobs with every second target each (`make fuzz-part`). This job always runs, and is green only if both parts succeeded and together ran every target of `fuzz/` once (`scripts/fuzz-parts.sh`); a part that failed, was cancelled or was skipped makes it red |
 | `zizmor` | GitHub Actions static analysis, offline, no findings at `low` or above |
 | `doctor-syntax` | `bash -n` over every script; `make test-scripts`; the pull request's commit trailers; `make test-harness`: the reference harness's tests, lint and type check, with the packages its image holds |
 
