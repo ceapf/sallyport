@@ -329,14 +329,22 @@ retire_lock() {
   done
 }
 
-# fetch_inputs <pins> <out> <state dir> <helper> <curl> <max bytes> <timeout s>: pulls the bases
-# and downloads each pinned file into <state dir>/INPUTS_DIR, which it creates (0700, one level)
-# when absent; the state directory itself must exist.
+# fetch_inputs <pins> <out> <state dir> <helper> <curl> <max bytes> <timeout s> [<pins fetched
+# before>]: pulls the bases and downloads each pinned file into <state dir>/INPUTS_DIR, which it
+# creates (0700, one level) when absent; the state directory itself must exist. What stands in the
+# pins fetched before is not asked for again (fetch_card, which has compared the two files).
 fetch_inputs() (
   set -euo pipefail
   local pins="$1" out="$2" state="$3" helper="$4" curl="$5" max="$6" timeout="$7" i ref got
   local inputs="$state/$INPUTS_DIR"
+  local -A had=()
   retire_lock "$out" engine/record || exit 1
+  if [[ -n "${8:-}" ]]; then
+    read_pins "$8" || exit 1
+    for i in "${PIN_BASE_NAMES[@]}" "${PIN_FILE_NAMES[@]}"; do
+      had["$i"]=1
+    done
+  fi
   read_pins "$pins" || exit 1
   _state_dir_ok "$state" || exit 1
   if [[ ! -e "$inputs" && ! -L "$inputs" ]]; then
@@ -347,6 +355,7 @@ fetch_inputs() (
   printf '{}\n' >"$out/auth.json" || exit 1
   chmod 600 "$out/auth.json" || exit 1
   for i in "${!PIN_BASE_REFS[@]}"; do
+    [[ -z "${had[${PIN_BASE_NAMES[$i]}]:-}" ]] || continue
     ref="${PIN_BASE_REFS[$i]}"
     "$helper" pull -q --authfile "$out/auth.json" "$ref" >/dev/null || exit 1
     got="$("$helper" image inspect --format '{{.Digest}}' "$ref")" || exit 1
@@ -356,6 +365,7 @@ fetch_inputs() (
     fi
   done
   for i in "${!PIN_FILE_NAMES[@]}"; do
+    [[ -z "${had[${PIN_FILE_NAMES[$i]}]:-}" ]] || continue
     fetch_file "$curl" "$max" "$timeout" "${PIN_FILE_NAMES[$i]}" "${PIN_FILE_URLS[$i]}" \
       "${PIN_FILE_SHAS[$i]}" "${PIN_FILE_BYTES[$i]}" "$inputs" || exit 1
   done

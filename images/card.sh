@@ -79,3 +79,14 @@ card_pins_agree() (
     [[ -n "${both[$name]:-}" ]] || _disagree "$name does not stand in both $pins and $card"
   done
 )
+
+# fetch_card <pins> <out> <state dir> <helper> <curl> <max bytes> <timeout s>: the inputs of all the
+# images, the card's too, each once. The two pins files are compared before anything is asked for,
+# so an input that stands in both is the same one. A fetch that fails leaves neither engine's record.
+fetch_card() (
+  set -euo pipefail
+  retire_lock "$2" engine-gpu/record || exit 1
+  card_pins_agree "$1" "$1-gpu" || exit 1
+  fetch_inputs "$@" || exit 1
+  fetch_inputs "$1-gpu" "${@:2}" "$1" || exit 1
+)

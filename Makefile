@@ -87,6 +87,7 @@ test-scripts:
 	bash tests/scripts/image_build_test.sh
 	bash tests/scripts/image_engine_test.sh
 	bash tests/scripts/image_inference_test.sh
+	bash tests/scripts/image_card_fetch_test.sh
 	bash tests/scripts/image_job_rows_test.sh
 	bash tests/scripts/suite_names_test.sh
 
