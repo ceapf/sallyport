@@ -524,7 +524,8 @@ async fn rt_net_15_a_read_of_an_engine_that_waits_does_not_hold_the_daemon() {
 }
 
 /// RT-NET-15: the close of an engine's connection with bytes that nobody read, once the backend is
-/// done with it. The next connect waits for that close, on the instance's thread.
+/// done with it. A connect asked for once that close has begun waits for it, on the instance's
+/// thread.
 #[tokio::test]
 async fn rt_net_15_a_close_of_an_engine_that_waits_does_not_hold_the_daemon() {
     let s = socket("close");
@@ -535,10 +536,14 @@ async fn rt_net_15_a_close_of_an_engine_that_waits_does_not_hold_the_daemon() {
     assert_eq!(sent.unwrap(), ahead.len());
     let (passed, _peer) = lingering(LINGER);
     send_with(&engine, b"x", passed);
-    drop(engine);
+    engine.set_nonblocking(true).unwrap();
+    let mut engine = UnixStream::from_std(engine).unwrap();
     let closed = Instant::now();
     let (again, held) = longest_pause(async {
         drop(half);
+        // The engine sees the close, as an end or an error, before the wait in it begins. Asked for
+        // sooner, the next connect may be the first thing that the thread does.
+        let _ = soon(engine.read(&mut [0u8; 1])).await;
         tokio::time::timeout(LONG, s.connected()).await
     })
     .await;
