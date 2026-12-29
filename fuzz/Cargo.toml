@@ -175,6 +175,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "recording"
+path = "fuzz_targets/recording.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "hf"
 path = "fuzz_targets/hf.rs"
 test = false

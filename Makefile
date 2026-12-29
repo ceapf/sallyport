@@ -214,6 +214,7 @@ MUTANTS_WIDE_CORE := $(addprefix crates/sally-core/src/,manifest/image.rs manife
                      audit/redact.rs audit/spelling.rs audit/verify.rs audit/writer.rs audit/declared.rs audit/layout.rs \
                      audit/tail.rs audit/fit.rs audit/late.rs audit/unaudited.rs \
                      fsutil.rs fd.rs text.rs paths.rs image_contract.rs \
+                     recording/mod.rs recording/seal.rs recording/open.rs \
                      model/mod.rs \
                      model/detect.rs \
                      model/fit.rs \

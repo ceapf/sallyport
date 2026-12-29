@@ -91,7 +91,7 @@ mutant that only they would catch is reported as missed. A new file that fits th
 - `make mutants-wide-{core,sallyd,shim,cli,keys}` (sharded): sally-core `manifest/{image,hostenv,parse,
   summary,types,units,diag}.rs`, `secrets/{store,secret,names}.rs`,
   `audit/{entry,redact,spelling,verify,writer,declared,layout,tail,fit,late,unaudited}.rs`, `fsutil.rs`, `fd.rs`,
-  `text.rs`, `paths.rs`, `image_contract.rs`, `model/{mod,detect,fit,hash}.rs`, `model/gguf/{mod,error,read,types,meta,tensors,keys}.rs`,
+  `text.rs`, `paths.rs`, `image_contract.rs`, `recording/{mod,seal,open}.rs`, `model/{mod,detect,fit,hash}.rs`, `model/gguf/{mod,error,read,types,meta,tensors,keys}.rs`,
   `library/{mod,error,dirs,index,quarantine,import,blob,name,download,templates,sweep,handoff}.rs`,
   `hf/{mod,error,names,list,plan,head}.rs`; sallyd
   `sandbox/{argv,audit_log,audit_place,check,types,profiles,overlap,scan,images,

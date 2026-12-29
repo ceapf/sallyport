@@ -856,6 +856,7 @@ name = "sally-core"
 version = "0.1.0"
 dependencies = [
  "jiff",
+ "ring",
  "rusqlite",
  "rustix",
  "schemars",

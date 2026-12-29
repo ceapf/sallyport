@@ -1848,6 +1848,7 @@ dependencies = [
  "insta",
  "jiff",
  "proptest",
+ "ring",
  "rusqlite",
  "rustix",
  "schemars",

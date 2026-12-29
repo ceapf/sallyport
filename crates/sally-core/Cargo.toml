@@ -22,6 +22,9 @@ jiff = { version = "0.2.42", default-features = false, features = ["std"] }
 # nothing can load an extension (the SQL function is off, the C call needs `unsafe`). The blob
 # directory, not the index, decides what a model's bytes are.
 rusqlite = { version = "=0.44.0", default-features = false, features = ["bundled"] }
+# The cipher and the key derivation of a recording's file (`recording`), which `sallyd` writes and
+# `sally` reads. As `sallyd` has it already; no new crate.
+ring = { version = "0.17.14", default-features = false }
 rustix = { version = "1.1.6", default-features = false, features = ["fs", "process", "std"] }
 schemars = "1.2.3"
 serde = { version = "1.0.230", features = ["derive"] }

@@ -15,6 +15,7 @@ pub mod library;
 pub mod manifest;
 pub mod model;
 pub mod paths;
+pub mod recording;
 pub mod secrets;
 pub mod text;
 pub mod trusted;
