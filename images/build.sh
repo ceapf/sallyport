@@ -86,6 +86,8 @@ source "$IMAGES_SRC/lib.sh"
 source "$IMAGES_SRC/fetch.sh"
 # shellcheck source=images/engine.sh
 source "$IMAGES_SRC/engine.sh"
+# shellcheck source=images/card.sh
+source "$IMAGES_SRC/card.sh"
 
 # The entry the launch argv runs in the workspace and harness images, the relay
 # (crates/sallyd/src/sandbox/argv.rs SHIM; a test compares them).
@@ -96,7 +98,7 @@ HARNESS_COMMAND=/opt/sallyport/harness
 # The user every image declares (the launch sets the session's own with --user).
 IMAGE_USER=65534:65534
 # The keys of images.lock and the form of each value.
-LOCK_DIGEST_RE='^(workspace|harness|inference)=localhost/sallyport-(workspace|harness|inference)@sha256:[0-9a-f]{64}$'
+LOCK_DIGEST_RE='^(workspace|harness|inference|inference-gpu)=localhost/sallyport-(workspace|harness|inference|inference-gpu)@sha256:[0-9a-f]{64}$'
 LOCK_COMMIT_RE='^engine_commit=[0-9a-f]{40}$'
 # The folder of sallyd's state directory that holds the fetched inputs.
 INPUTS_DIR=image-inputs
@@ -962,6 +964,10 @@ install_lock() (
   done
   if ((engine == 1)); then
     echo "images: $lock: inference and engine_commit come together" >&2
+    exit 1
+  fi
+  if ((engine == 0)) && [[ " ${seen[*]} " == *" inference-gpu "* ]]; then
+    echo "images: $lock: inference-gpu stands beside inference and engine_commit only" >&2
     exit 1
   fi
   _state_dir_ok "$dir" || exit 1

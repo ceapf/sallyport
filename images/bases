@@ -4,5 +4,10 @@
 workspace python
 harness python
 engine compiler
-# From nothing: the inference image holds the engine alone. No other image may say this.
+# From nothing: the inference image holds the engine alone. No other image may say this but the
+# graphics card's below.
 inference scratch
+# The graphics card's (`make images-gpu`), by images/pins-gpu: the one its engine is compiled in,
+# which never runs either, and the one that holds that engine with the loader and the C libraries.
+engine-gpu compiler
+inference-gpu scratch

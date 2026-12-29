@@ -80,7 +80,8 @@ read_pins() {
 # holds one `<image> <base name>` line for each image; any other line that is no comment and not
 # blank, an image named twice, an image with no line and a base the pins do not name each fail
 # (one line on stderr). `scratch` is no pinned base: it says that the image starts from nothing,
-# which the inference image alone may. Needs read_pins to have run.
+# which the two inference images alone may (the processor's and the graphics card's). Needs
+# read_pins to have run.
 image_base() {
   local file="$1" image="$2" n=0 i line base=""
   local -a f
@@ -112,8 +113,8 @@ image_base() {
     return 1
   fi
   if [[ "$base" == scratch ]]; then
-    if [[ "$image" != inference ]]; then
-      echo "bases: $file: only the inference image starts from nothing, not $image" >&2
+    if [[ "$image" != inference && "$image" != inference-gpu ]]; then
+      echo "bases: $file: only the two inference images start from nothing, not $image" >&2
       return 1
     fi
     printf 'scratch'

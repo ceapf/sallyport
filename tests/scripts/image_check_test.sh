@@ -76,11 +76,16 @@ RUN true
 expect 0 "no final newline" "${from}RUN true"
 expect 0 "a flag word later in RUN is the command's own" "${from}RUN echo --network=host
 "
+# The graphics card's two go by pins of their own (images/pins-gpu).
 for f in "$root"/images/*/Containerfile; do
   if [ -e "$f" ]; then
     rc=0
-    err="$(bash "$check" "$f" "$root/images/pins" "$(basename "$(dirname "$f")")" "$bases" 2>&1)" ||
-      rc=$?
+    name="$(basename "$(dirname "$f")")"
+    case "$name" in
+      engine-gpu | inference-gpu) pins="$root/images/pins-gpu" ;;
+      *) pins="$root/images/pins" ;;
+    esac
+    err="$(bash "$check" "$f" "$pins" "$name" "$bases" 2>&1)" || rc=$?
     if [ "$rc" -ne 0 ]; then
       echo "FAIL: $f: $err" >&2
       fail=1
@@ -160,12 +165,19 @@ expect 1 "from nothing, in capitals" "FROM SCRATCH
 "
 expect 1 "from nothing, twice" "${scratch}FROM scratch
 "
+# The graphics card's inference image too, by the same rule; the one its engine is compiled in is not.
+image=inference-gpu
+expect 0 "the card's inference image from nothing" "$scratch"
+expect 1 "the card's inference image from nothing, with a step" "${scratch}RUN true
+"
+for image in workspace harness engine engine-gpu; do
+  expect 1 "$image from nothing" "$scratch"
+  # A list that says so for another image is refused itself, whatever the file holds.
+  printf '%s scratch\n' "$image" >"$tmp/bases"
+  no_base "a list with $image from nothing" "only the two inference images start from nothing" \
+    "$image" "$tmp/bases"
+done
 image=workspace
-expect 1 "another image from nothing" "$scratch"
-# A list that says so for another image is refused itself, whatever the file holds.
-printf 'workspace scratch\n' >"$tmp/bases"
-no_base "a list with another image from nothing" "only the inference image starts from nothing" \
-  workspace "$tmp/bases"
 
 # Network reach and parsing changes.
 expect 1 "ADD of a URL" "${from}ADD https://probe.invalid/f /f
