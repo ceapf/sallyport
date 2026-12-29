@@ -1095,8 +1095,9 @@ impl crate::rpc::control_methods::SessionSet for Arc<Registry> {
     }
 
     fn may_start(&self, recorded: bool) -> Result<(), NotAlone> {
-        beside(&self.p.launcher.unconfirmed_containers(), recorded)?;
-        self.claims.look(recorded)
+        // As in the start: a start that fails is among the second before it leaves the first.
+        self.claims.look(recorded)?;
+        beside(&self.p.launcher.unconfirmed_containers(), recorded)
     }
 
     fn chat(&self, id: &str) -> Option<Arc<HostChat<Engine<InstanceSocket>>>> {

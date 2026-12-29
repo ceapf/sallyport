@@ -2029,6 +2029,18 @@ fn a_refusal_text_at_its_bound_is_masked_before_its_cut() {
     );
 }
 
+/// The connection is read through the reader that wipes what was taken: a create can bring the key
+/// of a recording. No test can look into a buffer of the running server, so this one looks at the
+/// source.
+#[test]
+fn the_connection_is_read_through_the_wiping_reader() {
+    let source = include_str!("control.rs");
+    let readers = source.matches("let mut reader = ").count();
+    assert_eq!(readers, 1);
+    assert!(source.contains("let mut reader = Wiping::over(r);"));
+    assert!(!source.contains("BufReader"), "another reader");
+}
+
 #[path = "control_chat_tests.rs"]
 mod chat;
 

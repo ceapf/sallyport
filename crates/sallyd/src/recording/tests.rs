@@ -189,7 +189,7 @@ async fn a_full_recording_takes_no_shorter_chat() {
     let refused = k.recording.frame(Kind::Request, longest).await;
     assert_eq!(refused, Err(RecordFault::Full));
     let short = k.recording.frame(Kind::Request, "hi".into()).await;
-    assert_eq!(short, Err(RecordFault::Failed));
+    assert_eq!(short, Err(RecordFault::Full), "nothing failed");
     assert_eq!(k.recording.close().await.unwrap().frames, 5);
 }
 

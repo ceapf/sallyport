@@ -14,7 +14,10 @@ pub enum NotAlone {
     #[error("a recorded session runs alone, and another session is there: stop it first")]
     Others,
     /// It is to be recorded, and containers of these sessions may still be there.
-    #[error("a recorded session runs alone, and containers of {0} are still being removed")]
+    #[error(
+        "a recorded session runs alone, and containers of a start that failed may still be there \
+         ({0}): try again in some minutes, and if this stays, restart sallyd"
+    )]
     Leftover(String),
     /// The one that lives is recorded.
     #[error("a recorded session is there, which runs alone: stop it first")]

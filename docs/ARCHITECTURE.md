@@ -1175,8 +1175,8 @@ request is `-32000` with `data`
   (`recording-key-differs`, both SHA-256 in `detail`). That finds two programs that read different
   files; `sallyd` cannot see from the locked copy which key it is for. A recorded session is the
   only one: beside another it is refused `recording-not-alone`, also while the containers of a
-  start that failed may still be there, and any create beside it `recorded-session-live`. `sally`
-  sends a refused create once.
+  start that failed may still be there (until `sallyd` ends, once their cleanup has given up), and
+  any create beside it `recorded-session-live`. `sally` sends a refused create once.
 - `{kind: "scripted", script, driven: true}`. `script` is JSON Lines text of at most 256 KiB
   (`sally_proto::MAX_SCRIPT_BYTES`; `sallyd` opens no file), parsed whole before anything
   launches: each line is exactly one of `{"content"}`, `{"tool_calls": [{name, arguments}]}`

@@ -10,15 +10,22 @@ use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as 
 use std::path::PathBuf;
 
 use sally_core::config::recording_key_fingerprint;
+use sally_core::manifest::Cpus;
+use sally_core::model::fit::EngineSize;
 use sally_core::recording::{End, Kind, open};
+use sallyd::llm::engine::Limits;
+use sallyd::recording::{RecordingStart, SessionKey};
+use sallyd::session::{ModelStart, NotAlone, SessionInfo, StartError};
 
 use super::library_model::{engines, stored};
 use super::*;
 use common::model::gguf;
-use common::served::{ask, assert_status, chat as body, until as until_done, until_ended, within};
+use common::served::{
+    CONTEXT, ask, assert_status, chat as body, until as until_done, until_ended, within,
+};
 
-/// The session's key of every recording here.
-const KEY: [u8; 32] = [7; 32];
+/// The session's key of every recording here. An entry would have these bytes as they are.
+const KEY: [u8; 32] = *b"the session's key of these tests";
 /// What stands for its locked copy.
 const LOCKED: &[u8] = b"a locked key";
 /// Two owners' public keys, of the form that `config.toml` takes.
@@ -146,10 +153,69 @@ async fn refused(c: &Cx, w: &mut Wire, params: Value, reason: &str) -> String {
     assert_eq!((&**asked, &**told), ("rpc.request", "session.refuse"));
     assert_eq!(entry["reason"], reason, "{entry}");
     assert_eq!(folders(c), before.1, "{reason}");
-    let said = entries(c) + &r.to_string();
-    assert!(!said.contains(&hex(&KEY)), "{reason}: the key is in {said}");
-    assert!(said.contains(reason), "control: what the entries say");
+    no_key_in(c, &r);
     entry["detail"].as_str().unwrap().to_owned()
+}
+
+/// Neither an entry nor the refusal `r` has the session's key. Control: the entries that are looked
+/// through have their arguments, the reason among them.
+fn no_key_in(c: &Cx, r: &Value) {
+    let (entries, reply) = (entries(c), r.to_string());
+    for said in [&entries, &reply] {
+        assert!(!said.contains(&hex(&KEY)), "the key is in {said}");
+    }
+    let reason = r["error"]["data"]["reason"].as_str().unwrap();
+    assert!(entries.contains(reason), "control: {entries}");
+}
+
+/// The start of a recorded session at the registry itself, past the look that `control.sock` takes
+/// first: what it answers.
+async fn started(c: &Cx) -> Result<SessionInfo, StartError> {
+    let key = SessionKey::written(|key| {
+        *key = KEY;
+        Some(())
+    });
+    let start = ModelStart {
+        model: c.x.model(),
+        image: as_engine(engine_image("valid")),
+        size: EngineSize {
+            context: CONTEXT,
+            memory: 1 << 30,
+        },
+        cpus: Cpus::from_millis(1000),
+        limits: Limits::default(),
+        harness: None,
+        recording: Some(RecordingStart {
+            key: key.unwrap(),
+            locked: LOCKED.to_vec(),
+            configured: recording_key_fingerprint(OWNER[0]),
+        }),
+    };
+    let asks = c.x.f.validated("audit:\n  record: conversation\n");
+    c.reg.start_with_model(Arc::new(asks), start).await
+}
+
+/// The place of the file or folder `at` in the file system that it is on, and that one's device:
+/// the third and the fourth field of a mount that begins there.
+fn place(at: &Path) -> (String, PathBuf) {
+    let all = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
+    let mounts = all.lines().filter_map(|line| {
+        let [_, _, device, root, on, ..] = line.split(' ').collect::<Vec<_>>()[..] else {
+            return None;
+        };
+        let below = at.strip_prefix(on).ok()?;
+        Some((
+            Path::new(on).components().count(),
+            device,
+            Path::new(root).join(below),
+        ))
+    });
+    // The longest one, and the last of those: what is mounted over another one hides it.
+    let (_, device, path) = mounts.max_by_key(|(depth, ..)| *depth).unwrap();
+    let dev = std::fs::metadata(at).unwrap().dev();
+    let is = format!("{}:{}", rustix::fs::major(dev), rustix::fs::minor(dev));
+    assert_eq!(device, is, "control: the file system of {}", at.display());
+    (device.to_owned(), path)
 }
 
 /// Everything that a create with a recording is refused for, asked of `control.sock` by a client of
@@ -282,6 +348,14 @@ fn rt_aud_08_a_recorded_session_lives_alone() {
         let none = json!({"kind": "library", "digest": digest, "templates": digest});
         let absent = recorded(&none, OWNER[0]);
         refused(&c, &mut w, absent, "recording-not-alone").await;
+        // The start looks again, for one that came meanwhile.
+        let before = c.x.events.all().len();
+        let is = started(&c).await;
+        assert!(
+            matches!(is, Err(StartError::Alone(NotAlone::Others))),
+            "{is:?}"
+        );
+        assert_eq!(c.x.events.all().len(), before);
         stopped(&mut w, &first).await;
 
         let id = created(&mut w, p.clone()).await;
@@ -353,13 +427,28 @@ fn rt_aud_08_a_recorded_session_does_not_start_beside_what_a_failed_start_left()
         assert!(c.reg.list().is_empty(), "control: no session lives");
 
         let p = recorded(&model, OWNER[0]);
-        // Not `refused`: the removal's tries may write entries of their own meanwhile.
-        let r = w.call("sessions.create", p.clone()).await;
-        assert_eq!(r["error"]["data"]["reason"], "recording-not-alone", "{r}");
-        let told = all(&c, "session.refuse").pop().unwrap();
-        assert_eq!(told["reason"], "recording-not-alone", "{told}");
-        let said = told["detail"].as_str().unwrap();
-        assert!(said.contains(&*left[0]), "{said}");
+        // Before a look for the model, which no library here has.
+        let digest = "0".repeat(64);
+        let none = json!({"kind": "library", "digest": digest, "templates": digest});
+        let before = folders(&c);
+        for p in [p.clone(), recorded(&none, OWNER[0])] {
+            // Not `refused`: the removal's tries may write entries of their own meanwhile.
+            let r = w.call("sessions.create", p).await;
+            assert_eq!(r["error"]["data"]["reason"], "recording-not-alone", "{r}");
+            let told = all(&c, "session.refuse").pop().unwrap();
+            assert_eq!(told["reason"], "recording-not-alone", "{told}");
+            let said = told["detail"].as_str().unwrap();
+            assert!(said.contains(&*left[0]), "{said}");
+            no_key_in(&c, &r);
+        }
+        // The start looks again, for one that failed meanwhile.
+        let is = started(&c).await;
+        let whose = left[0].clone();
+        assert!(
+            matches!(&is, Err(StartError::Alone(NotAlone::Leftover(l))) if *l == whose),
+            "{is:?}"
+        );
+        assert_eq!(folders(&c), before);
 
         std::fs::remove_file(dir.join("stuck")).unwrap();
         let gone = || c.x.launcher.unconfirmed_containers().is_empty();
@@ -437,6 +526,7 @@ fn rt_aud_08_a_recorded_chat_is_in_the_file_as_the_log_says() {
         assert!(meta.is_file());
         assert_eq!((meta.mode() & 0o7777, meta.nlink()), (0o600, 1));
 
+        let (device, inside) = place(&at);
         let folder = at.parent().unwrap().to_str().unwrap().to_owned();
         let mut stages = 0;
         for name in [
@@ -452,11 +542,12 @@ fn rt_aud_08_a_recorded_chat_is_in_the_file_as_the_log_says() {
                 assert!(rest.starts_with("/stage"), "{name}: {rest}");
                 stages += 1;
             }
-            // The fourth field is the folder of the file system that is mounted. "/" says nothing:
-            // it is that of every tmpfs and overlay too.
+            // What is mounted of the file's own file system is neither the file nor above it.
             for line in told.lines() {
-                let root = line.split(' ').nth(3).unwrap();
-                assert!(root == "/" || !at.starts_with(root), "{name}: {line}");
+                let mut fields = line.split(' ').skip(2);
+                let (is, root) = (fields.next(), fields.next());
+                let above = root.is_some_and(|root| inside.starts_with(root));
+                assert!(is != Some(&*device) || !above, "{name}: {line}");
             }
         }
         assert!(stages > 0, "control: the stage is mounted");

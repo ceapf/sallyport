@@ -86,19 +86,20 @@ pub enum Frame {
     Eof,
 }
 
-/// Reads the next frame of at most `max` bytes.
+/// Reads the next frame of at most `max` bytes. What was read of one that does not come to its end
+/// is wiped, but for the copies left where its buffer grew.
 ///
 /// # Errors
 /// The stream's read error.
 pub async fn read<R: AsyncBufRead + Unpin>(r: &mut R, max: usize) -> io::Result<Frame> {
-    let mut line = Vec::new();
+    let mut line = Zeroizing::new(Vec::new());
     loop {
         let available = r.fill_buf().await?;
         if available.is_empty() {
             return Ok(if line.is_empty() {
                 Frame::Eof
             } else {
-                Frame::Line(line)
+                Frame::Line(std::mem::take(&mut *line))
             });
         }
         let newline = available.iter().position(|&b| b == b'\n');
@@ -110,7 +111,7 @@ pub async fn read<R: AsyncBufRead + Unpin>(r: &mut R, max: usize) -> io::Result<
         match newline {
             Some(n) => {
                 r.consume(n.saturating_add(1));
-                return Ok(Frame::Line(line));
+                return Ok(Frame::Line(std::mem::take(&mut *line)));
             }
             None => r.consume(take),
         }

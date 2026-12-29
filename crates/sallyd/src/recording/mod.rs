@@ -163,6 +163,9 @@ struct Open {
     sealer: Sealer,
     file: RecordFile,
     frames: u64,
+    /// A chat was refused because it might not fit. That ends the session: a shorter one that waits
+    /// is not to come in before that.
+    full: bool,
 }
 
 impl fmt::Debug for Recording {
@@ -228,6 +231,7 @@ impl Recording {
                 sealer,
                 file,
                 frames: 0,
+                full: false,
             })),
             closing: AtomicBool::new(false),
             told,
@@ -294,18 +298,19 @@ impl Inner {
             return Err(self.failed("an earlier write panicked"));
         };
         if self.closing.load(Ordering::SeqCst) {
-            return Err(self.failed("a frame came after the recording was full or closed"));
+            return Err(self.failed("a frame came after the session's stop"));
         }
         // Taken: it comes back only with a frame that is whole and synced.
         let Some(mut open) = state.take() else {
             return Err(self.failed("an earlier frame failed"));
         };
-        if kind == Kind::Request && !fits(open.file.written(), text.len()) {
+        if kind == Kind::Request && (open.full || !fits(open.file.written(), text.len())) {
+            if !open.full {
+                let fields = [("session", self.session.as_str())];
+                self.log.warn(LOG, "the recording is full", &fields);
+            }
+            open.full = true;
             *state = Some(open);
-            // It ends the session: a shorter chat that waits is not to come in before that.
-            self.closing.store(true, Ordering::SeqCst);
-            let fields = [("session", self.session.as_str())];
-            self.log.warn(LOG, "the recording is full", &fields);
             return Err(RecordFault::Full);
         }
         let sealed = open
