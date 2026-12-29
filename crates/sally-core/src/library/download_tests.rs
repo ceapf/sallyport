@@ -1,3 +1,5 @@
+//! Over the 800-line guideline on purpose: a download from its first byte to its row, each refusal
+//! beside the step that makes it.
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
 use std::os::unix::fs::{MetadataExt, symlink};
@@ -558,8 +560,8 @@ fn a_download_of_stored_bytes_returns_the_row() {
 }
 
 /// A partial whose name was replaced after it was verified is refused at promote as changed:
-/// no blob, no row, and the name left as found; the control, the same steps with the name
-/// untouched, is promoted.
+/// no blob, no row, and the name left as found; the refusal names the digest. The control, the
+/// same steps with the name untouched, is promoted.
 #[test]
 fn a_partial_replaced_after_verify_is_not_promoted() {
     let root = TmpRoot::new("dl-swap");
@@ -572,6 +574,10 @@ fn a_partial_replaced_after_verify_is_not_promoted() {
     replace(&root.downloads(), &part(&bytes), b"replacement");
     let err = lib.promote(v, allow).unwrap_err();
     assert_eq!(err.code(), "blob_changed");
+    assert!(
+        matches!(&err, LibraryError::NotStored(d, _) if *d == sha(&bytes)),
+        "{err:?}"
+    );
     assert!(names(&root.blobs()).is_empty());
     assert!(lib.list().unwrap().is_empty());
     let path = root.downloads().join(part(&bytes));
@@ -688,6 +694,8 @@ fn a_promote_over_a_spoiled_blob_is_refused_before_its_gate() {
         let unasked = |e: &Entry| panic!("asked for a change that cannot happen: {e:?}");
         let err = lib.promote(d.verify().unwrap(), unasked).unwrap_err();
         assert_eq!(err.code(), "blob_mismatch", "{listed}");
+        let named = matches!(&err, LibraryError::NotStored(d, _) if *d == sha(&bytes));
+        assert!(named, "{listed}: {err:?}");
         assert_eq!(std::fs::metadata(&blob).unwrap().ino(), ino);
         assert_eq!(mode(&blob), 0o644, "left as found");
         assert_eq!(lib.list().unwrap(), rows);

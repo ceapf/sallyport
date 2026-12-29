@@ -5,7 +5,9 @@
 //! The pull runs in a task of its own (SI-4, in this order): `model.pull` with the repository
 //! and the file, then the first lookup, then, before the blob is linked and the row inserted,
 //! `model.import`. An entry that cannot be written goes no further: no reply, the connection
-//! closes. Every refusal is a `model.refuse` with its reason, the repository and the file.
+//! closes. Every refusal is a `model.refuse` with its reason, the repository and the file, and the
+//! digest once the file was stored under it in vain. (A panic in the library after `model.import`
+//! is refused with no digest: the entry before it names it.)
 //!
 //! A pull carries the Hub's token only when it asks (`use_token`): then the store is read afresh,
 //! before `model.pull`, for the one name [`TOKEN_NAME`]; a store that cannot be read, or that

@@ -64,11 +64,13 @@ async fn an_import_is_its_entry_then_the_row_list_answers() {
 
 /// With the audit sink refusing the `model.import` append (and only that one), an import leaves
 /// no row, no blob and no quarantine entry, and the connection closes with no reply and no
-/// `model.refuse`: a failed entry is not a refusal.
+/// `model.refuse`: a failed entry is not a refusal. Control: the same import with its entry
+/// written is stored.
 #[tokio::test]
-async fn an_import_whose_entry_fails_stores_nothing() {
+async fn rt_mdl_13_an_import_whose_entry_fails_stores_nothing() {
     let f = fx("models-import-fail");
-    let path = source(&f, "m.gguf", &gguf("import-fail"));
+    let bytes = gguf("import-fail");
+    let path = source(&f, "m.gguf", &bytes);
     // The request entry is the first append, `model.import` the second.
     f.sink.fail_at.store(2, SeqCst);
     let mut w = f.connect_storing();
@@ -87,22 +89,29 @@ async fn an_import_whose_entry_fails_stores_nothing() {
             .unwrap()
             .is_empty()
     );
+    let mut w = f.connect_storing();
+    let r = w.call("models.import", json!({ "path": path })).await;
+    let hex = sha(&bytes).as_hex().to_owned();
+    assert_eq!(r["result"]["digest"], json!(hex), "control: {r}");
+    assert_eq!(blobs(&f), [hex]);
 }
 
 /// An import that fails after its entry is written, before the row, is a `model.refuse` naming
 /// the digest that entry names: here the blob directory takes no new file. No row, no blob and
 /// no quarantine entry are left. Control: the same file imports once the directory takes it.
 #[tokio::test]
-async fn an_import_that_fails_past_its_entry_is_refused_naming_its_digest() {
+async fn rt_mdl_13_an_import_that_fails_past_its_entry_is_refused_naming_its_digest() {
     use std::os::unix::fs::PermissionsExt as _;
     let f = fx("models-import-late");
     let bytes = gguf("import-late");
     let path = source(&f, "m.gguf", &bytes);
     let hex = json!(sha(&bytes).as_hex());
+    let root = rustix::process::geteuid().is_root();
+    assert!(!root, "the mode of a folder stops anyone but root");
     let dir = f.scratch.0.join("state/library/blobs/sha256");
     let mode = |m| std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(m)).unwrap();
     mode(0o500);
-    let mut w = f.connect();
+    let mut w = f.connect_storing();
     let r = w.call("models.import", json!({ "path": path })).await;
     mode(0o700);
     assert_eq!(reason(&r), "io_error", "{r}");
@@ -275,9 +284,10 @@ async fn a_remove_is_its_entry_then_the_row_and_blob_go() {
 }
 
 /// With the audit sink refusing the `model.remove` append (and only that one), a remove leaves
-/// the row and the blob, and the connection closes with no reply and no `model.refuse`.
+/// the row and the blob, and the connection closes with no reply and no `model.refuse`. Control:
+/// the same remove with its entry written takes both.
 #[tokio::test]
-async fn a_remove_whose_entry_fails_leaves_row_and_blob() {
+async fn rt_mdl_13_a_remove_whose_entry_fails_leaves_row_and_blob() {
     let f = fx("models-remove-fail");
     let bytes = gguf("remove-fail");
     let mut w = f.connect_storing();
@@ -293,15 +303,20 @@ async fn a_remove_whose_entry_fails_leaves_row_and_blob() {
     w.send("models.remove", json!({ "digest": hex })).await;
     w.ended().await;
     assert_eq!(f.events().last().map(String::as_str), Some("rpc.request"));
-    assert_eq!(blobs(&f), [hex]);
-    assert_eq!(f.control.p.library.lock().unwrap().list().unwrap().len(), 1);
+    assert_eq!(blobs(&f), std::slice::from_ref(&hex));
+    let listed = || f.control.p.library.lock().unwrap().list().unwrap().len();
+    assert_eq!(listed(), 1);
+    let mut w = f.connect_storing();
+    let r = w.call("models.remove", json!({ "digest": hex })).await;
+    assert_eq!(r["result"]["digest"], json!(hex), "control: {r}");
+    assert_eq!((blobs(&f).len(), listed()), (0, 0));
 }
 
 /// While an engine holds a model (a hand-off alive), remove is `model.refuse` `model_in_use`
 /// naming it, with no `model.remove`, and row and blob stay; once the hand-off is gone it
 /// removes.
 #[tokio::test]
-async fn a_model_in_use_is_refused_until_its_hand_off_is_gone() {
+async fn rt_mdl_13_a_model_in_use_is_refused_until_its_hand_off_is_gone() {
     let f = fx("models-in-use");
     let bytes = gguf("in-use");
     let mut w = f.connect_storing();
