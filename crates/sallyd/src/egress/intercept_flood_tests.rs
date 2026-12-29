@@ -165,7 +165,8 @@ async fn rt_net_15_an_answer_without_an_end_in_other_pieces_does_not_hold_the_da
 }
 
 /// RT-NET-15: the same in as many tunnels as any manifest allows. With the next one called as soon
-/// as a turn ends, it is red in nearly every run and not in each.
+/// as a turn ends, it failed in 49 of 50 runs (9 of 10, then 40 of 40), and it is not counted as
+/// certain for that fault.
 #[tokio::test]
 async fn rt_net_15_a_thousand_answers_without_an_end_do_not_hold_the_daemon() {
     flooded(From::Upstreams, MANY, LARGE).await;
