@@ -235,15 +235,16 @@ sources="$(
   source "$root/images/build.sh"
   read_pins "$IMAGES_SRC/pins" || exit 1
   for dir in "$IMAGES_SRC"/*/; do
-    _sources "$IMAGES_SRC" "$(basename "$dir")" /entry /inputs || exit 1
+    _sources "$IMAGES_SRC" "$(basename "$dir")" /built/entry /inputs || exit 1
   done
 )" || bad "the build's sources could not be read"
 n=0
 while read -r name _ file; do
   case "$file" in
-    # The entry is the relay, or the engine that images/engine compiles; an input is a download
-    # that images/pins names.
-    /entry | /inputs/*) continue ;;
+    # The entry is the relay, or the engine that images/engine or images/engine-gpu compiles, and
+    # beside the second lie the loader and the C libraries of its pinned base; an input is a
+    # download that images/pins or images/pins-gpu names.
+    /built/* | /inputs/*) continue ;;
   esac
   n=$((n + 1))
   listed "${file#"$root/"}" || bad "the build copies $name from $file, which the list lacks"
@@ -251,7 +252,8 @@ done <<<"$sources"
 [ "$n" -ge 6 ] || bad "the build names $n files of the checkout, want 6 or more: $sources"
 # A path of the list that matches nothing is silent in git, so a file that was renamed shows here.
 for file in images/pins images/bases images/env images/contract images/build.sh images/engine.sh \
-  images/engine/flags Cargo.toml rust-toolchain.toml crates/sally-shim/Cargo.toml \
+  images/engine/flags images/card.sh images/engine-gpu/compile.sh images/inference-gpu/env \
+  Cargo.toml rust-toolchain.toml crates/sally-shim/Cargo.toml \
   crates/sallyd/examples/build_podman.rs crates/sallyd/src/daemon/helper.rs \
   crates/sallyd/src/sandbox/hermetic.rs; do
   listed "$file" || bad "the list lacks $file"
