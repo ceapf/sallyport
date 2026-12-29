@@ -318,6 +318,7 @@ fn broker(replies: Vec<Parts>, together: Option<Arc<Together>>) -> Arc<Broker> {
         model: "m".to_owned(),
         context: 4096,
         schemas: SchemaLimits::default(),
+        streams: true,
     };
     Arc::new(Llm::new(engine, record, settings))
 }

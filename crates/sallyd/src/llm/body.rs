@@ -105,6 +105,9 @@ pub enum Reason {
     NotOne,
     /// A token limit above the session's context, or both token-limit members at once.
     TokenLimit,
+    /// A stream was asked for where whole replies alone are served. Not of [`check`], which knows
+    /// no session: of the server's settings.
+    NoStream,
 }
 
 impl Reason {
@@ -122,6 +125,7 @@ impl Reason {
             Self::NonTextPart => "non-text-part",
             Self::NotOne => "n-must-be-1",
             Self::TokenLimit => "token-limit",
+            Self::NoStream => "no-stream",
         }
     }
 }

@@ -37,7 +37,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::UnixStream;
 use tokio::sync::{mpsc, oneshot, watch};
 
-use super::body::{self, Chat};
+use super::body::{self, Chat, Reason, Refusal};
 use super::chat::{self, Asked, Door, SESSION_STOP};
 use super::head::{self, Head, Parsed};
 use super::io::{Gate, Io};
@@ -163,6 +163,23 @@ pub struct Settings {
     pub context: u64,
     /// The bounds on a chat's opaque schemas.
     pub schemas: SchemaLimits,
+    /// Whether a chat may ask for a stream. A recorded session serves whole replies only.
+    pub streams: bool,
+}
+
+impl Settings {
+    /// A chat's body, checked ([`body::check`]), and its stream refused where none is served. Both
+    /// doors come through here.
+    pub(super) fn check(&self, bytes: &[u8]) -> Result<Chat, Refusal> {
+        let chat = body::check(bytes, self.context, self.schemas)?;
+        if chat.stream && !self.streams {
+            return Err(Refusal {
+                reason: Reason::NoStream,
+                field: "stream".to_owned(),
+            });
+        }
+        Ok(chat)
+    }
 }
 
 /// The two routes served.
@@ -441,7 +458,7 @@ impl<B: Backend> Llm<B> {
             Ok(Err(_)) => return Break(self.refused(gate, 400, "body-error", None).await),
             Ok(Ok(c)) => c.to_bytes(),
         };
-        let chat = match body::check(&bytes, self.settings.context, self.settings.schemas) {
+        let chat = match self.settings.check(&bytes) {
             Ok(c) => c,
             Err(r) => {
                 // A refused key can be nearly as long as the body, and is copied for the reply (for

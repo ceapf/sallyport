@@ -12,7 +12,6 @@ use sally_proto::{Chatted, Finish, MAX_REPLY_CHUNK};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
-use super::body;
 use super::chat::{Asked, Door, Ended, pump};
 use super::server::{BACKEND_ERROR, Backend, Llm, Reply, STREAM_BUFFER, StreamItem};
 
@@ -48,7 +47,7 @@ impl<B: Backend> Llm<B> {
             () = self.throttle() => {}
         }
         let bytes = body_of(prompt);
-        let chat = match body::check(&bytes, self.settings.context, self.settings.schemas) {
+        let chat = match self.settings.check(&bytes) {
             Ok(c) => c,
             Err(r) => {
                 let reason = r.reason.as_str();

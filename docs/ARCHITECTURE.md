@@ -1344,7 +1344,8 @@ request is `-32000` with `data`
   - `sallyd` writes the body: one user message, streamed, its token counts asked for, no tools
     and no schema. It then goes the way a harness's body on `llm.sock` goes (§4.4): the session's
     one rate, the same check, `llm.request`, the one place at the engine. It takes none of that
-    socket's connections.
+    socket's connections. It always asks for a stream, so a session that serves whole replies only
+    refuses it, `no-stream` (§4.4): only a harness's chats are recorded.
   - One chat of the host's runs in a session at a time; another is `chat-running`, on any
     connection. An unknown session is `unknown-session`, a stopping one `session-stopping`; one
     created with a harness is `has-harness`, also while it starts: `sallyd` makes the host no
@@ -1687,6 +1688,8 @@ nested allowlist, duplicate keys refused:
   `id`, `type` and `function` (`name` and `arguments`) alone (#55).
 - The token limit: more than `model.context` is `400 token-limit`, `0` is `400 bad-value`;
   absent, the backend is given `model.context` as the bound (always explicit).
+- `stream: true` is `400 no-stream` in a session that serves whole replies only: one whose manifest
+  has `audit.record: conversation`. The reply does not say why.
 - An engine's request (`llm::request`) is written from these members by name. Three are accepted
   and not sent: `model`; `n`, which can only be 1; and `max_completion_tokens`, whose value goes
   as `max_tokens`.
@@ -2851,7 +2854,7 @@ sallyport/
     bytes, stands in place of a `field` over 64 KiB). Reasons: 400 `malformed`, `http-version`,
     `transfer-encoding`, `content-length`, `unexpected-body`, `unknown-field`, `bad-value`,
     `missing-field`, `too-many`, `too-deep`, `non-text-part`, `n-must-be-1`, `token-limit`,
-    `body-too-large` (a schema, named by `field`), `body-error`; 404 `not-found`; 408
+    `no-stream`, `body-too-large` (a schema, named by `field`), `body-error`; 404 `not-found`; 408
     `body-timeout`; 411 `length-required`; 413 `body-too-large`; 431 `head-too-large`; no reply:
     `head-timeout`, `incomplete-head`, `http-error`, `head-mismatch`, `audit-failed` (an
     earlier entry of the request could not be written), `peer-uid` (`{reason, uid}`).

@@ -409,6 +409,7 @@ impl Registry {
             model: name,
             context: m.size.context.into(),
             schemas: SchemaLimits::default(),
+            streams: true,
         };
         Ok(Ready {
             engine,
