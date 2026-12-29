@@ -6,7 +6,8 @@
 //!
 //! What the engine answers is the stand-in's: the bundled engine is not run here. A leg whose
 //! answer is the engine's own ("stand-in" in its test) has its body in `common::served`, which
-//! `tests/engine_rows.rs` runs with the bundled engine. The same from a `sessions.create` is
+//! `tests/engine_rows.rs` runs with the bundled engine (but for the engine's folder, whose test
+//! needs a shell in the image). The same from a `sessions.create` is
 //! `tests/control/library_model.rs`. The fixture is `common::container`; these tests never skip.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -179,8 +180,8 @@ fn rt_inf_09_a_model_past_the_hosts_share_is_refused_with_nothing_made() {
     });
 }
 
-/// RT-INF-02, with an engine that serves: `/run/sallyport` in its container holds `infer.sock`
-/// alone. Control: in-test, first, the same `ls` shows a second file while there is one.
+/// RT-INF-02, with an engine that serves (stand-in): `/run/sallyport` in its container holds
+/// `infer.sock` alone. Control: in-test, first, the same `ls` shows a second file while there is one.
 #[test]
 fn rt_inf_02_the_engines_folder_holds_only_its_socket() {
     rt().block_on(async {

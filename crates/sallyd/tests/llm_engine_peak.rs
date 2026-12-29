@@ -12,8 +12,9 @@ mod peak;
 
 use std::io;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::task::{Context, Poll, Waker};
+use std::time::Duration;
 
 use sally_core::audit::{AuditError, NewEntry};
 use sally_core::manifest::AuditLevel;
@@ -22,10 +23,11 @@ use sallyd::daemon::startup::MMAP_THRESHOLD;
 use sallyd::llm::engine::{Dial, DialError, Engine, Limits};
 use sallyd::llm::engine_reply::MAX_REPLY_NODES;
 use sallyd::llm::schema::SchemaLimits;
-use sallyd::llm::server::{Llm, MAX_RESPONSE, Settings};
+use sallyd::llm::server::{Llm, MAX_CONNECTIONS, MAX_RESPONSE, Settings};
 use sallyd::rpc::record::Recorder;
 use sallyd::sandbox::AuditSink;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::sync::{Barrier, Semaphore};
 
 /// The measuring child's entry: its own test, never the one that asserts.
 const CHILD: &str = "peak_child_of_one_engine_reply";
@@ -45,11 +47,45 @@ const BOUND: usize = 7 * MAX_RESPONSE / 2;
 /// What the meter must see of a reply near the cap, which was held at least once.
 const SEEN: usize = MAX_RESPONSE / 2;
 
+/// The batch of as many chats at once as a session has connections, each answered with "text".
+const FOUR: &str = "four-text";
+/// What the finished replies that wait may add to [`BOUND`]: each of them held once.
+const WAITING: usize = (MAX_CONNECTIONS - 1) * MAX_RESPONSE;
+/// Longer than the log holds an entry back in a child that works.
+const LONG: Duration = Duration::from_secs(10);
+
 /// Takes every entry and keeps none.
 struct NoLog;
 
 impl AuditSink for NoLog {
     fn append(&self, _: NewEntry, _: AuditLevel) -> Result<(), AuditError> {
+        Ok(())
+    }
+}
+
+/// What makes the replies of [`FOUR`] wait together. The engine is reached only once the log has
+/// every request: one that came later would wait behind the entry that is held.
+struct Together {
+    /// A permit for each `llm.request` in the log.
+    asked: Semaphore,
+    /// A permit for each reply that was given to its last byte.
+    given: Semaphore,
+    /// The first `llm.response` waits for this, and every entry after it for that one.
+    held: Mutex<Option<mpsc::Receiver<()>>>,
+}
+
+impl AuditSink for Together {
+    fn append(&self, entry: NewEntry, _: AuditLevel) -> Result<(), AuditError> {
+        match entry.event() {
+            "llm.request" => self.asked.add_permits(1),
+            "llm.response" => {
+                let held = self.held.lock().unwrap().take();
+                if let Some(held) = held {
+                    held.recv_timeout(LONG).expect("nobody lets the entry go");
+                }
+            }
+            other => panic!("an entry {other}"),
+        }
         Ok(())
     }
 }
@@ -117,6 +153,13 @@ impl Parts {
             self.at += n;
         }
     }
+
+    /// Whether every byte was given.
+    fn given(&self) -> bool {
+        let left = self.parts.get(self.part..).unwrap_or_default();
+        let rounds: usize = left.iter().map(|p| p.times).sum();
+        self.at == self.piece.len() && self.round == rounds
+    }
 }
 
 /// The stand-in engine as a connection: it drops what it is sent, and answers after that.
@@ -124,6 +167,8 @@ struct Feed {
     parts: Parts,
     asked: bool,
     waits: Option<Waker>,
+    /// Told once, when the last byte was given.
+    together: Option<Arc<Together>>,
 }
 
 impl AsyncRead for Feed {
@@ -137,6 +182,11 @@ impl AsyncRead for Feed {
             return Poll::Pending;
         }
         self.parts.fill(buf);
+        if self.parts.given()
+            && let Some(together) = self.together.take()
+        {
+            together.given.add_permits(1);
+        }
         Poll::Ready(Ok(()))
     }
 }
@@ -163,15 +213,26 @@ impl AsyncWrite for Feed {
     }
 }
 
-/// Gives its one connection.
-struct Once(Mutex<Option<Feed>>);
+/// Gives its connections in turn.
+struct Feeds {
+    feeds: Mutex<Vec<Feed>>,
+    together: Option<Arc<Together>>,
+}
 
-impl Dial for Once {
+impl Dial for Feeds {
     type Stream = Feed;
 
     async fn dial(&self) -> Result<Feed, DialError> {
-        self.0.lock().unwrap().take().ok_or(DialError::Gone)
+        if let Some(together) = &self.together {
+            let _all = together.asked.acquire_many(chats()).await.unwrap();
+        }
+        self.feeds.lock().unwrap().pop().ok_or(DialError::Gone)
     }
+}
+
+/// How many chats [`FOUR`] has.
+fn chats() -> u32 {
+    u32::try_from(MAX_CONNECTIONS).unwrap()
 }
 
 const OPEN: &str = r#"{"choices":[{"index":0,"message":{"role":"assistant","content":""#;
@@ -230,28 +291,40 @@ fn reply(shape: &str) -> (Parts, &'static str) {
     (parts, status)
 }
 
-/// One chat over the whole path; the start of what the harness receives.
-async fn exchange(parts: Parts) -> String {
-    let feed = Feed {
+type Broker = Llm<Engine<Feeds>>;
+
+/// The broker's side of a session whose engine answers with each of `replies`.
+fn broker(replies: Vec<Parts>, together: Option<Arc<Together>>) -> Arc<Broker> {
+    let feed = |parts| Feed {
         parts,
         asked: false,
         waits: None,
+        together: together.clone(),
     };
-    let (engine, _lost) = Engine::begin(
-        Once(Mutex::new(Some(feed))),
-        "m".to_owned(),
-        Limits::default(),
-        CrashReporter::channel().0,
-    );
+    let feeds = Feeds {
+        feeds: Mutex::new(replies.into_iter().map(feed).collect()),
+        together: together.clone(),
+    };
+    let crash = CrashReporter::channel().0;
+    let (engine, _lost) = Engine::begin(feeds, "m".to_owned(), Limits::default(), crash);
     let contents = sallyd::approvals::action::ContentKey::fresh().unwrap();
     let session = "sess-a".to_owned();
-    let record = Recorder::of_session(Arc::new(NoLog), session, contents, AuditLevel::Full);
+    let log: Arc<dyn AuditSink> = match together {
+        Some(together) => together,
+        None => Arc::new(NoLog),
+    };
+    let record = Recorder::of_session(log, session, contents, AuditLevel::Full);
     let settings = Settings {
         model: "m".to_owned(),
         context: 4096,
         schemas: SchemaLimits::default(),
     };
-    let llm = Arc::new(Llm::new(engine, record, settings));
+    Arc::new(Llm::new(engine, record, settings))
+}
+
+/// One chat over the whole path; the start of what the harness receives. It reads on only once
+/// each harness that `started` counts has its own.
+async fn exchange(llm: Arc<Broker>, started: Arc<Barrier>) -> String {
     let (mut harness, server) = tokio::io::duplex(64 * 1024);
     let served = tokio::spawn(llm.serve_stream(server));
     let body = r#"{"messages":[{"role":"user","content":"hi"}]}"#;
@@ -260,11 +333,38 @@ async fn exchange(parts: Parts) -> String {
     harness.write_all((head + body).as_bytes()).await.unwrap();
     let mut start = [0u8; 12];
     harness.read_exact(&mut start).await.unwrap();
+    started.wait().await;
     tokio::io::copy(&mut harness, &mut tokio::io::sink())
         .await
         .unwrap();
     served.await.unwrap();
     String::from_utf8(start.to_vec()).unwrap()
+}
+
+/// As many chats at once as a session has connections. Every reply waits for the entry of the
+/// first, which the log takes only once the last reply was read whole and had its turn.
+async fn four_at_once() {
+    let (let_go, held) = mpsc::channel();
+    let together = Arc::new(Together {
+        asked: Semaphore::new(0),
+        given: Semaphore::new(0),
+        held: Mutex::new(Some(held)),
+    });
+    let replies = (0..MAX_CONNECTIONS).map(|_| reply("text").0).collect();
+    let llm = broker(replies, Some(Arc::clone(&together)));
+    let started = Arc::new(Barrier::new(MAX_CONNECTIONS));
+    let harnesses: Vec<_> = (0..MAX_CONNECTIONS)
+        .map(|_| tokio::spawn(exchange(Arc::clone(&llm), Arc::clone(&started))))
+        .collect();
+    let _all = together.given.acquire_many(chats()).await.unwrap();
+    // Turns for every task that has the last reply in hand, until it waits for its entry too.
+    for _ in 0..32 {
+        tokio::task::yield_now().await;
+    }
+    let_go.send(()).unwrap();
+    for harness in harnesses {
+        assert_eq!(harness.await.unwrap(), "HTTP/1.1 200");
+    }
 }
 
 /// With [`peak::CHILD`] set: takes the batch's reply over the whole path, asserts how it ended
@@ -283,13 +383,21 @@ fn peak_child_of_one_engine_reply() {
         }
         None => batch.as_str(),
     };
-    let (parts, status) = reply(shape);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
-    let got = runtime.block_on(exchange(parts));
-    assert_eq!(got, format!("HTTP/1.1 {status}"), "{shape}");
+    if shape == FOUR {
+        runtime.block_on(four_at_once());
+    } else {
+        let (parts, status) = reply(shape);
+        let one = async { exchange(broker(vec![parts], None), Arc::new(Barrier::new(1))).await };
+        assert_eq!(
+            runtime.block_on(one),
+            format!("HTTP/1.1 {status}"),
+            "{shape}"
+        );
+    }
     peak::report();
 }
 
@@ -318,6 +426,28 @@ fn rt_inf_08_a_whole_reply_is_read_in_bounded_memory() {
             }
         }
     }
+}
+
+/// The replies of all the chats that a session can have at once, each finished one waiting for its
+/// entry and then for a harness that reads only its start.
+#[test]
+fn rt_inf_08_four_whole_replies_are_held_in_bounded_memory() {
+    let kib = |bytes: usize| u64::try_from(bytes / 1024).unwrap();
+    let measure = |batch: &str| peak::measure_with(CHILD, batch, &SETTINGS);
+    let control = measure("short");
+    let one = measure("text").saturating_sub(control);
+    assert!(one <= kib(BOUND), "control: one reply added {one} KiB");
+    let added = measure(FOUR).saturating_sub(control);
+    let (bound, seen) = (kib(BOUND + WAITING), kib(WAITING));
+    println!("one added {one} KiB, {FOUR} {added} KiB of {bound} KiB");
+    assert!(
+        added >= seen,
+        "not held at once: only {added} KiB were seen"
+    );
+    assert!(
+        added <= bound,
+        "{added} KiB over the control's {control} KiB; the bound is {bound} KiB"
+    );
 }
 
 /// With the child variable already set to a batch the child accepts, the memory test still
