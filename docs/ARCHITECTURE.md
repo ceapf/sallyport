@@ -285,9 +285,10 @@ for token with the one the builder writes for the role and network mode; the old
 In `run` mode the relay starts the image's harness command as its child, with no arguments,
 and exits with the child's status; a lost listener kills the child. The bundled image's command is
 the reference harness (`images/harness/harness`). It takes its task from `SALLY_TASK`, and without
-one it ends at once with status 1. The task's text is in no argv of `sallyd`'s or podman's: the
-`create` names the variable alone, and that one podman has the value in its environment, which is
-otherwise fixed. The command line of `sally run` holds it until the run ends (#605). `check_argv`
+one it ends at once with status 1. Its model client never asks again after an error: the error ends
+the run, so it is not hidden, and no further chat is admitted and recorded for it.
+The task's text is in no argv of `sallyd`'s or podman's: the `create` names the variable alone, and
+that one podman has the value in its environment, which is otherwise fixed. The command line of `sally run` holds it until the run ends (#605). `check_argv`
 requires the name once for the harness and refuses it with a value, for another role and for the
 mount-link probe, and any other variable named alone. A podman that has no value for it leaves it
 out and says nothing, so the config check compares the container's with the session's, byte for

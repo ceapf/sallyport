@@ -33,8 +33,8 @@ can:
 The broker and the command line can also launch a sandbox from a manifest, with brokered file
 tools and a shell tool, egress through an allowlist proxy, credentials injected outside the
 sandbox, approvals answered on a terminal, and a hash-chained audit log (`sally audit verify`).
-There is no published sandbox image yet, so today that path is exercised by the test suite,
-which builds its own image.
+No sandbox image is published: the test suite builds one of its own, and the product's are built
+on your machine (below).
 
 `sally chat` asks a model imported into Sallyport's library one prompt, in a session of its own.
 `sally run` gives a task to the agent harness with such a model, in a session of a manifest
