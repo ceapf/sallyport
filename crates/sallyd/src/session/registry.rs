@@ -41,7 +41,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
 use super::accepted;
-use super::alone::{Claimed, Claims, NotAlone};
+use super::alone::{Claimed, Claims, NotAlone, beside};
 use super::cause::{ClientLeft, ended_by, ends_unstarted};
 use super::exit::Exit;
 use super::instance::{Message, RoleLeft, in_stop_order};
@@ -540,6 +540,9 @@ impl Registry {
             return Err(StartError::NotAsked);
         }
         let claimed = self.claims.take(asks).map_err(StartError::Alone)?;
+        // A start that failed gave its claim back, and is among these until its containers are gone.
+        let unconfirmed = self.p.launcher.unconfirmed_containers();
+        beside(&unconfirmed, asks).map_err(StartError::Alone)?;
         // Once, before anything of the session exists. Without a model it has one container, whose
         // memory the validation bounded: a harness comes with a model only (`ModelStart`).
         if let Some(m) = &model {
@@ -1089,6 +1092,11 @@ impl crate::rpc::control_methods::SessionSet for Arc<Registry> {
 
     fn has_harness(&self, id: &str) -> bool {
         Registry::has_harness(self, id)
+    }
+
+    fn may_start(&self, recorded: bool) -> Result<(), NotAlone> {
+        beside(&self.p.launcher.unconfirmed_containers(), recorded)?;
+        self.claims.look(recorded)
     }
 
     fn chat(&self, id: &str) -> Option<Arc<HostChat<Engine<InstanceSocket>>>> {

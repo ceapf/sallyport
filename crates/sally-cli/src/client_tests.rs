@@ -359,6 +359,19 @@ fn note_of(len: usize) -> Frame {
     Ok((json!({"jsonrpc": "2.0", "method": "approval.closed"}), len))
 }
 
+/// The params of a request are those that were given, not a copy of them: what is wiped is then
+/// the one text that there was.
+#[test]
+fn the_params_of_a_request_are_not_copied() {
+    let params = json!({"key": "a text"});
+    let at = |v: &Value| v["key"].as_str().unwrap().as_ptr();
+    let before = at(&params);
+    let req = envelope(7, "m", params);
+    assert_eq!(at(&req["params"]), before);
+    let want = json!({"jsonrpc": "2.0", "id": 7, "method": "m", "params": {"key": "a text"}});
+    assert_eq!(req, want);
+}
+
 /// Every text of a request's params is wiped, wherever it stands: a wiped text is empty. What is
 /// no text stays as it is.
 #[test]

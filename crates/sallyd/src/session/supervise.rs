@@ -434,7 +434,7 @@ impl Registry {
         // stop has for its entries, so a disk that hangs keeps no container; late, `session.stop`
         // has no count and the recording reads as cut.
         let recorded = match recording {
-            Some(r) => record.within(r.close()).await.flatten(),
+            Some(r) => r.close_at_stop(&record).await,
             None => None,
         };
         let stop = Stop {

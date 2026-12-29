@@ -8,7 +8,9 @@ use std::time::Duration;
 use sally_core::hf::names::{RepoId, RepoPath};
 use sally_core::manifest::{FetchWrites, ShellPolicy, Validated};
 use sally_core::secrets::Secret;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, DuplexStream, ReadHalf, WriteHalf, split};
+use tokio::io::{
+    AsyncBufReadExt, AsyncReadExt, BufReader, DuplexStream, ReadHalf, WriteHalf, split,
+};
 
 use super::*;
 use crate::approvals::action::{Action, ActionKey, Bound};
@@ -111,6 +113,10 @@ impl SessionSet for Arc<Fake> {
 
     fn has_harness(&self, id: &str) -> bool {
         self.harnessed.lock().unwrap().iter().any(|h| h == id)
+    }
+
+    fn may_start(&self, _: bool) -> Result<(), crate::session::NotAlone> {
+        Ok(())
     }
 
     fn driver(&self, id: &str) -> Option<Arc<Driver>> {

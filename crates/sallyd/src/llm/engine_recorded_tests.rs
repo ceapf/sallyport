@@ -17,7 +17,9 @@ use super::super::server::{Backend, Llm, Settings};
 use super::*;
 use crate::daemon::crash::{CrashReceiver, CrashReporter};
 use crate::recording::testkit::{Kept, kept};
+use crate::rpc::record::Recorder;
 use crate::rpc::testkit::recorder;
+use crate::sandbox::limit_kit::{Site, bounded};
 
 /// How long a wait that has to end may take.
 const SOON: Duration = Duration::from_secs(10);
@@ -272,6 +274,11 @@ async fn an_answer_that_is_none_is_recorded_as_it_came() {
 
 /// The chat server over the rig's engine.
 fn server(r: Rig) -> (Arc<Llm<Engine<Door>>>, RigLeft) {
+    server_with(r, recorder("s-1").1)
+}
+
+/// [`server`] whose entries go to `record`.
+fn server_with(r: Rig, record: Recorder) -> (Arc<Llm<Engine<Door>>>, RigLeft) {
     let engine = Arc::into_inner(r.engine).unwrap();
     let settings = Settings {
         model: "m".to_owned(),
@@ -279,7 +286,7 @@ fn server(r: Rig) -> (Arc<Llm<Engine<Door>>>, RigLeft) {
         schemas: SchemaLimits::default(),
         streams: false,
     };
-    let server = Llm::new(engine, recorder("s-1").1, settings);
+    let server = Llm::new(engine, record, settings);
     let left = RigLeft {
         conns: r.conns,
         kept: r.kept,
@@ -342,6 +349,28 @@ async fn a_dropped_chat_is_answered_once_its_end_is_written() {
         assert_eq!(frames[1], (Kind::End, end.as_bytes().to_vec()), "{name}");
         assert_eq!(told(&asked).unwrap()["answer"], 1, "{name}");
     }
+}
+
+/// A stop does not wait for a disk that hangs: a chat that it cuts is answered within the stop's
+/// limit, while its end's frame still waits. That it waits for one that does not hang is held by
+/// [`a_dropped_chat_is_answered_once_its_end_is_written`].
+#[tokio::test]
+async fn a_stop_waits_for_a_chats_end_no_longer_than_its_limit() {
+    let site = Site::make("recorded-chat-hangs");
+    let limited = recorder("s-1").1.ending_in(site.ending());
+    let (server, mut r) = server_with(rig("hangs").await, limited);
+    let asked = chat("hi");
+    let asking = tokio::spawn({
+        let (server, asked) = (Arc::clone(&server), asked.clone());
+        async move { server.ask(asked, pending()).await }
+    });
+    let mut conn = soon(r.conns.recv()).await.unwrap();
+    request(&mut conn).await;
+    let _held = r.kept.recording.hangs();
+    server.stop.send_replace(true);
+    let answered = bounded(asking).await.unwrap();
+    assert!(matches!(answered, Asked::Stopped));
+    assert!(told(&asked).unwrap().get("answer").is_none());
 }
 
 /// A chat whose asker went while its request was being written is not sent, and has its end.

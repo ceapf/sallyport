@@ -24,7 +24,7 @@ use sally_core::audit::Actor;
 use sally_core::manifest::HostEnv;
 use sally_proto::{Closed, Flood, notification};
 use serde_json::{Map, Value, json};
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::UnixStream;
 use tokio::sync::{Semaphore, watch};
 use zeroize::Zeroizing;
@@ -37,7 +37,7 @@ use super::control_methods::{
 };
 use super::control_run::Run;
 use super::drive::{Driver, Seat};
-use super::frame::{self, Frame};
+use super::frame::{self, Frame, Wiping};
 use super::listen::{self, Peer, Server, until_true};
 use super::message::{self, INVALID_PARAMS, INVALID_REQUEST, Id, METHOD_NOT_FOUND, Message};
 use super::rate::Rate;
@@ -211,7 +211,7 @@ impl<S: SessionSet> Control<S> {
         conn: &mut Conn,
     ) {
         let (r, mut w) = tokio::io::split(stream);
-        let mut reader = BufReader::new(r);
+        let mut reader = Wiping::over(r);
         let stopped = until_true(self.stop.subscribe());
         tokio::pin!(stopped);
         loop {

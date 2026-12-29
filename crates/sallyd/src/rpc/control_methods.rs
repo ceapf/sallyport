@@ -43,7 +43,7 @@ use crate::approvals::queue::who;
 use crate::approvals::{Client, Desk, Seen};
 use crate::llm::server::Backend;
 use crate::sandbox::{ChangesError, SessionId, session_changes};
-use crate::session::{ChatSource, ClientLeft, SessionInfo, StartError, StopOutcome};
+use crate::session::{ChatSource, ClientLeft, NotAlone, SessionInfo, StartError, StopOutcome};
 use crate::tools::shell::Streamer;
 
 /// `sessions.list`, `sessions.changes` and `approvals.list` per second, daemon-wide.
@@ -90,6 +90,10 @@ pub trait SessionSet: Clone + Send + Sync + 'static {
     /// The host's door to the model of session `id`: only a session with a model of the library
     /// and no harness has one, from when its engine is served.
     fn chat(&self, id: &str) -> Option<Arc<HostChat<Self::Model>>>;
+    /// Whether a session, `recorded` or not, may start beside those that are there. The start looks
+    /// again; this one spares a create that cannot start the hash of its model, and its key that
+    /// time in memory.
+    fn may_start(&self, recorded: bool) -> Result<(), NotAlone>;
     /// Starts a session from the validator's whole verdict `validated` (the manifest with its
     /// warnings, so none can be dropped by omission), its chats answered by `source`. Told
     /// through `left` that its client left, the start ends its session.

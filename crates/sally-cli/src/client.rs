@@ -268,7 +268,7 @@ impl Client {
 /// instead, sending nothing. The frame and the texts of `params` are wiped: a create may hold the
 /// key of a recording. What a growing frame leaves behind is not.
 fn request(id: i64, method: &str, params: Value) -> Result<Zeroizing<Vec<u8>>, Error> {
-    let mut req = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+    let mut req = envelope(id, method, params);
     let line = serde_json::to_vec(&req);
     wipe(&mut req);
     let mut line = Zeroizing::new(line.map_err(|_| Error::Unexpected)?);
@@ -277,6 +277,16 @@ fn request(id: i64, method: &str, params: Value) -> Result<Zeroizing<Vec<u8>>, E
     }
     line.push(b'\n');
     Ok(line)
+}
+
+/// The request with `params` moved into it: inside `json!` they would be copied, and the texts of
+/// the first ones dropped as they are.
+fn envelope(id: i64, method: &str, params: Value) -> Value {
+    let mut req = json!({"jsonrpc": "2.0", "id": id, "method": method});
+    if let Some(members) = req.as_object_mut() {
+        members.insert("params".to_owned(), params);
+    }
+    req
 }
 
 /// Wipes every text of `v`, the names of its members aside.

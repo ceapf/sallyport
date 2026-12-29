@@ -1,15 +1,21 @@
 //! A recorded session lives alone: it does not start beside another session, and none starts beside
-//! it, so that no other sandbox runs while its key is in memory. A session counts from before
-//! anything of it exists until nothing of it is left, one whose start fails too.
+//! it, so that no other session's sandbox runs while its key is in use. A session counts from
+//! before anything of it exists until it is listed no more. What a failed start may have left
+//! behind counts too, for as long as the launcher has not seen its containers go.
+//!
+//! One thing is not held: a closing that a disk hangs up keeps the key past its session's end.
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// Why a session may not start beside those that live.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum NotAlone {
     /// It is to be recorded, and there is another one.
     #[error("a recorded session runs alone, and another session is there: stop it first")]
     Others,
+    /// It is to be recorded, and containers of these sessions may still be there.
+    #[error("a recorded session runs alone, and containers of {0} are still being removed")]
+    Leftover(String),
     /// The one that lives is recorded.
     #[error("a recorded session is there, which runs alone: stop it first")]
     Recorded,
@@ -18,9 +24,9 @@ pub enum NotAlone {
 impl NotAlone {
     /// The reason in the refusal and its entry.
     #[must_use]
-    pub const fn reason(self) -> &'static str {
+    pub const fn reason(&self) -> &'static str {
         match self {
-            Self::Others => "recording-not-alone",
+            Self::Others | Self::Leftover(_) => "recording-not-alone",
             Self::Recorded => "recorded-session-live",
         }
     }
@@ -32,23 +38,52 @@ struct Held {
     recorded: bool,
 }
 
+impl Held {
+    /// Whether one more, `recorded` or not, may stand beside these.
+    const fn admits(&self, recorded: bool) -> Result<(), NotAlone> {
+        if self.recorded {
+            return Err(NotAlone::Recorded);
+        }
+        if recorded && self.sessions > 0 {
+            return Err(NotAlone::Others);
+        }
+        Ok(())
+    }
+}
+
+/// Whether a session, `recorded` or not, may start while the containers of `unconfirmed` may still
+/// be there: the ids that the launcher has.
+///
+/// # Errors
+/// [`NotAlone::Leftover`].
+pub(super) fn beside(unconfirmed: &[String], recorded: bool) -> Result<(), NotAlone> {
+    if recorded && !unconfirmed.is_empty() {
+        return Err(NotAlone::Leftover(unconfirmed.join(", ")));
+    }
+    Ok(())
+}
+
 /// The sessions that count now.
 #[derive(Debug, Clone, Default)]
 pub(super) struct Claims(Arc<Mutex<Held>>);
 
 impl Claims {
+    /// Whether one more session, `recorded` or not, may start now. It may be otherwise by the time
+    /// it starts: [`take`](Self::take) decides.
+    ///
+    /// # Errors
+    /// [`NotAlone`].
+    pub(super) fn look(&self, recorded: bool) -> Result<(), NotAlone> {
+        self.held().admits(recorded)
+    }
+
     /// Counts one more session, `recorded` or not, looked at and taken in one step.
     ///
     /// # Errors
     /// [`NotAlone`]; nothing is counted.
     pub(super) fn take(&self, recorded: bool) -> Result<Claimed, NotAlone> {
         let mut held = self.held();
-        if held.recorded {
-            return Err(NotAlone::Recorded);
-        }
-        if recorded && held.sessions > 0 {
-            return Err(NotAlone::Others);
-        }
+        held.admits(recorded)?;
         held.sessions = held.sessions.saturating_add(1);
         held.recorded = recorded;
         Ok(Claimed(self.clone()))
@@ -92,6 +127,31 @@ mod tests {
         // A refused one has left nothing behind.
         drop(claims.take(false).unwrap());
         drop(claims.take(true).unwrap());
+    }
+
+    /// A look says what a claim would, and counts nothing.
+    #[test]
+    fn a_look_claims_nothing() {
+        let claims = Claims::default();
+        claims.look(true).unwrap();
+        let plain = claims.take(false).unwrap();
+        claims.look(false).unwrap();
+        assert_eq!(claims.look(true), Err(NotAlone::Others));
+        drop(plain);
+        claims.look(true).unwrap();
+        let _recorded = claims.take(true).unwrap();
+        assert_eq!(claims.look(false), Err(NotAlone::Recorded));
+    }
+
+    /// Only a recorded one waits for what a failed start left behind, and is told whose it is.
+    #[test]
+    fn a_recorded_session_does_not_start_beside_what_was_left_behind() {
+        let left = ["s-1".to_owned(), "s-2".to_owned()];
+        beside(&[], true).unwrap();
+        beside(&left, false).unwrap();
+        let refused = beside(&left, true).unwrap_err();
+        assert_eq!(refused.reason(), "recording-not-alone");
+        assert!(refused.to_string().contains("s-1, s-2"), "{refused}");
     }
 
     /// Of many that ask at one moment, one recorded session gets in, or others and no recorded one.

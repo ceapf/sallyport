@@ -14,12 +14,15 @@ use tokio::time::Instant;
 
 use super::body::LeftOut;
 use super::engine::{CHAT, Dial, Inner, Loss, Stopped, UNWRITTEN};
-use super::server::{BACKEND_ERROR, BackendError, Reply};
+use super::server::{BACKEND_ERROR, BackendError, MAX_RESPONSE, Reply};
 use super::{engine_reply, engine_wire};
 use crate::recording::{RecordFault, Recording, Writing};
 
 /// The task of one chat, as a crash names it.
 const CHAT_TASK: &str = "engine.recorded";
+
+/// A reply that the engine may send fits into a frame.
+const _: () = assert!(MAX_RESPONSE <= Kind::Answer.most());
 
 /// One recorded chat with the engine's place.
 pub(super) struct RecordedChat {

@@ -35,9 +35,10 @@ use file::{FileError, RecordFile};
 use crate::approvals::action::hex;
 use crate::daemon::crash::join_text;
 use crate::oplog::Oplog;
+use crate::rpc::record::Recorder;
 
 /// The most bytes of a recording.
-pub const MAX_FILE: u64 = 64 * 1024 * 1024;
+const MAX_FILE: u64 = 64 * 1024 * 1024;
 /// The oplog component.
 const LOG: &str = "recording";
 
@@ -259,9 +260,23 @@ impl Recording {
         self.0.closing.store(true, Ordering::SeqCst);
         let inner = Arc::clone(&self.0);
         async move {
+            let of = Arc::clone(&inner);
             let closed = tokio::task::spawn_blocking(move || inner.close()).await;
-            closed.ok().flatten()
+            closed.unwrap_or_else(|e| {
+                of.failed(join_text(&e));
+                None
+            })
         }
+    }
+
+    /// [`close`](Self::close) at the session's stop, in what `record`'s limit leaves that: a disk
+    /// that hangs keeps no container running. Late, it goes on by itself and is as one that failed.
+    pub(crate) async fn close_at_stop(&self, record: &Recorder) -> Option<Closed> {
+        let closed = record.within(self.close()).await;
+        closed.unwrap_or_else(|| {
+            self.0.failed("it was not closed in the stop's time");
+            None
+        })
     }
 }
 
@@ -279,7 +294,7 @@ impl Inner {
             return Err(self.failed("an earlier write panicked"));
         };
         if self.closing.load(Ordering::SeqCst) {
-            return Err(self.failed("a frame came after the session's stop"));
+            return Err(self.failed("a frame came after the recording was full or closed"));
         }
         // Taken: it comes back only with a frame that is whole and synced.
         let Some(mut open) = state.take() else {
@@ -287,6 +302,10 @@ impl Inner {
         };
         if kind == Kind::Request && !fits(open.file.written(), text.len()) {
             *state = Some(open);
+            // It ends the session: a shorter chat that waits is not to come in before that.
+            self.closing.store(true, Ordering::SeqCst);
+            let fields = [("session", self.session.as_str())];
+            self.log.warn(LOG, "the recording is full", &fields);
             return Err(RecordFault::Full);
         }
         let sealed = open

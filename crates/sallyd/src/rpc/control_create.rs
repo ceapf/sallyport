@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use sally_core::audit::Actor;
-use sally_core::manifest::load;
+use sally_core::manifest::{AuditRecord, load};
 use sally_core::model::hash::Digest;
 use sally_core::secrets::StoreNames;
 use sally_core::text::escape_capped;
@@ -279,6 +279,11 @@ impl<S: SessionSet> Control<S> {
         };
         // Before the model is hashed, and before a session has an id.
         let record = validated.manifest.manifest().audit.record;
+        let recorded = record == AuditRecord::Conversation;
+        if let Err(e) = self.p.sessions.may_start(recorded) {
+            let detail = e.to_string();
+            return self.refuse_create(e.reason(), &detail, client).await;
+        }
         let recording = match self
             .recording_of(record, p.recording, library.is_some(), client)
             .await

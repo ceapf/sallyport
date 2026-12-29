@@ -5,6 +5,8 @@ use std::time::Duration;
 
 use super::testkit::{KEY, LOCKED, kept, start};
 use super::*;
+use crate::rpc::testkit::recorder;
+use crate::sandbox::limit_kit::{Site, bounded};
 use sally_core::recording::open;
 
 /// The file's header has the session, the locked key and random bytes of its own, and nothing of the
@@ -144,6 +146,51 @@ async fn a_close_waits_for_a_frame_and_lets_none_begin() {
     // Closed: a second close has nothing, and no frame comes after it.
     assert_eq!(k.recording.close().await, None);
     assert_eq!(k.frames().len(), 1);
+}
+
+/// A disk that hangs holds up a stop's close for no longer than the stop's limit, and what it
+/// answers then is a recording that is not whole. Control: in-test, first, a close that nothing
+/// holds up has its count.
+#[tokio::test]
+async fn a_close_at_a_stop_waits_no_longer_than_the_stops_limit() {
+    let limited = |site: &Site| recorder("s-1").1.ending_in(site.ending());
+    let k = kept("in-time").await;
+    let site = Site::make("recording-in-time");
+    let closed = k.recording.close_at_stop(&limited(&site)).await;
+    assert_eq!(closed.unwrap().frames, 0, "control");
+
+    let k = kept("hangs").await;
+    let site = Site::make("recording-hangs");
+    let _held = k.recording.hangs();
+    let closed = bounded(k.recording.close_at_stop(&limited(&site))).await;
+    assert_eq!(closed, None);
+}
+
+/// A recording that was full takes no chat any more, not one that would fit either: it ends the
+/// session, and what is in it closes whole.
+#[tokio::test]
+async fn a_full_recording_takes_no_shorter_chat() {
+    const MIB: usize = 1024 * 1024;
+    let k = kept("no-shorter").await;
+    // 45 MiB: the longest chat and answer, 21, do not fit any more, and a short one's 16 do.
+    for (kind, mib) in [
+        (Kind::Request, 5),
+        (Kind::Answer, 16),
+        (Kind::Request, 5),
+        (Kind::Answer, 16),
+        (Kind::Answer, 3),
+    ] {
+        let text = Bytes::from(vec![b'x'; mib * MIB]);
+        k.recording.frame(kind, text).await.unwrap();
+    }
+    let written = std::fs::metadata(&k.path).unwrap().len();
+    assert!(fits(written, 2) && !fits(written, 5 * MIB));
+    let longest = Bytes::from(vec![b'x'; 5 * MIB]);
+    let refused = k.recording.frame(Kind::Request, longest).await;
+    assert_eq!(refused, Err(RecordFault::Full));
+    let short = k.recording.frame(Kind::Request, "hi".into()).await;
+    assert_eq!(short, Err(RecordFault::Failed));
+    assert_eq!(k.recording.close().await.unwrap().frames, 5);
 }
 
 /// The close looks at the file once more: what was done to it after the last frame is found.
