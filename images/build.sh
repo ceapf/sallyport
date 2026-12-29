@@ -404,6 +404,11 @@ _sources() {
       printf 'compile.sh 644 %s\n' "$src/$img/compile.sh"
       printf 'tables.cpp 644 %s\n' "$src/$img/tables.cpp"
       ;;
+    engine-gpu)
+      printf 'compile.sh 644 %s\n' "$src/$img/compile.sh"
+      printf 'libc-header-start.h 644 %s\n' "$src/$img/libc-header-start.h"
+      printf 'tables.cpp 644 %s\n' "$src/engine/tables.cpp"
+      ;;
     inference) printf 'llama-server 755 %s\n' "$entry" ;;
     *) printf 'sally-shim 755 %s\n' "$entry" ;;
   esac

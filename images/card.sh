@@ -10,6 +10,14 @@
 CARD_IMAGES=(engine-gpu inference-gpu)
 # The inputs that both engines are built from; each stands in both files.
 CARD_SHARED=(compiler engine-source cmake)
+# What the image holds beside the engine, from the compiler's base: the loader, and the C libraries
+# that the engine or a file of the graphics driver names. The driver's files come with the machine.
+CARD_LIBS=(ld-linux-x86-64.so.2 libc.so.6 libm.so.6 libdl.so.2 libpthread.so.0 librt.so.1)
+# What the engine's help writes to stderr where there is no driver: compared with the committed
+# file images/engine-gpu/help-stderr, never passed over.
+CARD_NOTES=help-stderr
+# The most bytes one output of the card's compile image may hold.
+CARD_FILE_MAX_BYTES=536870912
 
 # is_card <image>: whether the image is one of the card's.
 is_card() {

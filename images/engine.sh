@@ -66,12 +66,14 @@ engine_commit() {
   printf '%s' "$commit"
 }
 
-# engine_outputs <helper> <ref> <dir>: copies the engine and its tables out of the image into
-# <dir>, from outside (`podman unshare`): each one a regular file with no link on its path, no
-# set-id bit and 1 to ENGINE_FILE_MAX_BYTES bytes, copied under a temporary name and renamed.
+# engine_outputs <helper> <ref> <dir> <image> <max bytes> <file>...: copies the files, the engine
+# and its tables, out of the image into <dir>, from outside (`podman unshare`): each one a regular
+# file with no link on its path, no set-id bit and 1 to <max> bytes, copied under a temporary name
+# and renamed.
 engine_outputs() (
   set -euo pipefail
-  local helper="$1" ref="$2" dir="$3" mounted
+  local helper="$1" ref="$2" dir="$3" img="$4" max="$5" mounted
+  shift 5
   mkdir -p "$dir" || exit 1
   # shellcheck disable=SC2016 # expanded by the shell inside podman unshare
   if ! mounted="$("$helper" unshare /bin/sh -c "$FIRST_LINK_SH"'
@@ -93,11 +95,11 @@ engine_outputs() (
       chmod 644 -- "$d/.$f.tmp"
       mv -f -T -- "$d/.$f.tmp" "$d/$f"
     done
-  ' sh "$ref" "$dir" "$ENGINE_OUT" "$ENGINE_FILE_MAX_BYTES" llama-server "${ENGINE_TABLES[@]}")"; then
-    echo "images: engine: its outputs were not taken from the image" >&2
+  ' sh "$ref" "$dir" "$ENGINE_OUT" "$max" "$@")"; then
+    echo "images: $img: its outputs were not taken from the image" >&2
     exit 1
   fi
-  no_mount_left "$helper" engine "$mounted"
+  no_mount_left "$helper" "$img" "$mounted"
 )
 
 # as_committed <image> <committed file> <read file>: the two are the same bytes. Else the first
@@ -111,25 +113,32 @@ as_committed() {
   return 1
 }
 
-# build_engine <pins> <src> <out> <inputs> <helper> <mounts file> <model file> <repo> <tag prefix>:
-# compiles the engine and leaves it with its tables in <out>/engine/, and beside them the record:
-# the commit and the image, the files of the context and the outputs with their sha256. Every
-# output is read again and compared on every run, whether the image was built now or before
-# (#437). Any failure leaves no images.lock and no record.
+# build_engine <pins> <src> <out> <inputs> <helper> <mounts file> <model file> <repo> <tag prefix>
+# [<image>]: compiles the engine and leaves it with its tables in <out>/<image>/, and beside them
+# the record: the commit and the image, the files of the context and the outputs with their sha256.
+# <image> is `engine`, or `engine-gpu` for the graphics card's (images/card.sh), whose tables are
+# compared with the same snapshots. Every output is read again and compared on every run, whether
+# the image was built now or before (#437). Any failure leaves no images.lock and no record.
 build_engine() (
   set -euo pipefail
-  local pins="$1" src="$2" out="$3" inputs="$4" helper="$5" mounts="$6" model="$7" repo="$8"
-  local prefix="$9" dir="$3/engine"
+  local src="$2" out="$3" inputs="$4" helper="$5" mounts="$6" model="$7" repo="$8" prefix="$9"
+  local img="${10:-engine}" pins dir="$3/${10:-engine}" max="$ENGINE_FILE_MAX_BYTES"
   local commit contract line ctx key held name i base="" tag digest sha t rec=()
+  local files=(llama-server "${ENGINE_TABLES[@]}")
+  if is_card "$img"; then
+    max="$CARD_FILE_MAX_BYTES"
+    files+=("${CARD_LIBS[@]}" "$CARD_NOTES")
+  fi
   # Every step's failure is checked explicitly: a caller's `||` turns off `set -e` in here.
-  retire_lock "$out" engine/record || exit 1
+  retire_lock "$out" "$img/record" || exit 1
+  pins="$(pins_of "$1" "$img")" || exit 1
   read_pins "$pins" || exit 1
   commit="$(engine_commit "$src" "$model")" || exit 1
   contract="$(read_contract "$src/contract")" || exit 1
-  line="$(assemble "$pins" "$src" engine "" "$inputs" "$out")" || exit 1
+  line="$(assemble "$pins" "$src" "$img" "" "$inputs" "$out")" || exit 1
   read -r ctx key <<<"$line"
-  held="$(context_at_use "$pins" "$src" engine "" "$inputs" "$ctx")" || exit 1
-  bash "$IMAGES_SRC/check-containerfile.sh" "$ctx/Containerfile" "$pins" engine "$src/bases" ||
+  held="$(context_at_use "$pins" "$src" "$img" "" "$inputs" "$ctx")" || exit 1
+  bash "$IMAGES_SRC/check-containerfile.sh" "$ctx/Containerfile" "$pins" "$img" "$src/bases" ||
     exit 1
   # The file names exactly one pinned base; an ONBUILD trigger in it would be a step of ours.
   for i in "${!PIN_BASE_REFS[@]}"; do
@@ -139,28 +148,31 @@ build_engine() (
     fi
   done
   if [[ -z "$base" ]]; then
-    echo "images: engine: no line is FROM and a pinned base reference" >&2
+    echo "images: $img: no line is FROM and a pinned base reference" >&2
     exit 1
   fi
-  name="${repo//\{\}/engine}"
+  name="${repo//\{\}/$img}"
   tag="$name:$prefix$key"
   if ! "$helper" image exists "$tag"; then
     build_context "$helper" "$mounts" "$ctx" "$tag" "$contract" || exit 1
   fi
   digest="$("$helper" image inspect --format '{{.Digest}}' "$tag")" || exit 1
   if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
-    echo "images: engine: digest '$digest'" >&2
+    echo "images: $img: digest '$digest'" >&2
     exit 1
   fi
-  engine_outputs "$helper" "$name@$digest" "$dir" || exit 1
+  engine_outputs "$helper" "$name@$digest" "$dir" "$img" "$max" "${files[@]}" || exit 1
   for t in "${ENGINE_TABLES[@]}"; do
-    as_committed engine "$src/engine/$t" "$dir/$t" || exit 1
+    as_committed "$img" "$src/engine/$t" "$dir/$t" || exit 1
   done
+  if is_card "$img"; then
+    as_committed "$img" "$src/$img/$CARD_NOTES" "$dir/$CARD_NOTES" || exit 1
+  fi
   rec+=("engine $commit $name@$digest")
   while IFS= read -r line; do
-    rec+=("context engine $line")
+    rec+=("context $img $line")
   done <<<"$held"
-  for t in llama-server "${ENGINE_TABLES[@]}"; do
+  for t in "${files[@]}"; do
     sha="$(_sha "$dir/$t")" || exit 1
     rec+=("output $t $sha")
   done
