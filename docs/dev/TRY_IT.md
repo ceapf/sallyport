@@ -309,6 +309,39 @@ with the value that `sally manifest summary <file> --model <name>` prints last. 
 manifest and the model, so it is not the hash of section 8. Read the summary, then copy the value:
 never compute it in the line that launches, and never use one that came with a manifest.
 
+### Keep the conversation
+
+A run can keep all that its model was sent and said, locked for a key of yours. Make the key pair
+once, with a long passphrase; the new file is the only thing that opens a recording:
+
+```sh
+sally recording setup ~/recordings.key
+```
+
+Then add this to a copy of the example manifest, and run it as above:
+
+```yaml
+audit:
+  record: conversation
+```
+
+The audit log and the staged files are not locked. When the run has ended, check the recording
+against the audit log, which needs no key, and read it:
+
+```sh
+sally recording verify <id>
+sally recording show <id> --key ~/recordings.key
+```
+
+```text
+session <id>: 4 frames, each whole and in its place
+fits the log, not proven against someone with your account
+```
+
+`show` needs `sallyd` and no live session; start none meanwhile. Every character that is not plain text is shown as an
+escape, line ends too. Keep the key file off this computer afterwards: `show --file` reads a
+recording that you took elsewhere.
+
 ## 10. What is refused
 
 ```sh

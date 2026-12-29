@@ -1,7 +1,7 @@
 //! `sally recording setup`: has `sally-keys` make the owner's key pair for recordings of a session's
 //! conversation ([`program`]), puts the public half into `config.toml` and the private half, locked
 //! with a passphrase, into a new file that the user names. What a recorded session's create takes
-//! from it is in [`session`].
+//! from it is in [`session`], and the commands that read a recording are in [`read`].
 //!
 //! It leaves both halves or neither. The private half is written first and tried, by opening a
 //! sample with its file; only a pair that works is configured, and when it cannot be, the file goes
@@ -24,6 +24,7 @@ use crate::{EXIT_FAILED, EXIT_OK, EXIT_REFUSED, clean};
 
 pub mod keys;
 pub mod program;
+pub mod read;
 pub mod session;
 
 use keys::{PublicKey, SessionKey};
@@ -49,10 +50,7 @@ pub fn setup(s: Setup<'_>, o: &mut Out<'_>) -> u8 {
     let (config, key_file) = (s.config, s.key_file);
     let public = match make(s) {
         Ok(public) => public,
-        Err(stop) => {
-            let _ = writeln!(o.err, "sally: {}", clean::line(&stop.text).text);
-            return stop.code;
-        }
+        Err(stop) => return stopped(&stop, o.err),
     };
     let shown = |path: &Path| clean::line(&path.display().to_string()).text;
     let said = writeln!(
@@ -62,8 +60,8 @@ pub fn setup(s: Setup<'_>, o: &mut Out<'_>) -> u8 {
          private key: {}, locked with your passphrase\n\
          Write the SHA-256 down, and keep this file off this computer: a lost key means lost \
          recordings, and so does a lost passphrase.\n\
-         A run is recorded when its manifest has `audit.record: conversation`. No command opens a \
-         recording yet.",
+         A run is recorded when its manifest has `audit.record: conversation`; `sally recording \
+         show` opens it with this file.",
         public.fingerprint(),
         shown(config),
         shown(key_file),
@@ -116,22 +114,24 @@ fn same_folder(a: &Path, b: &Path) -> bool {
     folder(a).is_some_and(|a| folder(b) == Some(a))
 }
 
+/// Why there is no passphrase, as `e` says it of a secret's value.
+fn why_no_passphrase(e: &ValueError) -> String {
+    match e {
+        ValueError::Empty => "no passphrase was given".to_owned(),
+        ValueError::Cancelled => "cancelled".to_owned(),
+        ValueError::TooLongForTerminal => {
+            format!("the passphrase is too long (over {TTY_MAX_VALUE_BYTES} bytes)")
+        }
+        e => e.to_string(),
+    }
+}
+
 /// The passphrase, asked twice.
 fn passphrase(ask: AskHidden<'_>) -> Result<Zeroizing<String>, Stop> {
     let mut asked = |prompt: &str| {
-        ask(prompt).map_err(|e| {
-            let why = match &e {
-                ValueError::Empty => "no passphrase was given".to_owned(),
-                ValueError::Cancelled => "cancelled".to_owned(),
-                ValueError::TooLongForTerminal => {
-                    format!("the passphrase is too long (over {TTY_MAX_VALUE_BYTES} bytes)")
-                }
-                e => e.to_string(),
-            };
-            Stop {
-                code: e.exit_code(),
-                text: format!("{why}; nothing was made"),
-            }
+        ask(prompt).map_err(|e| Stop {
+            code: e.exit_code(),
+            text: format!("{}; nothing was made", why_no_passphrase(&e)),
         })
     };
     let first = asked("passphrase for the private key (not shown): ")?;
@@ -172,11 +172,17 @@ fn configure(config: &Path, mut tried: Tried<'_>) -> Result<PublicKey, Stop> {
     }
 }
 
-/// Why nothing was made: the exit code and what to say.
+/// Why a command of these ended before it was done: the exit code and what to say.
 #[derive(Debug)]
 struct Stop {
     code: u8,
     text: String,
+}
+
+/// Says why a command ended; its exit code.
+fn stopped(stop: &Stop, err: &mut dyn Write) -> u8 {
+    let _ = writeln!(err, "sally: {}", clean::line(&stop.text).text);
+    stop.code
 }
 
 impl Stop {
@@ -286,10 +292,11 @@ impl<'a> Made<'a> {
         let locked = program
             .lock(&public, &sample)
             .map_err(|e| wrong(&e.to_string()))?;
-        match open_with(program, self.path, passphrase, &locked) {
+        let opened = KeyFile::read(self.path).and_then(|f| f.open(program, passphrase, &locked));
+        match opened {
             Ok(back) if back.is(&sample) => Ok(Tried { made: self, public }),
             Ok(_) => Err(wrong("it opens something else")),
-            Err(e) => Err(wrong(&e)),
+            Err(e) => Err(wrong(&e.to_string())),
         }
     }
 }
@@ -314,48 +321,113 @@ fn is_private(mode: u32) -> bool {
     mode & 0o7777 == 0o600
 }
 
-/// The session's key in `locked`, opened by `program` with the private key's file `path` and its
-/// `passphrase`.
-///
-/// # Errors
-/// What is wrong, and the file if it is the file.
-pub fn open_with(
-    program: &Program,
-    path: &Path,
-    passphrase: &str,
-    locked: &[u8],
-) -> Result<SessionKey, String> {
-    let named = |why: &dyn std::fmt::Display| format!("{}: {why}", path.display());
-    let file = read_key_file(path).map_err(|why| named(&why))?;
-    program
-        .open(passphrase, &file, locked)
-        .map_err(|e| match e {
-            ProgramError::Passphrase | ProgramError::File => named(&e),
-            e => e.to_string(),
-        })
+/// Why a session's key was not opened.
+#[derive(Debug, thiserror::Error)]
+pub enum OpenError {
+    /// The private key's file cannot be read.
+    #[error("{0}: {1}")]
+    Unread(String, #[source] Unread),
+    /// That file, or its passphrase, is of no use.
+    #[error("{0}: {1}")]
+    File(String, #[source] ProgramError),
+    /// It is not the file.
+    #[error(transparent)]
+    Program(ProgramError),
 }
 
-/// The bytes of the regular file `path`, no link followed, at most [`MAX_FILE_BYTES`].
-fn read_key_file(path: &Path) -> Result<Vec<u8>, String> {
+impl OpenError {
+    /// 1 when what was given does not fit together, 2 when that was not found out.
+    #[must_use]
+    pub const fn exit_code(&self) -> u8 {
+        match self {
+            Self::File(..) | Self::Program(ProgramError::Locked) => EXIT_REFUSED,
+            Self::Unread(..) | Self::Program(_) => EXIT_FAILED,
+        }
+    }
+}
+
+/// The private key's file as it was read. It is locked: no secret without its passphrase.
+/// But whoever has its bytes can try passphrases, so its `Debug` has none of them.
+pub struct KeyFile {
+    name: String,
+    bytes: Vec<u8>,
+}
+
+impl std::fmt::Debug for KeyFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KeyFile")
+            .field("name", &self.name)
+            .finish_non_exhaustive()
+    }
+}
+
+impl KeyFile {
+    /// The file `path`.
+    ///
+    /// # Errors
+    /// [`OpenError::Unread`].
+    pub fn read(path: &Path) -> Result<Self, OpenError> {
+        let name = path.display().to_string();
+        match read_regular(path, MAX_FILE_BYTES) {
+            Ok(bytes) => Ok(Self { name, bytes }),
+            Err(why) => Err(OpenError::Unread(name, why)),
+        }
+    }
+
+    /// The session's key in `locked`, opened by `program` with this and its `passphrase`.
+    ///
+    /// # Errors
+    /// [`OpenError`], which names this file if it is this file.
+    pub fn open(
+        &self,
+        program: &Program,
+        passphrase: &str,
+        locked: &[u8],
+    ) -> Result<SessionKey, OpenError> {
+        let opened = program.open(passphrase, &self.bytes, locked);
+        opened.map_err(|e| match e {
+            ProgramError::Passphrase | ProgramError::File => OpenError::File(self.name.clone(), e),
+            e => OpenError::Program(e),
+        })
+    }
+}
+
+/// Why a file was not read.
+#[derive(Debug, thiserror::Error)]
+pub enum Unread {
+    /// Its name is a link.
+    #[error("a symlink is not followed")]
+    Link,
+    /// It is a folder, a pipe or the like.
+    #[error("not a regular file")]
+    NotRegular,
+    /// It is longer than what it stands for can be.
+    #[error("is larger than {0} bytes")]
+    TooLarge(usize),
+    /// A call failed.
+    #[error("{0}")]
+    Io(#[from] std::io::Error),
+}
+
+/// The bytes of the regular file `path`, no link followed, at most `most`.
+fn read_regular(path: &Path, most: usize) -> Result<Vec<u8>, Unread> {
     // NONBLOCK: a FIFO is refused below instead of waited for.
     let flags = OFlags::RDONLY
         .union(OFlags::NOFOLLOW)
         .union(OFlags::NONBLOCK);
     let fd = sally_core::fd::open(path, flags, Mode::empty()).map_err(|e| match e {
-        rustix::io::Errno::LOOP => "a symlink is not followed".to_owned(),
-        e => e.to_string(),
+        rustix::io::Errno::LOOP => Unread::Link,
+        e => Unread::Io(e.into()),
     })?;
     let file = File::from(fd);
-    if !file.metadata().map_err(|e| e.to_string())?.is_file() {
-        return Err("not a regular file".to_owned());
+    if !file.metadata()?.is_file() {
+        return Err(Unread::NotRegular);
     }
     let mut bytes = Vec::new();
-    let max = u64::try_from(MAX_FILE_BYTES).unwrap_or(u64::MAX);
-    file.take(max.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .map_err(|e| e.to_string())?;
-    if bytes.len() > MAX_FILE_BYTES {
-        return Err(format!("is larger than {MAX_FILE_BYTES} bytes"));
+    let max = u64::try_from(most).unwrap_or(u64::MAX);
+    file.take(max.saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.len() > most {
+        return Err(Unread::TooLarge(most));
     }
     Ok(bytes)
 }
