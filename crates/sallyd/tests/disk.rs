@@ -820,7 +820,12 @@ fn rt_ag_09_no_unpause_thaws_what_the_floor_froze() {
         gates.set(&["after-pause", "hold-kill", "hold-rm"]);
         let hog = Fill::at(x.f.root.join("hog"));
         hog.down_to(floor + PACED_ROOM);
-        until("a measurement", || gates.noted("pause done") > 0).await;
+        // One that is held at its pause: whatever else writes on this filesystem may have made
+        // another one due before, which has unpaused already.
+        until("a measurement", || {
+            gates.noted("pause done") > gates.noted("unpause")
+        })
+        .await;
         assert!(scope.frozen() && !scope.asked(), "control: podman's pause");
         let unpaused = gates.noted("unpause done");
 
@@ -1468,7 +1473,8 @@ fn calls(x: &Lx) -> usize {
 /// The reply to one line on session `s`'s `agent.sock`, sent from the host.
 async fn call_from_the_host(x: &Lx, s: &SessionInfo, call: &serde_json::Value) -> String {
     // Through its folder's descriptor: the socket's own path is too long for an address.
-    let dir = std::fs::File::open(x.session_paths(&s.id).harness_sockets()).unwrap();
+    let dir = std::fs::File::open(x.session_paths(&s.id).harness_sockets())
+        .expect("the session's folder; without it the session has ended (a loaded host?)");
     let line = format!("{call}\n");
     let reply = tokio::task::spawn_blocking(move || {
         let short = format!("/proc/self/fd/{}/agent.sock", dir.as_raw_fd());
@@ -1488,9 +1494,9 @@ async fn call_from_the_host(x: &Lx, s: &SessionInfo, call: &serde_json::Value) -
 /// workspace is still there, and no call of its is recorded any more. The session's operations are
 /// closed by then too: a call that still arrives, here from the host, is denied `session-stopping`.
 /// The harness's end is `stopped` and the session's `relay-lost`, as a floor kill without a harness
-/// ends it. All of it up to the release of that kill has 10 s from the freeze: then the floor's own
-/// thread kills the workspace. Control, first, in-test: until the floor is crossed its calls go on
-/// being recorded, and the host's is answered.
+/// ends it. What needs the workspace there comes first, since it has 10 s from the freeze: then the
+/// floor's own thread kills the workspace. Control, first, in-test: until the floor is crossed its
+/// calls go on being recorded, and the host's is answered.
 #[test]
 fn rt_ag_09_a_floor_kill_ends_the_harness_before_the_workspace() {
     let Some(_serial) = floor_serial("rt_ag_09_a_floor_kill_ends_the_harness_before_the_workspace")
@@ -1545,7 +1551,11 @@ fn rt_ag_09_a_floor_kill_ends_the_harness_before_the_workspace() {
             exists(&s.container),
             "the harness went no earlier than the workspace"
         );
-        // What it had sent by then may still be recorded.
+        let denied = call_from_the_host(&x, &s, &call).await;
+        assert!(denied.contains("session-stopping"), "{denied}");
+        assert!(exists(&s.container), "control: that kill is still held");
+        assert!(x.events.args("session.stop").is_none(), "it still runs");
+        // What it had sent by its end may still be recorded.
         tokio::time::sleep(Duration::from_secs(1)).await;
         let last = calls(&x);
         tokio::time::sleep(Duration::from_secs(2)).await;
@@ -1555,10 +1565,6 @@ fn rt_ag_09_a_floor_kill_ends_the_harness_before_the_workspace() {
             "a call after its end: {:#?}",
             x.events.all()
         );
-        let denied = call_from_the_host(&x, &s, &call).await;
-        assert!(denied.contains("session-stopping"), "{denied}");
-        assert!(exists(&s.container), "control: that kill is still held");
-        assert!(x.events.args("session.stop").is_none(), "it still runs");
         std::fs::remove_file(dir.join("holdkill")).unwrap();
         assert!(gone_within(&s.container, Duration::from_secs(20)).await);
         let end = Instant::now() + Duration::from_secs(60);
