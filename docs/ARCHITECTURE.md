@@ -191,9 +191,12 @@ image.
 
 The number goes up in two cases: when what `sallyd` expects of an image changes, and when a security
 fix changes what goes into an image. It is one number for all bundled images. After the second case
-too, `sallyd` refuses the images built before it until the user has rebuilt them. CI holds a pull
-request that changes what goes into an image until it raises the number or its description says why
-no security fix is in it (`scripts/image-contract.sh`).
+too, `sallyd` refuses the images built before it, wherever it checks the label (above), until the
+user has rebuilt and installed them and started `sallyd` again. From then on `images.lock` names the
+new images only, and the old ones are still in the store: a manifest that names an old one by its
+digest launches it without the fix and without a message (#632). Such a manifest must name the new
+digest, or no image. CI holds a pull request that changes what goes into an image until it raises the
+number or its description says why no security fix is in it (`scripts/image-contract.sh`).
 
 ### 3.2 `podman create` argv: common prologue (normative)
 Built by the pure `sallyd::sandbox::{workspace,harness,inference}_argv` (one container per role,

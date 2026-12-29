@@ -167,6 +167,7 @@ says 1 "a description that only names the number" "images/contract stays as it i
 # base's, not with the other's.
 start
 put images/pins 'main moved on'
+put images/contract $'3\n'
 commit "main"
 main="$(g rev-parse HEAD)"
 start
@@ -175,6 +176,20 @@ commit "the branch"
 rc=0
 out="$(cd "$repo" && bash "$check" check "$main" HEAD "$tmp/text" 2>&1)" || rc=$?
 [ "$rc" -eq 0 ] || bad "main's own change counted as the branch's: exit $rc: $out"
+# Once the branch holds main, main's raise is not the branch's own.
+g reset -q --hard "$main"
+put images/pins 'the branch'
+commit "the branch on main"
+rc=0
+out="$(cd "$repo" && bash "$check" check "$main" HEAD "$tmp/text" 2>&1)" || rc=$?
+[ "$rc" -eq 1 ] || bad "main's raise passed for the branch's: exit $rc: $out"
+
+# The run's log says which files the line let through, since a description can hide a line.
+start
+put images/pins 'other'
+printf '<!--\n%s a planted reason\n-->\n' "$line" >"$tmp/text"
+expect 0 "a line that the rendered description does not show" "  images/pins"
+if grep -qF 'planted reason' <<<"$out"; then bad "the log prints the reason: $out"; fi
 
 # What cannot be read is red, never empty.
 start
@@ -208,9 +223,9 @@ listed() { grep -qxF -- "$1" <<<"$files"; }
 sources="$(
   # shellcheck source=images/build.sh
   source "$root/images/build.sh"
-  read_pins "$IMAGES_SRC/pins"
+  read_pins "$IMAGES_SRC/pins" || exit 1
   for dir in "$IMAGES_SRC"/*/; do
-    _sources "$IMAGES_SRC" "$(basename "$dir")" /entry /inputs
+    _sources "$IMAGES_SRC" "$(basename "$dir")" /entry /inputs || exit 1
   done
 )" || bad "the build's sources could not be read"
 n=0
@@ -245,25 +260,44 @@ while read -r file; do
     *) listed "$file" || bad "the list lacks $file" ;;
   esac
 done < <(cd "$root" && git ls-files -- crates/sally-shim)
-# How the relay is built: another command, a flag or a variable changes the image, and the
-# Makefile is not in the list.
-want=$'shim:\n\t$(CARGO) build --release -p sally-shim --target $(MUSL)'
-got="$(grep -A1 -x 'shim:' "$root/Makefile")" || true
+# How the relay is built. The Makefile is not in the list, so its command is held here, as make
+# would run it, and so is that the file sets nothing in cargo's environment.
+want='cargo --locked build --release -p sally-shim --target x86_64-unknown-linux-musl'
+got="$(env -i PATH="$PATH" make --no-print-directory -n -C "$root" shim 2>&1)" || true
 [ "$got" = "$want" ] || bad "the Makefile builds the relay in another way: look whether images/contract \
-has to be raised, then write the new recipe here: $got"
+has to be raised, then write the new command here: $got"
+if got="$(grep -nE '^([^#]*:)?[[:space:]]*(override )?(un)?export|RUSTFLAGS|_LINKER|CARGO_(PROFILE|BUILD)' "$root/Makefile")"; then
+  bad "the Makefile sets what cargo reads when it builds the relay: $got"
+fi
 
 # ci.yml: a step of doctor-syntax, before the one that runs third-party packages, reads the
-# description as it is now with a token that only that step holds.
+# description as it is now, with the token. The step is compared whole, so that it cannot be
+# switched off or given another commit.
 wf="$root/.github/workflows/ci.yml"
 job="$(awk '/^  [a-z-]+:$/ { on = ($1 == "doctor-syntax:") } on' "$wf")"
 [ -n "$job" ] || bad "ci.yml has no job doctor-syntax"
-for text in '      contents: read' '      pull-requests: read' \
-  "        if: github.event_name == 'pull_request'" \
-  '          GH_TOKEN: ${{ github.token }}' \
-  '          gh api "repos/$REPO/pulls/$NUMBER" --jq '"'.body // \"\"'"' >"$RUNNER_TEMP/description"' \
-  '          bash scripts/image-contract.sh check "$BASE_SHA" "$HEAD_SHA" "$RUNNER_TEMP/description"'; do
+for text in '      contents: read' '      pull-requests: read' '          fetch-depth: 0'; do
   grep -qxF -- "$text" <<<"$job" || bad "ci.yml's doctor-syntax lacks the line '$text'"
 done
+want="$(cat <<'STEP'
+      - name: the images' contract number is raised, or the description says why not
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          NUMBER: ${{ github.event.pull_request.number }}
+          BASE_REF: ${{ github.base_ref }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$REPO/pulls/$NUMBER" --jq '.body // ""' >"$RUNNER_TEMP/description"
+          bash scripts/image-contract.sh check "refs/remotes/origin/$BASE_REF" "$HEAD_SHA" \
+            "$RUNNER_TEMP/description"
+STEP
+)"
+got="$(awk '/^      [-#]/ { on = /- name: the images. contract number/ } on' <<<"$job")"
+[ "$got" = "$want" ] || bad "ci.yml's step is another one: $(diff <(echo "$want") <(echo "$got"))"
+if grep -E '^    (if|continue-on-error):' <<<"$job"; then bad "the job doctor-syntax has a condition"; fi
 [ "$(grep -cE 'pull-requests:|github\.token|secrets\.' "$wf")" -eq 2 ] ||
   bad "ci.yml gives a token or a right to more than the one step"
 step="$(grep -n 'image-contract.sh check' <<<"$job" | cut -d: -f1)"
