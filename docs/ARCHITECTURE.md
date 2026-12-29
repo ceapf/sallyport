@@ -1701,7 +1701,8 @@ nobody waits for any more closes its connection at once. What comes back is host
   thread while it is checked, written out and hashed: at most 74 ms, for a text of `\n` escapes only
   (measured, release build; PROBE_NOTES, "How long the work on one whole reply holds sallyd's
   thread"). With such replies one after the other for 30 s a task waited at most 128 ms, and another
-  session's stop, an approval's answer and a time limit each took effect within 0.35 s.
+  session's stop, an approval's answer and a time limit each took effect within 0.35 s (the same
+  notes; the audit log was in memory).
 - Only named members are read and written on; `object` and `model` are the broker's own. The
   harness gets its 200 only with the first checked chunk of a stream, and `[DONE]` only after the
   engine's own, which must follow a finish reason. That is `stop`, `length` or `tool_calls`; any
