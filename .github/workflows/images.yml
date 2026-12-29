@@ -1,10 +1,10 @@
 name: images
 # The image build (`make images`) and the tests that run on what it builds: when images/, the relay,
 # the file that names the engine's commit, those tests or what they share changes, and weekly so a
-# moved base or a changed host tool shows up. A change to sallyd or to a dependency alone waits for
-# the weekly run. Not a required check. Both path lists are the same;
-# tests/scripts/image_job_rows_test.sh fails when one lacks a file with a listed test, or the file
-# that declares it as a module.
+# moved base or a changed host tool shows up. A change to sallyd, to a dependency or to the Makefile
+# alone waits for the weekly run. Not a required check. Both path lists are the same;
+# tests/scripts/image_job_rows_test.sh fails when one lacks a file with a listed test, the file that
+# declares it as a module, or the file of a test binary the job runs whole.
 on:
   pull_request:
     paths:
@@ -23,6 +23,7 @@ on:
       - "crates/sally-shim/**"
       - "crates/sallyd/examples/build_podman.rs"
       - "crates/sallyd/tests/bombs.rs"
+      - "crates/sallyd/tests/build_helper.rs"
       - "crates/sallyd/tests/common/**"
       - "crates/sallyd/tests/control.rs"
       - "crates/sallyd/tests/control/agent_rows.rs"
@@ -36,6 +37,7 @@ on:
       - "crates/sallyd/tests/engine_image/**"
       - "crates/sallyd/tests/escape.rs"
       - "crates/sallyd/tests/harness_output.rs"
+      - "crates/sallyd/tests/image_build.rs"
       - "crates/sallyd/tests/intercept.rs"
       - "crates/sallyd/tests/rpc.rs"
       - "crates/sallyd/tests/rpc/hands.rs"
@@ -60,6 +62,7 @@ on:
       - "crates/sally-shim/**"
       - "crates/sallyd/examples/build_podman.rs"
       - "crates/sallyd/tests/bombs.rs"
+      - "crates/sallyd/tests/build_helper.rs"
       - "crates/sallyd/tests/common/**"
       - "crates/sallyd/tests/control.rs"
       - "crates/sallyd/tests/control/agent_rows.rs"
@@ -73,6 +76,7 @@ on:
       - "crates/sallyd/tests/engine_image/**"
       - "crates/sallyd/tests/escape.rs"
       - "crates/sallyd/tests/harness_output.rs"
+      - "crates/sallyd/tests/image_build.rs"
       - "crates/sallyd/tests/intercept.rs"
       - "crates/sallyd/tests/rpc.rs"
       - "crates/sallyd/tests/rpc/hands.rs"

@@ -35,6 +35,7 @@ fn all(mut stream: UnixStream) -> Vec<u8> {
     got
 }
 
+/// `sallyd` reads these: a change here raises `images/contract`.
 #[test]
 fn the_socket_and_the_names_are_fixed() {
     assert_eq!(OUT_SOCKET, "/run/sallyport/out.sock");

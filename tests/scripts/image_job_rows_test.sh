@@ -245,6 +245,15 @@ done < <(grep -rlE '^ *#\[ignore = "(image job only|needs the built (engine|work
 for file in acts.rs folder.rs judge.rs tries.py; do
   needed+=("$root/crates/sally-cli/src/drill/$file")
 done
+# And the file of each test binary the job names whole.
+named="$(grep -oE 'binary\([a-z_]+\)' "$wf" | sed 's/^binary(//; s/)$//' | sort -u)" || true
+if [ -z "$named" ]; then
+  echo "FAIL: images.yml names no test binary" >&2
+  fail=1
+fi
+while read -r b; do
+  [ -z "$b" ] || needed+=("$tests/$b.rs")
+done <<<"$named"
 while read -r file; do
   n="$(grep -cFx -- "      - \"${file#"$root/"}\"" "$wf")" || true
   if [ "$n" -ne 2 ]; then
