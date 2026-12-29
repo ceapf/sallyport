@@ -83,10 +83,11 @@ async fn the_doors_debug_form_is_its_name() {
     assert_eq!(format!("{:?}", fx().host), "HostChat { .. }");
 }
 
-/// A second chat is refused while one runs, and the place is free once the first one's end was
-/// read. The chat is an operation of the session for as long.
+/// RT-INF-10: a second chat is refused while one runs, and the place is free once the first one's
+/// end was read. The chat is an operation of the session for as long. Control: in-test, first, the
+/// first chat reaches the backend.
 #[tokio::test]
-async fn one_chat_at_a_time_each_an_operation_of_the_session() {
+async fn rt_inf_10_one_host_chat_at_a_time_each_an_operation_of_the_session() {
     let f = fx();
     let seen = f.sink.effects(&f.ops);
     let tx = f.model.streams();

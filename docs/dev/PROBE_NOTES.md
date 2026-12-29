@@ -1009,6 +1009,27 @@ timed.
 - No test makes such a file, because the time depends on the machine: RT-NET-15 uses a close that is
   told how long to wait.
 
+## How long the work on one whole reply holds sallyd's thread
+
+An engine's whole reply is checked, written out and hashed in one turn of the thread that serves
+every session. Measured 2026-12-29 on the development host (WSL2 kernel 6.18.58, 32 threads, load
+5.5 from other work), release build, by hand: one chat over the path of
+`crates/sallyd/src/llm/engine_path_tests.rs`, the harness and the stand-in engine on threads of their
+own, and the longest that a task woken from another thread waited meanwhile (the measure of
+RT-NET-15). Each reply is just under the cap of 16 MiB; three runs, the least and the most.
+
+| The reply | Longest wait |
+| --- | --- |
+| `ok`, for comparison | 0.16 to 0.19 ms |
+| plain text | 25 ms |
+| text of `\n` escapes only | 69 to 74 ms |
+| text of `\u0001` escapes only | 47 ms |
+| a skipped object with 65,504 keys of 251 bytes | 34 to 35 ms |
+
+- The third row has the most escapes that fit, each read and written anew: 8.4 million of two bytes.
+- The last one is only read: nothing of the object is passed on.
+- No test asserts a time, because it depends on the build and the machine.
+
 ## A variable named alone in `podman create` (a harness's task)
 
 Probed 2026-12-25 on the development host (WSL2 kernel 6.18.58, Podman 4.9.3 rootless, crun), with a

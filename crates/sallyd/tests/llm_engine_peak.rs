@@ -1,5 +1,5 @@
-//! RT-INF-08's memory clause: what one whole reply of an inference engine costs the broker
-//! (ARCHITECTURE §4.4). Each shape is a reply just under the reply cap, taken through the whole
+//! RT-INF-08's memory clause: what one whole reply of an inference engine costs the broker, and
+//! what the replies of all a session's chats at once do (ARCHITECTURE §4.4). Each shape is a reply just under the reply cap, taken through the whole
 //! path (server, backend, a stand-in engine) in a child process of its own (`common::peak`,
 //! sally-core's), by its peak resident memory: no allocator, no `unsafe`. The stand-in makes
 //! its bytes as they are read and the harness's side drops what it reads, so all that a child
@@ -30,7 +30,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::{Barrier, Semaphore};
 
 /// The measuring child's entry: its own test, never the one that asserts.
-const CHILD: &str = "peak_child_of_one_engine_reply";
+const CHILD: &str = "peak_child_of_engine_replies";
 /// The test that measures, run again with the child variable preset.
 const TEST: &str = "rt_inf_08_a_whole_reply_is_read_in_bounded_memory";
 /// The end of a batch's name when its child has written and freed a buffer of [`MAX_RESPONSE`]
@@ -367,10 +367,10 @@ async fn four_at_once() {
     }
 }
 
-/// With [`peak::CHILD`] set: takes the batch's reply over the whole path, asserts how it ended
-/// and reports its peaks; otherwise nothing.
+/// With [`peak::CHILD`] set: takes the batch's reply, or the four of [`FOUR`], over the whole path,
+/// asserts how it ended and reports its peaks; otherwise nothing.
 #[test]
-fn peak_child_of_one_engine_reply() {
+fn peak_child_of_engine_replies() {
     let Some(batch) = peak::batch() else {
         return;
     };
@@ -388,7 +388,9 @@ fn peak_child_of_one_engine_reply() {
         .build()
         .unwrap();
     if shape == FOUR {
-        runtime.block_on(four_at_once());
+        // Within the child's own time, so that a chat that fails is not just a child cut short.
+        let all = async { tokio::time::timeout(LONG + LONG / 5, four_at_once()).await };
+        runtime.block_on(all).expect("the four chats never ended");
     } else {
         let (parts, status) = reply(shape);
         let one = async { exchange(broker(vec![parts], None), Arc::new(Barrier::new(1))).await };
@@ -438,11 +440,13 @@ fn rt_inf_08_four_whole_replies_are_held_in_bounded_memory() {
     let one = measure("text").saturating_sub(control);
     assert!(one <= kib(BOUND), "control: one reply added {one} KiB");
     let added = measure(FOUR).saturating_sub(control);
-    let (bound, seen) = (kib(BOUND + WAITING), kib(WAITING));
-    println!("one added {one} KiB, {FOUR} {added} KiB of {bound} KiB");
+    let bound = kib(BOUND + WAITING);
+    // One reply alone can add nearly as much as the three that wait.
+    let seen = kib(WAITING).max(one + kib(2 * MAX_RESPONSE));
+    println!("one added {one} KiB, {FOUR} {added} KiB of {bound} KiB, at least {seen} KiB");
     assert!(
         added >= seen,
-        "not held at once: only {added} KiB were seen"
+        "not held at once: only {added} KiB were seen, not {seen} KiB"
     );
     assert!(
         added <= bound,

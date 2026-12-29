@@ -687,10 +687,13 @@ async fn one_chat_at_a_time_is_with_the_engine() {
     assert_eq!(rx.recv().await, Some(StreamItem::End));
 }
 
+/// RT-INF-08: a chat that waits longer than the limit for the one connection to the engine is told
+/// busy, and the engine is not lost. Control: in-test, first, a chat is served.
 #[tokio::test(start_paused = true)]
-async fn a_chat_that_waits_too_long_is_told_busy() {
-    // Held by hand: one chat gives the place back within the limit, two in a row may not.
+async fn rt_inf_08_a_chat_that_waits_too_long_is_told_busy() {
     let mut r = rig();
+    r.serves().await;
+    // Held by hand: one chat gives the place back within the limit, two in a row may not.
     let held = r.engine.0.place().await.unwrap();
     let began = Instant::now();
     let answer = r.ask(false).await.unwrap();
