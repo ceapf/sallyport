@@ -19,6 +19,7 @@ pub mod net;
 pub mod pair;
 pub mod policy;
 pub mod redact;
+pub mod response_head;
 pub mod rewrite;
 pub mod roots;
 #[cfg(test)]

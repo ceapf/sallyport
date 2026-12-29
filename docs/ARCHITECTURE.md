@@ -1583,7 +1583,8 @@ nobody waits for any more closes its connection at once. What comes back is host
   and chunk framing included. A very long honest stream can reach that, since every chunk carries
   framing. An event's data is at most 1 MiB; an event, and a whole reply, is held to 64 levels,
   65 536 nodes and 8 192 objects before it is parsed. A 200 must mark its body's end: one
-  `Content-Length`, or `chunked` alone. A stream is `data` events and comments, nothing else.
+  `Content-Length`, or `chunked` alone; whether a head names both is read from its bytes, as on an
+  intercepted tunnel (§7), and a reply without a complete head there is refused. A stream is `data` events and comments, nothing else.
 - One whole reply costs the broker at most 4 × 16 MiB of memory while it is read, checked and
   written out (measured at most about 48 MiB, for a text that fills the cap, in a fresh process and
   in one that has held a buffer of that size before: `crates/sallyd/tests/llm_engine_peak.rs`). It
@@ -2481,7 +2482,11 @@ sallyport/
     `upstream-encoded` and the body is never forwarded; an unparsable head, a
     `Transfer-Encoding` beside a `Content-Length`, or a `Content-Length` other than one decimal
     value (two lines, or a list such as `6, 6`, which hyper's client accepts when the values agree)
-    is 502 `upstream-malformed`, body never forwarded (from the 9a-2 review). `Connection` and what it names, `Keep-Alive`, `Proxy-*`, `TE`,
+    is 502 `upstream-malformed`, body never forwarded (from the 9a-2 review). From 1.13 on, hyper's
+    client drops the `Content-Length` of a head that also has `Transfer-Encoding`. So the proxy
+    also reads each final response head itself, from the bytes it hands hyper, with the same
+    parser and bound, only to see whether both names are in it (`egress::response_head`). A
+    response for which it has no complete head is refused the same way. `Connection` and what it names, `Keep-Alive`, `Proxy-*`, `TE`,
     `Trailer`, `Transfer-Encoding` and `Upgrade` are dropped. Redirects are returned, never
     followed. Trailers are never forwarded in either direction. The client gets hyper's canonical
     reason phrase, never the upstream's.

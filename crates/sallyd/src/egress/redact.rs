@@ -776,7 +776,7 @@ fn in_lead_any_case(r: &Redaction, line: &[u8], lead: usize) -> bool {
 
 /// Appends `piece` to `held`; a buffer too small is replaced by a larger one and the old one is
 /// wiped as it drops, so no copy of held bytes is left behind in freed memory.
-fn append_wiped(held: &mut Zeroizing<Vec<u8>>, piece: &[u8]) {
+pub(super) fn append_wiped(held: &mut Zeroizing<Vec<u8>>, piece: &[u8]) {
     let need = held.len().saturating_add(piece.len());
     if need > held.capacity() {
         let mut grown = Zeroizing::new(Vec::with_capacity(

@@ -211,6 +211,156 @@ async fn an_ambiguously_framed_response_is_502_and_never_forwarded() {
     }
 }
 
+/// A rig whose upstream gives `answers`, one for each request in turn, and then closes. A body of
+/// 200 bytes passes, and an open tunnel ends by itself only after 10 s.
+fn answering(answers: &[String]) -> Rig {
+    let left = std::sync::Mutex::new(std::collections::VecDeque::from(answers.to_vec()));
+    let d = Opts::default();
+    rig(Opts {
+        handler: Arc::new(move |_| left.lock().unwrap().pop_front()),
+        limits: Limits {
+            head: Duration::from_secs(10),
+            idle: Duration::from_secs(10),
+            max_response: 200,
+            ..d.limits
+        },
+        ..d
+    })
+}
+
+/// The body of a response framed two ways, as `chunked` gives it.
+const CHUNKS: &str = "6\r\nSMUGGL\r\n0\r\n\r\n";
+const BOTH: &str = "Transfer-Encoding: chunked\r\nContent-Length: 6\r\n\r\n";
+/// A response with one framing only.
+const CLEAR: &str = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+
+/// Both framing headers are seen in whatever form the head comes. While hyper's client shows both
+/// (up to 1.12), the check of its parsed head refuses these too; from 1.13 on only the proxy's own
+/// look at the head does.
+#[tokio::test]
+async fn a_response_that_names_both_framings_is_refused_in_every_form() {
+    let head = |rest: &str| format!("HTTP/1.1 {rest}");
+    let request = get("/", "");
+    let asked = request.replacen("GET", "HEAD", 1);
+    for (raw, answer) in [
+        (&request, head(&format!("200 OK\r\n{BOTH}{CHUNKS}"))),
+        (
+            &request,
+            head(&format!(
+                "200 OK\r\ncontent-LENGTH: 6\r\nX: 1\r\ntransfer-ENCODING: chunked\r\n\r\n{CHUNKS}"
+            )),
+        ),
+        // The head ends in another read than it begins, between the two names and in one.
+        (
+            &request,
+            head(&format!(
+                "200 OK\r\nTransfer-Encoding: chunked\r\n{PAUSE}Content-Length: 6\r\n\r\n{CHUNKS}"
+            )),
+        ),
+        (
+            &request,
+            head(&format!(
+                "200 OK\r\nTransfer-Encoding: chunked\r\nContent-{PAUSE}Length: 6\r\n\r\n{CHUNKS}"
+            )),
+        ),
+        // Behind an informational head.
+        (
+            &request,
+            head(&format!(
+                "103 Early Hints\r\n\r\nHTTP/1.1 200 OK\r\n{BOTH}{CHUNKS}"
+            )),
+        ),
+        // Without a body.
+        (&asked, head(&format!("200 OK\r\n{BOTH}"))),
+        (&request, head(&format!("304 Not Modified\r\n{BOTH}"))),
+    ] {
+        let r = answering(std::slice::from_ref(&answer));
+        let out = r.talk(raw).await;
+        assert!(out.starts_with("HTTP/1.1 502 "), "{answer:?}: {out}");
+        assert!(!out.contains("SMUGGL"), "{answer:?}: {out}");
+        assert_eq!(
+            r.sink.args("egress.deny")["reason"],
+            json!("upstream-malformed"),
+            "{answer:?}"
+        );
+        assert_eq!(r.sink.args("egress.close")["end"], json!("refused"));
+    }
+}
+
+/// Only the final head counts: not an informational one before it, and not its body.
+#[tokio::test]
+async fn both_names_outside_the_final_head_refuse_nothing() {
+    let early = format!("HTTP/1.1 103 Early Hints\r\n{BOTH}{CLEAR}");
+    let r = answering(&[early]);
+    let out = r.talk(&get("/", "")).await;
+    assert!(out.starts_with("HTTP/1.1 200 "), "{out}");
+    assert!(out.ends_with("\r\n\r\nok"), "{out}");
+
+    let text = format!("\r\n\r\nHTTP/1.1 200 OK\r\n{BOTH}");
+    let len = text.len();
+    let r = answering(&[format!(
+        "HTTP/1.1 200 OK\r\nContent-Length: {len}\r\n\r\n{text}"
+    )]);
+    let out = r.talk(&get("/", "")).await;
+    assert!(out.starts_with("HTTP/1.1 200 "), "{out}");
+    assert!(out.ends_with(&text), "{out}");
+}
+
+/// Each response of a connection is looked at anew: what an earlier one named does not answer for
+/// a later one.
+#[tokio::test]
+async fn a_later_response_that_names_both_framings_is_refused() {
+    let both = format!("HTTP/1.1 200 OK\r\n{BOTH}{CHUNKS}");
+    let r = answering(&[CLEAR.to_owned(), CLEAR.to_owned(), both]);
+    let out = r.talk(&get("/", "").repeat(3)).await;
+    assert_eq!(out.matches("HTTP/1.1 200 ").count(), 2, "{out}");
+    assert_eq!(out.matches("HTTP/1.1 502 ").count(), 1, "{out}");
+    assert!(out.ends_with("upstream-malformed\n"), "{out}");
+    assert!(!out.contains("SMUGGL"), "{out}");
+    assert_eq!(r.seen().len(), 3);
+}
+
+/// The proxy looks at a response from the moment its request may be sent. Bytes that come before
+/// that are no part of it, and hyper fails the connection for them: nothing of them, nor of what
+/// follows, reaches the client.
+#[tokio::test]
+async fn bytes_sent_before_the_request_end_the_tunnel() {
+    let smuggled = "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nSMUGGL";
+    let begun = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n";
+    let rest = format!("Content-Length: 6\r\n\r\n{CHUNKS}");
+    for (first, second) in [
+        // A whole reply behind the first one, at once and once the connection is idle.
+        (format!("{CLEAR}{smuggled}"), CLEAR.to_owned()),
+        (format!("{CLEAR}{PAUSE}{smuggled}"), CLEAR.to_owned()),
+        // The start of a head there, its rest after the second request.
+        (format!("{CLEAR}{begun}"), rest),
+    ] {
+        let r = answering(&[first.clone(), second]);
+        let (_, tls, task) = r.open(443).await;
+        let mut tls = tls.unwrap();
+        tls.write_all(get("/", "").as_bytes()).await.unwrap();
+        // The tunnel ends without a second request, long before its limits.
+        let out = drain(&mut tls).await;
+        let _ = tls.write_all(get("/", "").as_bytes()).await;
+        join(task).await;
+        assert_eq!(out.matches("HTTP/1.1 ").count(), 1, "{first:?}: {out}");
+        assert!(out.ends_with("\r\n\r\nok"), "{first:?}: {out}");
+        assert_eq!(r.seen().len(), 1, "{first:?}");
+        assert_eq!(r.sink.args("egress.close")["end"], json!("closed"));
+
+        // A second request that is already there is not answered with them either. (Behind a pause
+        // it would be sent before they come, and they would be its answer.)
+        if first.contains(PAUSE) {
+            continue;
+        }
+        let r = answering(&[first.clone(), CLEAR.to_owned()]);
+        let out = r.talk(&get("/", "").repeat(2)).await;
+        assert_eq!(out.matches("HTTP/1.1 200 ").count(), 1, "{first:?}: {out}");
+        assert!(!out.contains("SMUGGL"), "{first:?}: {out}");
+        assert_eq!(r.seen().len(), 1, "{first:?}");
+    }
+}
+
 #[tokio::test]
 async fn an_encoded_or_switching_response_is_502_and_never_forwarded() {
     for path in ["/gzip", "/switch"] {

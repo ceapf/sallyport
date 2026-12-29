@@ -22,6 +22,8 @@ use hyper::{HeaderMap, Method, Request, StatusCode, Version};
 use hyper_util::rt::TokioIo;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
+use crate::egress::response_head::{HeadWatch, Names};
+
 /// Most bytes in the head of a reply.
 pub const MAX_HEAD: usize = 16 * 1024;
 /// Most header lines in it.
@@ -77,6 +79,8 @@ const READ: usize = 16_384;
 struct Counted<S> {
     inner: S,
     left: usize,
+    /// Reads the names in the reply's head.
+    head: HeadWatch,
 }
 
 /// The cap was passed.
@@ -105,6 +109,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for Counted<S> {
         let room = buf.remaining().min(me.left).min(READ);
         let mut part = ReadBuf::new(buf.initialize_unfilled_to(room));
         ready!(Pin::new(&mut me.inner).poll_read(cx, &mut part))?;
+        me.head.push(part.filled());
         let read = part.filled().len();
         buf.advance(read);
         me.left = me.left.saturating_sub(read);
@@ -246,9 +251,13 @@ where
         request: Request<Full<Bytes>>,
         cap: usize,
     ) -> Result<Self, WireFault> {
+        // Armed at once: a connection carries this one reply.
+        let watch = HeadWatch::idle(MAX_HEAD);
+        watch.arm();
         let io = TokioIo::new(Counted {
             inner: stream,
             left: cap,
+            head: watch.clone(),
         });
         let (mut sender, conn) = Builder::new()
             .max_headers(MAX_HEADERS)
@@ -263,7 +272,7 @@ where
         let reply = conn.until(sender.send_request(request)).await;
         let reply = reply.map_err(|e| conn.fault(&e))?;
         let (head, body) = reply.into_parts();
-        if !accepted(head.version, head.status, &head.headers) {
+        if !accepted(head.version, head.status, &head.headers, watch.names()) {
             return Err(WireFault::Malformed);
         }
         Ok(Self {
@@ -300,13 +309,25 @@ where
 
 /// Whether a head is one this broker goes on from: HTTP/1.1, a final status and, for a 200, a
 /// body whose end the engine marks: one `Content-Length`, or `chunked` and nothing else. A body
-/// that ends with the connection cannot be told from one cut short.
-fn accepted(version: Version, status: StatusCode, headers: &HeaderMap) -> bool {
+/// that ends with the connection cannot be told from one cut short. `names` is what the broker
+/// itself read from the head's bytes, since from 1.13 on hyper drops a `Content-Length` beside
+/// `Transfer-Encoding` from `headers`; without an answer there, nothing is accepted.
+fn accepted(
+    version: Version,
+    status: StatusCode,
+    headers: &HeaderMap,
+    names: Option<Names>,
+) -> bool {
+    let Some(names) = names else {
+        return false;
+    };
     let lengths = headers.get_all(CONTENT_LENGTH).iter().count();
     let mut codings = headers.get_all(TRANSFER_ENCODING).iter();
-    let framed = match (lengths, codings.next(), codings.next()) {
-        (1, None, _) => true,
-        (0, Some(coding), None) => coding.as_bytes().eq_ignore_ascii_case(b"chunked"),
+    let framed = match (names, lengths, codings.next(), codings.next()) {
+        (Names::NotBoth, 1, None, _) => true,
+        (Names::NotBoth, 0, Some(coding), None) => {
+            coding.as_bytes().eq_ignore_ascii_case(b"chunked")
+        }
         _ => false,
     };
     version == Version::HTTP_11

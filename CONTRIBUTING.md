@@ -104,7 +104,7 @@ mutant that only they would catch is reported as missed. A new file that fits th
   `session/{cause,lookup,types,exit,secrets,accepted,rounds,byte_rate,taking,output,channel,run}.rs`,
   `egress/{addr,authority,head,policy,server,hostaddrs,tunnel,net,ca,roots,rewrite,intercept,
   intercept_parts,intercept_tls,intercept_report,meter,inject,redact,local,hello,splice,pair,
-  carry,thread,line,shed}.rs` (net.rs tests stay hermetic: nothing leaves the machine),
+  carry,thread,line,shed,response_head}.rs` (net.rs tests stay hermetic: nothing leaves the machine),
   `rpc/{agent,chat,control,control_chat,control_methods,control_create,control_engine,control_line,
   control_wire,control_models,control_pull,control_run,drive,attach,line,frame,json,listen,mcp,
   message,rate,record}.rs`,

@@ -12,6 +12,7 @@ use hyper::http::{Method, StatusCode, Uri, Version};
 
 use super::authority::{self, Authority, HostHeaderError};
 use super::policy::Reason;
+use super::response_head::Names;
 
 /// Request headers dropped on the way upstream, besides `Connection`'s own tokens, every
 /// `Proxy-*` header and the grant headers. Framing (`Transfer-Encoding`, `Content-Length`)
@@ -121,8 +122,16 @@ pub fn request(
 /// `Transfer-Encoding` other than absent or one `chunked`; then
 /// [`Reason::UpstreamMalformed`] for `Transfer-Encoding` beside `Content-Length`, or a
 /// `Content-Length` other than one decimal value (two lines, or a list such as `6, 6`, which
-/// hyper accepts when the values agree; from the 9a-2 review).
-pub fn response(status: StatusCode, headers: &HeaderMap) -> Result<HeaderMap, Reason> {
+/// hyper accepts when the values agree; from the 9a-2 review). `names` is what the proxy itself
+/// read from the head's bytes (`egress::response_head`), since from 1.13 on hyper's client drops
+/// a `Content-Length` beside `Transfer-Encoding` from `headers`: both names, or no answer, is
+/// [`Reason::UpstreamMalformed`] too. The lengths, and both names where hyper shows them, are
+/// still judged from `headers`.
+pub fn response(
+    status: StatusCode,
+    headers: &HeaderMap,
+    names: Option<Names>,
+) -> Result<HeaderMap, Reason> {
     if status == StatusCode::SWITCHING_PROTOCOLS || headers.contains_key(header::UPGRADE) {
         return Err(Reason::UpstreamEncoded);
     }
@@ -133,6 +142,9 @@ pub fn response(status: StatusCode, headers: &HeaderMap) -> Result<HeaderMap, Re
         || !at_most_one_equal(headers, &header::TRANSFER_ENCODING, "chunked")
     {
         return Err(Reason::UpstreamEncoded);
+    }
+    if names != Some(Names::NotBoth) {
+        return Err(Reason::UpstreamMalformed);
     }
     if headers.contains_key(header::CONTENT_LENGTH)
         && (declared_length(headers).is_none() || headers.contains_key(header::TRANSFER_ENCODING))

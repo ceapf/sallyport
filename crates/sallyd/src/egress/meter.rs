@@ -14,6 +14,7 @@ use std::task::{Context, Poll, ready};
 use hyper::body::{Body, Bytes, Frame, SizeHint};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
+use super::response_head::HeadWatch;
 use super::tunnel::Activity;
 
 /// Error type of the bodies the proxy forwards.
@@ -50,6 +51,7 @@ pub struct Meter<S> {
     counts: Counts,
     act: Option<Arc<Activity>>,
     max_read: Option<usize>,
+    watch: Option<HeadWatch>,
 }
 
 impl<S> Meter<S> {
@@ -62,6 +64,7 @@ impl<S> Meter<S> {
             counts,
             act,
             max_read: None,
+            watch: None,
         }
     }
 
@@ -74,6 +77,16 @@ impl<S> Meter<S> {
     pub fn max_read(self, n: usize) -> Self {
         Self {
             max_read: Some(n.max(1)),
+            ..self
+        }
+    }
+
+    /// Shows `watch` every byte read from `inner`, before the reader has it. Replayed bytes are not
+    /// shown: the proxy sets it only on a stream it builds with an empty `replay`.
+    #[must_use]
+    pub fn watched(self, watch: HeadWatch) -> Self {
+        Self {
+            watch: Some(watch),
             ..self
         }
     }
@@ -103,22 +116,22 @@ impl<S: AsyncRead + Unpin> AsyncRead for Meter<S> {
             this.moved(&this.counts.read, n);
             return Poll::Ready(Ok(()));
         }
-        let n = match this.max_read {
+        let before = buf.filled().len();
+        match this.max_read {
             Some(max) => {
                 let take = buf.remaining().min(max);
                 let mut part = ReadBuf::new(buf.initialize_unfilled_to(take));
                 ready!(Pin::new(&mut this.inner).poll_read(cx, &mut part))?;
                 let n = part.filled().len();
                 buf.advance(n);
-                n
             }
-            None => {
-                let before = buf.filled().len();
-                ready!(Pin::new(&mut this.inner).poll_read(cx, buf))?;
-                buf.filled().len().saturating_sub(before)
-            }
-        };
-        this.moved(&this.counts.read, n);
+            None => ready!(Pin::new(&mut this.inner).poll_read(cx, buf))?,
+        }
+        let new = buf.filled().get(before..).unwrap_or_default();
+        if let Some(watch) = &this.watch {
+            watch.push(new);
+        }
+        this.moved(&this.counts.read, new.len());
         Poll::Ready(Ok(()))
     }
 }
