@@ -99,8 +99,8 @@ pub type SizeOf<'s> = &'s dyn Fn() -> Size;
 /// Rows of marked text on one stream, written as the text comes.
 pub struct Rows<'w, 's> {
     w: &'w mut dyn Write,
-    /// The terminal's size, read again for each piece of text; `None`: not a terminal, and rows
-    /// are left whole.
+    /// The terminal's size, read again for each piece of text and for each row in one that has
+    /// text; `None`: not a terminal, and rows are left whole.
     size: Option<SizeOf<'s>>,
     /// The characters after the mark on the row being written; `None`: no row is open.
     open: Option<usize>,
@@ -133,18 +133,28 @@ impl<'w, 's> Rows<'w, 's> {
     }
 
     /// Writes `text`, which passed the clean-check (printable ASCII and newlines), after what is
-    /// already on the open row.
+    /// already on the open row. On a terminal each row that has text is written before the next one
+    /// is cut, to the size of then: one made narrower meanwhile breaks no later row.
     ///
     /// # Errors
     /// The stream takes no more: what it was not given is lost, so the text is not whole there.
     pub fn text(&mut self, text: &str) -> io::Result<()> {
-        let width = self.width();
+        let mut width = self.width();
         let mut shown = String::new();
+        let mut said = false;
         for c in text.chars() {
             if c != '\n' && self.open.is_some_and(|n| n >= width) {
                 shown.push('\n');
                 self.open = None;
             }
+            if self.size.is_some() && said && self.open.is_none() {
+                self.w.write_all(shown.as_bytes())?;
+                self.w.flush()?;
+                shown.clear();
+                said = false;
+                width = self.width();
+            }
+            said |= c != '\n';
             let held = self.open.unwrap_or_else(|| {
                 shown.push_str(GUTTER);
                 0
@@ -378,5 +388,59 @@ mod tests {
         rows.text("abcdef").unwrap();
         rows.end().unwrap();
         assert_eq!(out, b"  | 12345678\n  | abcde\n  | f\n");
+    }
+
+    /// The size is read again for each row of one piece too: a terminal made narrower while a row
+    /// is written breaks none of the later ones. Rows with no text go out with the one after them.
+    /// Control: in-test, on a terminal that stays as it is, every row but the last is full.
+    #[test]
+    fn a_terminal_made_narrower_during_a_write_changes_the_width() {
+        /// A terminal of 80 columns that has `then` from its first write on.
+        struct Narrowed<'c> {
+            columns: &'c std::cell::Cell<u16>,
+            then: u16,
+            written: Vec<String>,
+        }
+        impl Write for Narrowed<'_> {
+            fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+                self.columns.set(self.then);
+                self.written.push(String::from_utf8(b.to_vec()).unwrap());
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let written = |then: u16, text: &str| {
+            let columns = std::cell::Cell::new(80);
+            let size = || Size {
+                columns: columns.get(),
+                rows: 24,
+            };
+            let mut out = Narrowed {
+                columns: &columns,
+                then,
+                written: Vec::new(),
+            };
+            let mut rows = Rows::on(&mut out, Some(&size));
+            rows.text(text).unwrap();
+            rows.end().unwrap();
+            out.written
+        };
+        let long = "x".repeat(200);
+        let lengths = |then: u16| -> Vec<usize> {
+            let shown = written(then, &long).concat();
+            assert!(shown.lines().all(|l| l.starts_with(GUTTER)), "{shown}");
+            let held: String = shown.lines().map(|l| &l[GUTTER.len()..]).collect();
+            assert_eq!(held, long);
+            shown.lines().map(str::len).collect()
+        };
+        assert_eq!(lengths(80), [79, 79, 54], "control");
+        let narrowed = lengths(10);
+        assert_eq!((narrowed[0], narrowed.len()), (79, 26));
+        assert!(narrowed[1..].iter().all(|n| *n == 9), "{narrowed:?}");
+
+        let rows = written(80, "\n\na\n\nb");
+        assert_eq!(rows, ["  | \n  | \n  | a\n", "  | \n  | b", "\n"]);
     }
 }
