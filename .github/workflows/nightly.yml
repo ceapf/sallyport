@@ -25,12 +25,22 @@ env:
 # 51116033454), mutant phase of the slowest shard, about 7 minutes of setup on top. Runner speed
 # alone moved the deny paths' total by about 40% between nights (sallyd's by 6%), so the slowest
 # night counts. The deny paths: about 660 mutants, 91 minutes at 2 shards, so about 46 at 4.
+#
+# The whole nightly holds at most 12 runners: `max-parallel` 1 in `mutants` and 10 in
+# `mutants-wide`, and the one of `loaded-repeat`. At most 20 jobs were seen running at once, and a
+# nightly without the limit held nearly all of them for hours while the checks of a pull request
+# queued. Every shard still runs; those over the limit wait for one to end. In the first
+# 92 jobs of the nightly of 28 Dec 2026 (run 52375702377) a sallyd shard took 65 minutes on average
+# and 85 at most, a core shard 41 and one of the deny paths 43, on average. So all of them take about
+# 12 hours, and about 15 if every sallyd shard is as slow as that slowest one. Whoever adds a job or a
+# runner keeps the sum at 12, and the whole well under the day to the next nightly.
 jobs:
   mutants:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     strategy:
       fail-fast: false
+      max-parallel: 1
       matrix:
         include:
           - { shard: 0/4 }
@@ -78,15 +88,15 @@ jobs:
   # mutants, none missed and none timed out, at 143 minutes of mutants, baseline included, so about
   # 78 at 96. cli 26 and shim 10 unsharded, as measured with the deny paths (above). The counts leave
   # room for the round-robin split to shift by a third as mutants are added: under the job's limit,
-  # not under two-thirds of it. Mutant TIMEOUTs (#82) need the 150-minute sallyd limit. At most 20
-  # jobs were seen running at once, so most shards queue; that is fine for a nightly, but a CI run
-  # started meanwhile may queue too. Tests run under nextest's `mutants` profile, whose 30 s per-test
-  # limit ends a hung test long before the whole-mutant timeout (#82).
+  # not under two-thirds of it. Mutant TIMEOUTs (#82) need the 150-minute sallyd limit. Tests run
+  # under nextest's `mutants` profile, whose 30 s per-test limit ends a hung test long before the
+  # whole-mutant timeout (#82). `max-parallel` is this job's part of the nightly's 12 runners (above).
   mutants-wide:
     runs-on: ubuntu-24.04
     timeout-minutes: ${{ matrix.set == 'sallyd' && 150 || 90 }}
     strategy:
       fail-fast: false
+      max-parallel: 10
       matrix:
         include:
           - { set: core, shard: 0/16 }
