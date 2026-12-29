@@ -25,8 +25,10 @@
 //! are [`EXIT_FAILED`].
 //!
 //! `sally drill` ([`drill`]) both talks to `control.sock` and reads the audit log itself. It is
-//! [`EXIT_REFUSED`] when an act got through or was not tried, and [`EXIT_FAILED`] when its folder
-//! could not be removed whole.
+//! [`EXIT_REFUSED`] when an act got through or was not tried, `sallyd` refused a call, its folder's
+//! name was taken, the user did not say yes, or the log has lines that are no entries;
+//! [`EXIT_FAILED`] when a call failed, the log could not be read, or the folder could not be made,
+//! or not be removed whole.
 #![forbid(unsafe_code)]
 
 pub mod agent;

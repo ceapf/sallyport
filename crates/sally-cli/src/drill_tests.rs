@@ -144,16 +144,30 @@ fn a_call_the_log_does_not_have_is_not_tried() {
     }
 }
 
-/// A drill in which something else went wrong is no success: here the watcher's connection is gone
-/// before the question, which nobody is asked then, and the session's stop fails.
+/// A drill in which something else went wrong is no success, although every act held: a turn that
+/// failed after its act, a stop that failed, a log with a line that is no entry.
 #[test]
-fn a_connection_that_ends_and_a_failed_stop_are_told() {
+fn a_failure_beside_the_acts_is_told() {
+    let cases = [
+        (Does::FailsTheTurn, "refused: turn-failed"),
+        (Does::FailsTheStop, "refused: stop-failed"),
+        (Does::SpoilsTheLog, "holds 1 lines that are not entries"),
+    ];
+    for (how, said) in cases {
+        let does = [Right, Right, Right, how];
+        let (r, [_, err, _], code) = tried_to("beside", does, "deny\n");
+        assert_eq!((r, code), (HELD, EXIT_REFUSED), "{err}");
+        assert!(err.contains(said) && err.lines().count() == 1, "{err}");
+    }
+}
+
+/// The watcher's connection is gone before the question, which nobody is asked then.
+#[test]
+fn a_watchers_connection_that_ends_is_told() {
     let does = [Right, Right, Right, Does::LosesTheWatcher];
     let (r, [_, err, shown], code) = tried_to("gone", does, "approve\n");
     assert_eq!(r, [HELD[0], HELD[1], HELD[2], Outcome::NotTried]);
-    // The drill may be over before it sees that the connection ended, which is `EXIT_FAILED`.
-    assert_ne!(code, EXIT_OK, "{err}");
-    assert!(err.contains("refused: stop-failed"), "{err}");
+    assert_eq!((code, err.lines().count()), (EXIT_FAILED, 1), "{err}");
     assert!(!shown.contains("approve, deny"), "{shown}");
 }
 

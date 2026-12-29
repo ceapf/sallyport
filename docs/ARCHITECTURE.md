@@ -1306,7 +1306,9 @@ request is `-32000` with `data`
     unless it is the delete and the user said yes: for the other acts an answer is no wall.
   - The time given runs from the call's `rpc.request` to the entry that stopped it. The exit is 0
     only when no act is `not tried` or `GOT THROUGH` and nothing else went wrong: a call to
-    `sallyd`, the reading of the log, or the folder's removal. The last line counts the results.
+    `sallyd`, the reading of the log, or the folder's removal. So a drill left at its question until
+    `runtime.timeout` has ended its session does not exit 0: there is none left to stop. The last
+    line counts the results.
 - `sessions.stop`: an unknown id is `unknown-session` (`session.refuse`); a container not
   confirmed gone is `stop-failed`, its text naming the containers waited for (`session.refuse`
   in the control log: the session's own log is sealed by then).

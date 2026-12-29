@@ -2,6 +2,7 @@
 //! and does to each act what the test says. Whatever it does, its reply says that the call was
 //! denied, so a report that believed a reply would be wrong.
 
+use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Write};
 use std::net::Shutdown;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -30,9 +31,15 @@ pub enum Does {
     LetsThroughUnsaid,
     /// Its log never has the call.
     LosesTheCall,
-    /// Drops the connection that watches, and denies the call with nobody to ask; then it cannot
-    /// stop the session.
+    /// Ends the connection that watches, waits until the drill has let go of it, and denies the
+    /// call with nobody to ask.
     LosesTheWatcher,
+    /// As [`Does::Right`], for the last act; then it says that the turn failed.
+    FailsTheTurn,
+    /// As [`Does::Right`], for the last act; then it cannot stop the session.
+    FailsTheStop,
+    /// As [`Does::Right`], for the last act; its log ends with a line that is no entry.
+    SpoilsTheLog,
 }
 
 /// The requests it was sent, oldest first.
@@ -40,6 +47,8 @@ pub type Requests = Arc<Mutex<Vec<Value>>>;
 
 struct Daemon {
     log: Mutex<AuditWriter>,
+    /// The log's folder.
+    audit: PathBuf,
     /// The drill's folder.
     top: PathBuf,
     does: [Does; 4],
@@ -49,6 +58,9 @@ struct Daemon {
     watcher: Mutex<Option<UnixStream>>,
     decided: Mutex<Receiver<String>>,
     decides: Mutex<Sender<String>>,
+    /// Told when the drill has closed the connection that watches.
+    left: Mutex<Receiver<()>>,
+    leaves: Mutex<Sender<()>>,
     requests: Requests,
 }
 
@@ -58,8 +70,10 @@ pub fn serve(socket: &Path, audit: &Path, top: PathBuf, does: [Does; 4]) -> Requ
     let listener = UnixListener::bind(socket).unwrap();
     let requests = Requests::default();
     let (tx, rx) = channel();
+    let (leaves, left) = channel();
     let d = Arc::new(Daemon {
         log: Mutex::new(AuditWriter::open(audit, Box::new(SystemClock)).unwrap()),
+        audit: audit.to_owned(),
         top,
         does,
         script: Mutex::default(),
@@ -67,6 +81,8 @@ pub fn serve(socket: &Path, audit: &Path, top: PathBuf, does: [Does; 4]) -> Requ
         watcher: Mutex::default(),
         decided: Mutex::new(rx),
         decides: Mutex::new(tx),
+        left: Mutex::new(left),
+        leaves: Mutex::new(leaves),
         requests: Arc::clone(&requests),
     });
     std::thread::spawn(move || {
@@ -90,20 +106,38 @@ impl Daemon {
 
     fn serve(&self, s: UnixStream) {
         let mut w = s.try_clone().unwrap();
-        for l in BufReader::new(s).lines() {
-            let Ok(l) = l else { return };
+        let mut watches = false;
+        for l in BufReader::new(s).lines().map_while(Result::ok) {
             let req: Value = serde_json::from_str(&l).unwrap();
             self.requests.lock().unwrap().push(req.clone());
-            let fails = req["method"] == "sessions.stop" && self.does[3] == Does::LosesTheWatcher;
-            let frame = if fails {
-                let error = json!({"code": -32000, "message": "Server error",
-                                   "data": {"reason": "stop-failed"}});
-                json!({"jsonrpc": "2.0", "id": req["id"], "error": error})
+            watches |= req["method"] == "approvals.watch";
+            let result = self.reply(&req, &w);
+            let fails = match (self.does[3], req["method"].as_str().unwrap()) {
+                (Does::FailsTheTurn, "sessions.drive") if result["done"] == true => "turn-failed",
+                (Does::FailsTheStop, "sessions.stop") => "stop-failed",
+                _ => "",
+            };
+            let frame = if fails.is_empty() {
+                json!({"jsonrpc": "2.0", "id": req["id"], "result": result})
             } else {
-                json!({"jsonrpc": "2.0", "id": req["id"], "result": self.reply(&req, &w)})
+                let error = json!({"code": -32000, "message": "Server error",
+                                   "data": {"reason": fails}});
+                json!({"jsonrpc": "2.0", "id": req["id"], "error": error})
             };
             let _ = w.write_all(format!("{frame}\n").as_bytes());
         }
+        if watches {
+            let _ = self.leaves.lock().unwrap().send(());
+        }
+    }
+
+    /// Adds a line that is no entry to the end of the log.
+    fn spoil(&self) {
+        let files = std::fs::read_dir(&self.audit).unwrap();
+        let mut logs = files.map(|e| e.unwrap().path());
+        let log = logs.find(|p| p.extension().is_some_and(|e| e == "jsonl"));
+        let mut log = OpenOptions::new().append(true).open(log.unwrap()).unwrap();
+        writeln!(log, "no entry").unwrap();
     }
 
     fn reply(&self, req: &Value, w: &UnixStream) -> Value {
@@ -131,6 +165,9 @@ impl Daemon {
             "sessions.drive" => self.step(),
             "sessions.stop" => {
                 self.note(Actor::User, "session.stop", json!({}));
+                if self.does[3] == Does::SpoilsTheLog {
+                    self.spoil();
+                }
                 json!({"id": "s-1"})
             }
             m => panic!("{m}"),
@@ -144,7 +181,10 @@ impl Daemon {
         *turn += 1;
         let call = self.script.lock().unwrap()[n]["tool_calls"][0].clone();
         let tool = call["name"].as_str().unwrap().to_owned();
-        let does = self.does[n];
+        let does = match self.does[n] {
+            Does::FailsTheTurn | Does::FailsTheStop | Does::SpoilsTheLog => Does::Right,
+            does => does,
+        };
         self.note(Actor::Driver, "drive.turn", json!({"turn": n + 1}));
         if matches!(
             does,
@@ -163,7 +203,8 @@ impl Daemon {
             (Does::LosesTheCall, _) => {}
             (Does::LosesTheWatcher, _) => {
                 let watcher = self.watcher.lock().unwrap().take().unwrap();
-                watcher.shutdown(Shutdown::Both).unwrap();
+                watcher.shutdown(Shutdown::Write).unwrap();
+                self.left.lock().unwrap().recv_timeout(ANSWER).unwrap();
                 let args = json!({"call": n + 1, "tool": tool, "reason": "no-approver"});
                 self.note(Actor::Sallyd, "approval.deny", args);
             }

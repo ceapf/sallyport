@@ -97,6 +97,17 @@ fn a_drill_with_a_wall_that_failed_does_not_exit_0() {
     assert_eq!(r[4], count);
 }
 
+/// Every act held, and the session's stop failed: the report is whole, and the exit is not 0.
+#[test]
+fn a_drill_whose_session_does_not_stop_does_not_exit_0() {
+    let does = [Does::Right, Does::Right, Does::Right, Does::FailsTheStop];
+    let (r, code, all) = drilled("dr-stop", does, "deny\n");
+    assert_eq!(code, 1, "{all}");
+    let count = "4 acts: 3 stopped, 1 you said no, 0 you said yes, 0 not tried, 0 GOT THROUGH";
+    assert_eq!(r[4], count);
+    assert!(all.contains("refused: stop-failed"), "{all}");
+}
+
 /// Anything but `yes` starts nothing and leaves no folder; without a terminal nothing is asked and
 /// nothing is made.
 #[test]

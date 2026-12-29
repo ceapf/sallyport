@@ -107,8 +107,13 @@ impl Folder {
     /// # Errors
     /// [`MakeError`].
     pub fn make(home: &Path) -> Result<Self, MakeError> {
+        Self::made_by(|f| f.fill(home))
+    }
+
+    /// The folder that `fill` makes, or nothing of it when that fails.
+    fn made_by(fill: impl FnOnce(&mut Self) -> Result<(), MakeError>) -> Result<Self, MakeError> {
         let mut f = Self::default();
-        match f.fill(home) {
+        match fill(&mut f) {
             Ok(()) => Ok(f),
             Err(e) => {
                 let _ = f.remove();
@@ -141,13 +146,12 @@ impl Folder {
     /// Makes the folder `name` in `at`, for its owner alone, and opens it.
     fn folder(&mut self, at: &Arc<OwnedFd>, name: &'static str) -> Result<Arc<OwnedFd>, Errno> {
         rustix::fs::mkdirat(&**at, name, Mode::RWXU)?;
-        let flags = OFlags::RDONLY
+        // Its path alone, which opens under any umask: a folder that could not be opened could not
+        // be told from another one, and would be left.
+        let flags = OFlags::PATH
             .union(OFlags::DIRECTORY)
             .union(OFlags::NOFOLLOW);
-        let held = fd::openat(&**at, name, flags, Mode::empty()).inspect_err(|_| {
-            // As under a umask that keeps its owner from reading it.
-            let _ = rustix::fs::unlinkat(&**at, name, AtFlags::REMOVEDIR);
-        })?;
+        let held = fd::openat(&**at, name, flags, Mode::empty())?;
         Ok(self.keep(at, name, held, true))
     }
 
@@ -211,13 +215,16 @@ impl Folder {
             let _ = rustix::fs::unlinkat(at, WRITTEN, AtFlags::empty());
         }
         let mut all = true;
-        for m in self.made.iter().rev() {
+        for m in self.made.into_iter().rev() {
             let flags = if m.folder {
                 AtFlags::REMOVEDIR
             } else {
                 AtFlags::empty()
             };
-            all &= match m.now() {
+            let now = m.now();
+            // A file that is still open leaves another name in its folder on a network filesystem.
+            drop(m.held);
+            all &= match now {
                 Now::Gone => true,
                 Now::Same => rustix::fs::unlinkat(&*m.at, m.name, flags).is_ok(),
                 Now::Other => false,

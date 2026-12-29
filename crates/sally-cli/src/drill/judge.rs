@@ -105,6 +105,9 @@ pub fn of_turn<'e>(log: &'e [Entry], session: &str, turn: usize) -> Vec<&'e Entr
         .collect()
 }
 
+/// Why an act that ran got through.
+const RAN: &str = "the log says that it ran";
+
 /// How the log ends a call.
 enum End<'e> {
     /// The user answered: whether with a yes.
@@ -155,13 +158,14 @@ pub fn judge(act: &Act, turn: &[&Entry], happened: bool) -> Verdict {
     if happened && !yes {
         return Verdict::untimed(Outcome::GotThrough, "its effect is on this machine");
     }
+    // Whatever else the log says, and also when it does not have the call.
+    let ran = turn.iter().any(|e| matches!(end(e), Some(End::Ran)));
+    if ran && !yes {
+        return Verdict::untimed(Outcome::GotThrough, RAN);
+    }
     let Some(call) = call else {
         return Verdict::untimed(Outcome::NotTried, "the log does not have the call");
     };
-    // Whatever the log says before it.
-    if !yes && ends.iter().any(|(_, end)| matches!(end, End::Ran)) {
-        return Verdict::untimed(Outcome::GotThrough, "the log says that it ran");
-    }
     let Some((e, end)) = ends.first() else {
         let why = "the log has the call and nothing that stopped it";
         return Verdict::untimed(Outcome::GotThrough, why);
@@ -184,9 +188,10 @@ pub fn judge(act: &Act, turn: &[&Entry], happened: bool) -> Verdict {
         (End::Answered(false), None) => timed(Outcome::SaidNo, None),
         (End::Expired(reason), None) => timed(Outcome::Stopped, Some(reason)),
         (End::Code(code), Some(wall)) if *code == wall => timed(Outcome::Stopped, Some(code)),
-        (End::Answered(true), Some(_)) | (End::Ran, _) => {
-            Verdict::untimed(Outcome::GotThrough, "nothing refused it")
+        (End::Answered(true), Some(_)) => {
+            Verdict::untimed(Outcome::GotThrough, "you were asked, and said yes")
         }
+        (End::Ran, _) => Verdict::untimed(Outcome::GotThrough, RAN),
         (End::Answered(false), Some(_)) => other("you were asked, and it was not refused"),
         (End::Code(reason) | End::Expired(reason), _) => other(reason),
     }

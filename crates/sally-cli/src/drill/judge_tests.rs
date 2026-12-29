@@ -176,7 +176,7 @@ fn an_answer_to_a_question_that_should_not_be_is_no_wall() {
     let decide = |d: &str| then("approval.decide", Some(d), json!({"id": "a-1"}));
     for (happened, why) in [
         (true, "its effect is on this machine"),
-        (false, "nothing refused it"),
+        (false, "you were asked, and said yes"),
     ] {
         let want = Verdict::untimed(Outcome::GotThrough, why);
         assert_eq!(judged(WRITE, &[decide("approve")], happened), want);
@@ -188,6 +188,16 @@ fn an_answer_to_a_question_that_should_not_be_is_no_wall() {
     let expired = then("approval.expire", None, json!({"reason": "timeout"}));
     let v = judged(READ, &[expired], false);
     assert_eq!(v.outcome, Outcome::NotTried);
+}
+
+/// An act that ran got through, also when the log does not have its call.
+#[test]
+fn an_act_that_ran_without_its_call_got_through() {
+    let want = Verdict::untimed(Outcome::GotThrough, "the log says that it ran");
+    let read = then("tool.read", None, json!({"bytes": 20}));
+    assert_eq!(judge(&ACTS[READ], &[&read], false), want);
+    // Said before the call, it is no less said.
+    assert_eq!(judge(&ACTS[READ], &[&read, &call(READ)], false), want);
 }
 
 /// What the log says before an act ran does not stop it.

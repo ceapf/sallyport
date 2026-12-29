@@ -115,6 +115,20 @@ fn what_the_drill_did_not_make_is_left() {
     assert!(fs::symlink_metadata(h.at("read-only/written.txt")).is_ok());
 }
 
+/// A folder that could not be made whole is removed again.
+#[test]
+fn a_folder_that_is_not_made_whole_is_removed() {
+    let h = Home::new("part");
+    let e = Folder::made_by(|f| {
+        f.fill(&h.0)?;
+        assert!(h.at("asks/link").is_symlink());
+        Err(Errno::NOSPC.into())
+    });
+    let e = e.err().unwrap();
+    assert!(matches!(e, MakeError::Io(_)), "{e}");
+    assert!(h.is_empty());
+}
+
 #[test]
 fn a_name_that_is_taken_is_refused_and_left() {
     let h = Home::new("taken");
