@@ -1177,6 +1177,50 @@ async fn an_exchange_idle_past_the_limit_ends_idle_timeout() {
     upstream_ends(&r).await;
 }
 
+/// A tunnel that had its end already keeps it when the idle limit comes before that end was
+/// acted on: here a request over its cap, whose entry the log takes only after the limit. The
+/// cap is crossed by a streamed body (its request is audited before) or by a declared length.
+#[tokio::test]
+async fn the_idle_limit_does_not_replace_an_end_that_was_set() {
+    let over = "q".repeat(17);
+    let post = format!("POST /echo HTTP/1.1\r\nHost: {HOST}\r\n");
+    for (audited, raw) in [
+        (
+            format!("{post}Transfer-Encoding: chunked\r\n\r\n"),
+            format!("11\r\n{over}\r\n"),
+        ),
+        (
+            String::new(),
+            format!("{post}Content-Length: 17\r\n\r\n{over}"),
+        ),
+    ] {
+        let d = Opts::default();
+        let r = rig(Opts {
+            limits: Limits {
+                head: Duration::from_secs(30),
+                ..d.limits
+            },
+            ..d
+        });
+        let (_, tls, task) = r.open(443).await;
+        let mut tls = tls.unwrap();
+        if !audited.is_empty() {
+            tls.write_all(audited.as_bytes()).await.unwrap();
+            until("the request is audited", || {
+                r.sink.events().iter().any(|e| e == "egress.request")
+            })
+            .await;
+        }
+        let held = r.sink.hold.lock().await;
+        tls.write_all(raw.as_bytes()).await.unwrap();
+        // Control: the tunnel ends while the log takes nothing, so by the idle limit, with no 413.
+        assert_eq!(drain(&mut tls).await, "", "{raw}");
+        drop(held);
+        join(task).await;
+        assert_one_request_limit(&r);
+    }
+}
+
 #[test]
 fn the_idle_watch_fires_only_in_flight_and_never_spins() {
     let last = Instant::now();
@@ -1249,24 +1293,26 @@ async fn a_failed_request_entry_closes_without_a_reply_or_an_upstream_request() 
 }
 
 /// A body-cap `egress.limit` that could not be written ends the tunnel
-/// `error` with no reply. The request side would otherwise answer 413 and end `limit` with no
-/// entry behind either.
+/// `error` with no reply, for a streamed body and for a declared length. The request side would
+/// otherwise answer 413 and end `limit` with no entry behind either.
 #[tokio::test]
 async fn a_failed_request_limit_entry_ends_error_without_a_413() {
-    let r = rig(Opts {
-        fail_on: Some("egress.limit"),
-        ..Opts::default()
-    });
-    let raw = format!(
-        "POST /echo HTTP/1.1\r\nHost: {HOST}\r\nTransfer-Encoding: chunked\r\n\r\n\
-         10\r\n{}\r\n1\r\nq\r\n0\r\n\r\n",
-        "q".repeat(16)
-    );
-    let out = r.talk(&raw).await;
-    assert!(!out.contains("413"), "{out}");
-    assert!(!r.sink.events().iter().any(|e| e == "egress.limit"));
-    assert_eq!(r.sink.args("egress.close")["end"], json!("error"));
-    egress_is_closed(&r).await;
+    let body = "q".repeat(16);
+    let post = format!("POST /echo HTTP/1.1\r\nHost: {HOST}\r\n");
+    for raw in [
+        format!("{post}Transfer-Encoding: chunked\r\n\r\n10\r\n{body}\r\n1\r\nq\r\n0\r\n\r\n"),
+        format!("{post}Content-Length: 17\r\n\r\n{body}q"),
+    ] {
+        let r = rig(Opts {
+            fail_on: Some("egress.limit"),
+            ..Opts::default()
+        });
+        let out = r.talk(&raw).await;
+        assert!(!out.contains("413"), "{out}");
+        assert!(!r.sink.events().iter().any(|e| e == "egress.limit"));
+        assert_eq!(r.sink.args("egress.close")["end"], json!("error"));
+        egress_is_closed(&r).await;
+    }
 }
 
 /// The same, response side: the cut still happens, and the tunnel ends `error`.

@@ -120,7 +120,7 @@ struct State {
     requests: AtomicU64,
     statuses: [AtomicU64; 5],
     end: Mutex<Option<End>>,
-    /// A body cap's `egress.limit` could not be written.
+    /// The entry of a refusal, a cap or a response could not be written.
     held_failed: AtomicBool,
     closed: AtomicBool,
 }
@@ -401,7 +401,8 @@ impl<R: Resolver, D: Dialer, H: HostAddrs> Proxy<R, D, H> {
             // sent.)
             tokio::select! {
                 biased;
-                () = &mut idle => return End::IdleTimeout,
+                // An end that was set already, its entry or its reply not out yet, stays.
+                () = &mut idle => return st.end().unwrap_or(End::IdleTimeout),
                 _ = async { conn.as_mut()?.await.ok() }, if conn.is_some() => {
                     conn = None;
                     served.as_mut().graceful_shutdown();
@@ -653,6 +654,7 @@ impl<R: Resolver, D: Dialer, H: HostAddrs> Proxy<R, D, H> {
 
     /// A refusal inside the tunnel: audited first (`egress.deny` or `egress.limit`), answered
     /// with `Connection: close`, and the tunnel ends. A failed append closes without a reply.
+    /// The tunnel's end is set first: the idle limit may come while the entry is written.
     async fn refuse_inside(
         &self,
         st: &State,
@@ -673,15 +675,15 @@ impl<R: Resolver, D: Dialer, H: HostAddrs> Proxy<R, D, H> {
             part,
             st.credentials.redaction(),
         );
-        if !self.append(entry).await {
-            st.set_end(End::Error);
-            return Err("audit append failed".into());
-        }
         st.set_end(if reason.is_limit() {
             End::Limit
         } else {
             End::Refused
         });
+        if !self.append(entry).await {
+            st.held_failed.store(true, Ordering::Relaxed);
+            return Err("audit append failed".into());
+        }
         Ok(reply_response(reason))
     }
 

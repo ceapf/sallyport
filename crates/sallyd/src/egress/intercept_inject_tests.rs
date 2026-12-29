@@ -217,7 +217,49 @@ async fn a_body_with_too_many_readings_of_the_value_is_cut_and_its_entry_says_so
         assert_eq!(out.contains(&body), end == "complete", "{out}");
         assert_eq!(out.contains("%34"), end == "complete", "{out}");
         assert_eq!(r.sink.args("egress.response")["end"], json!(end));
+        let closed = &r.sink.args("egress.close")["end"];
+        assert_eq!(*closed == "error", end != "complete", "{closed}");
     }
+}
+
+/// Such a body ends the tunnel `error`, also when the log takes its entry only after the idle
+/// limit.
+#[tokio::test]
+async fn too_many_readings_stay_the_end_when_the_idle_limit_comes_before_their_entry() {
+    let body = "%34".repeat(sally_core::audit::spelling::KEPT + 1);
+    let reply = format!(
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    let r = rig(Opts {
+        handler: Arc::new(move |_| Some(reply.clone())),
+        limits: roomy(),
+        value: format!("3{}", "4".repeat(20)),
+        ..Opts::default()
+    });
+    let (_, tls, task) = r.open(443).await;
+    let mut tls = tls.unwrap();
+    let head = format!("POST /echo HTTP/1.1\r\nHost: {HOST}\r\nTransfer-Encoding: chunked\r\n\r\n");
+    tls.write_all(head.as_bytes()).await.unwrap();
+    until("the request is audited", || {
+        r.sink.events().iter().any(|e| e == "egress.request")
+    })
+    .await;
+    // The upstream answers once the request is whole, so its answer meets a log that waits.
+    let held = r.sink.hold.lock().await;
+    let sent = Instant::now();
+    tls.write_all(b"0\r\n\r\n").await.unwrap();
+    let out = drain(&mut tls).await;
+    // Control: it was the idle limit that ended the tunnel.
+    assert!(sent.elapsed() >= Duration::from_secs(2), "{out}");
+    assert!(!out.contains("%34"), "{out}");
+    drop(held);
+    join(task).await;
+    assert_eq!(
+        r.sink.args("egress.response")["end"],
+        json!("too-many-readings")
+    );
+    assert_eq!(r.sink.args("egress.close")["end"], json!("error"));
 }
 
 /// The spellings of the value an entry is searched for: as it is, its base64, and with the bytes

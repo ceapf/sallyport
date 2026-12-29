@@ -2505,8 +2505,9 @@ sallyport/
     n, …}`, non-zero classes only) when `intercept` is true; `end` is `closed`, `idle-timeout`,
     `error`, `session-stopped` or `connect-failed` (with `connected: false`, written before the
     502); `closed` also when the client aborts a request head or body (no refusal entry, no
-    reply); `error` also when a refusal's entry could not be written (no reply; 9a-2). For a
-    spliced tunnel also `refused` (`not-tls`, `server-name-mismatch`) or `limit`
+    reply); `error` also when a refusal's entry could not be written (no reply; 9a-2), unless the
+    tunnel was gone before the log's answer had reached it: then `end` is the refusal's, or
+    `session-stopped` after a stop. For a spliced tunnel also `refused` (`not-tls`, `server-name-mismatch`) or `limit`
     (`hello-too-large`, `hello-timeout`), after the first read's entry. On
     a session stop, an entry whose append was already running (`egress.request`, a body-cap
     `egress.limit`) may land after `egress.close`; no effect precedes its entry (9a-2,
@@ -2654,7 +2655,8 @@ sallyport/
     the handshake or the last response, and `egress.limit head-timeout` (end `limit`) when a
     head had started. That timer is looked at outside the budget of the task that reads, so a
     client that never stops sending does not outlast it. The 300 s idle limit applies only within
-    an exchange (request body, response wait, response body).
+    an exchange (request body, response wait, response body). An end the tunnel had already (a
+    refusal, a cap, a broken body) stays its end when the limit comes due.
 - **Session CA** (Task 9a-1, `egress::ca`). Made at launch for a session in proxy
   mode with at least one secret grant (`ca::wanted`, the same condition that sets the CA
   variables in the workspace argv). ECDSA P-256; `basicConstraints` CA:true, pathlen 0;
