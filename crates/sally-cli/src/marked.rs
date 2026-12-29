@@ -125,8 +125,12 @@ pub(crate) fn own_lines(
         }
         shown.push('\n');
     }
-    w.write_all(shown.as_bytes())?;
-    w.flush()
+    let done = w.write_all(shown.as_bytes()).and_then(|()| w.flush());
+    if done.is_err() && size.is_some() {
+        // A part of a line may be there: what comes next starts a row of its own.
+        let _ = w.write_all(b"\n").and_then(|()| w.flush());
+    }
+    done
 }
 
 /// The most characters a row holds beside a mark on a terminal of `columns`: with it one fewer than
@@ -465,6 +469,23 @@ mod tests {
         assert_eq!(String::from_utf8(plain).unwrap(), format!("{long}\n"));
         assert!(own(&mut Full(5), &long).is_err());
         assert!(own_lines(&mut Held, None, &["a"]).is_err());
+    }
+
+    /// A line of `sally`'s own that the terminal did not take whole is ended by itself, so that the
+    /// next one does not run past the width. Off a terminal nothing is added.
+    #[test]
+    fn a_line_of_sallys_own_after_one_that_failed_starts_a_row_of_its_own() {
+        for left in 0.."own: \n  : 1234\n".len() {
+            let out = FailsOnce::after(left);
+            let mut w = &out;
+            assert!(own(&mut w, "own: 1234").is_err(), "{left}");
+            own(&mut w, "own: 5678").unwrap();
+            let shown = out.shown();
+            assert!(shown.ends_with("\nown: \n  : 5678\n"), "{left}: {shown}");
+        }
+        let out = FailsOnce::after(3);
+        assert!(own_lines(&mut &out, None, &["1234"]).is_err());
+        assert_eq!(out.shown(), "123");
     }
 
     /// An item that the stream does not take whole is an error.
