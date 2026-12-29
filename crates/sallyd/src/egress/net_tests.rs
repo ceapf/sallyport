@@ -623,6 +623,48 @@ async fn a_failed_count_entry_carries_its_count_into_the_next() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// The next try of a count entry comes one interval after the failed one ended, and not after it
+/// began: with a log that takes longer than the interval and then fails, the loop still takes
+/// clients between the tries. The client's own entry shows when it was taken.
+#[tokio::test(start_paused = true)]
+async fn a_slow_failed_count_entry_leaves_an_interval_for_the_clients() {
+    use super::super::server::ADMISSION_BURST;
+    let dir = scratch("slowshed");
+    let sock = dir.join("net.sock");
+    let (gate, _open) = Gate::shut();
+    gate.release();
+    let audit = Arc::new(Ends {
+        gate: Some(Arc::clone(&gate)),
+        fail_sheds: 1.into(),
+        ..Ends::default()
+    });
+    let frozen = freeze();
+    let handle = start(Arc::new(OnePublic), Arc::clone(&audit), 32, &sock);
+    let burst = ADMISSION_BURST as usize;
+    assert_eq!(flood(&sock, burst + 5).await, (burst, 5));
+    gate.close();
+    let before = gate.entered();
+    tokio::time::advance(SHED_INTERVAL).await;
+    settle("the first try", || gate.entered() > before).await;
+    // It takes two intervals, and a client comes meanwhile.
+    let client = std::os::unix::net::UnixStream::connect(&sock).unwrap();
+    tokio::time::advance(SHED_INTERVAL * 2).await;
+    gate.release();
+    let has = |row: &str| audit.rows().iter().any(|r| r.starts_with(row));
+    settle("the client's entry", || has("egress.deny audit-failed")).await;
+    assert!(!has("egress.shed"), "no try before the client");
+    tokio::time::advance(SHED_INTERVAL).await;
+    settle("the second try's entry", || has("egress.shed")).await;
+    assert_eq!(
+        audit.rows().last().map(String::as_str),
+        Some("egress.shed rate closed=5 window_ms=4000")
+    );
+    frozen.thaw().await;
+    drop(client);
+    assert_eq!(handle.shutdown().await.entries, 0);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// RT-AUD-04: after a failed append (here the count entry) a client is closed before a byte of it is
 /// read, however early it sent them and however long its own entry takes. The kernel ends its stream
 /// with an error for that, and not with an end.

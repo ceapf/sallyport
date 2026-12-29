@@ -105,8 +105,8 @@ where
         if proxy.shed(closed, window_ms).await {
             shedding.written();
         } else {
-            // TODO(#637): a slow append that fails is due again at once.
-            shedding.failed(now);
+            // From the end of the append: counted from its start, a slow one is due again at once.
+            shedding.failed(Instant::now());
         }
     }
 }
