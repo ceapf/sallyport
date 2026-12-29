@@ -23,7 +23,7 @@ use hyper::body::Bytes;
 use rustix::rand::{GetRandomFlags, getrandom};
 use sally_core::model::hash::Digest;
 use sally_core::recording::seal::{SealError, Sealer};
-use sally_core::recording::{Chain, FRAME_OVERHEAD, Header, KEY_BYTES, Kind};
+use sally_core::recording::{Chain, FRAME_OVERHEAD, Header, KEY_BYTES, Kind, MAX_FILE};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use zeroize::Zeroizing;
@@ -37,8 +37,6 @@ use crate::daemon::crash::join_text;
 use crate::oplog::Oplog;
 use crate::rpc::record::Recorder;
 
-/// The most bytes of a recording.
-const MAX_FILE: u64 = 64 * 1024 * 1024;
 /// The oplog component.
 const LOG: &str = "recording";
 
