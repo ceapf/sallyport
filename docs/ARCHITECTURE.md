@@ -536,8 +536,9 @@ has removed it, below).
    label=sallyport.installation=<id>` lists this installation's containers, where `<id>` is the
    `installation` file in the state directory. Containers are listed and removed by that label,
    never by an `sp-*` name, which other installations and test runs share.
-2. **Checks.** The runtime binary and the podman binary are re-checked (B5), for every role, by
-   the one launch path before the role's preparation. Everything podman
+2. **Checks.** The host's `core_pattern` (`core-pattern`, RT-FS-27), the runtime binary and the
+   podman binary are re-checked (B5), for every role, by the one launch path before the role's
+   preparation. Everything podman
    reads from Sallyport's state is re-checked too: the state directory is private, `hooks/` and
    `config/` are empty, `mounts.conf` is empty, and `containers.conf` is byte-identical to what
    was generated.
@@ -990,7 +991,9 @@ inside podman's `XDG_DATA_HOME` and the run root strictly inside its `XDG_RUNTIM
 compared by components), `sallyd` runs with an error line and every launch is refused
 `storage-root` (RT-SUP-06). The OCI verifier holds each container's directories to exactly those
 roots (field `storage`). Other image stores a configuration can name, and the volume path,
-are not read (#369).
+are not read (#369). Every launch, in each role, reads the host's `core_pattern` again before its
+first podman command, and is refused `core-pattern` when it begins with `@`, or is there and cannot
+be read (RT-FS-27).
 Every podman command is killed after 120 s. A successful command's stdout over its caller's
 bound (64 KiB unless the caller sets one) is refused, never cut (#173); a failed command's
 stderr is held whole up to 64 KiB or withheld whole.

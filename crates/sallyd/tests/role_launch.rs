@@ -486,6 +486,64 @@ fn rt_fs_26_a_swapped_model_blob_is_refused_for_inference() {
     });
 }
 
+/// RT-FS-27: once the host gives its core dumps to a socket, for which the kernel looks at no core
+/// limit, no role launches: a new session's workspace, and the harness and the instance of a session
+/// that runs already, are each refused `core-pattern` before the first podman command. That session
+/// goes on. Controls, in-test, through the same podman wrapper: under a pattern that names a program
+/// the first workspace launches, and once the pattern names a file all three launch, so no refusal
+/// kept a claim. The launcher reads a file of the test's, since only root sets the host's.
+#[test]
+fn rt_fs_27_no_role_launches_once_the_host_gives_its_dumps_to_a_socket() {
+    let (dir, _cleanup) = scratch("core");
+    let pattern = dir.join("core_pattern");
+    let host_says = |text: &str| std::fs::write(&pattern, format!("{text}\n")).unwrap();
+    let created = |seen: &[String]| seen.iter().any(|v| v == "create");
+    rt().block_on(async {
+        host_says("|/usr/lib/crash %p");
+        let wrap = |real: &Path| logging_podman(&dir, real);
+        let x = Lx::with_podman_and_core_pattern(wrap, pattern.clone());
+        let v = x.f.load("");
+        let (first, seen) = calls(&dir, x.launch(&v, "core-a")).await;
+        let first = first.expect("control: a program's pattern launches");
+        assert!(created(&seen), "control: through the wrapper: {seen:?}");
+
+        host_says("@/run/dumps.sock");
+        let refused = |e: LaunchError, seen: Vec<String>, role: &str| {
+            assert!(matches!(e, LaunchError::CorePattern(_)), "{role}: {e:?}");
+            let (event, args, _) = last(&x);
+            assert_eq!(event, "sandbox.refuse", "{role}");
+            assert_eq!(args["reason"], "core-pattern", "{role}: {args}");
+            assert_eq!(args["role"], role, "{args}");
+            assert!(seen.is_empty(), "{role}: podman was called: {seen:?}");
+        };
+        let (e, seen) = calls(&dir, x.launch(&v, "core-b")).await;
+        refused(e.unwrap_err(), seen, "workspace");
+        let harness = x.launcher.launch_harness(x.harness(&v, "core-a"));
+        let (e, seen) = calls(&dir, harness).await;
+        refused(e.unwrap_err(), seen, "harness");
+        let instance = x
+            .launcher
+            .launch_inference(x.inference(x.model(), "core-a"));
+        let (e, seen) = calls(&dir, instance).await;
+        refused(e.unwrap_err(), seen, "inference");
+        let (code, out) = exec(&first, "echo still here").await;
+        assert_eq!((code, out.trim()), (0, "still here"));
+
+        host_says("core");
+        let second = x.launch(&v, "core-b").await.expect("a workspace again");
+        let harness = x.launcher.launch_harness(x.harness(&v, "core-a")).await;
+        let harness = harness.expect("a harness again");
+        let instance = x
+            .launcher
+            .launch_inference(x.inference(x.model(), "core-a"));
+        let instance = instance.await.expect("an instance again");
+        x.launcher.stop_role(harness).await.unwrap();
+        x.launcher.stop_role(instance).await.unwrap();
+        x.stop(first).await;
+        x.stop(second).await;
+    });
+}
+
 /// A second harness for the same session is refused `overlap` before it can
 /// create or remove anything: the first keeps running, with the same id, and no `rm` named it.
 #[test]

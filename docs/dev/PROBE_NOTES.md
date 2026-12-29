@@ -538,9 +538,12 @@ storage read first, state re-checked before and after each call), unless it says
   other value, 0 too, becomes unlimited. For a file, a limit below one page writes none
   (`min_coredump`). For a socket (`@…`) the limit becomes unlimited without being looked at.
   Measured on WSL with its own crash program in force (Dec 2026, once each): under a limit of 0 a
-  dump, under 1 none. A dump holds each private memory area that was written to in full, also its
-  parts never used (`vma_dump_size`): one page used in an area of 3 GB gave a dump of 3.2 GB.
-  (RT-FS-27)
+  dump, under 1 none. A dump holds in full, also their parts never used, each private memory area
+  that was written to and each shared one that no file stands behind (`vma_dump_size`): one page
+  used in a private area of 3 GB gave a dump of 3.2 GB. RT-FS-27's crash test on WSL with the dumps
+  given to a program (31 Dec 2026, one run): its control on the host, under a limit of 0, was
+  dumped; the crash in each of the three roles was not, and the kernel's log has the line above
+  three times. (RT-FS-27)
 - An unprivileged process cannot raise a hard limit, so a podman whose hard core limit is 0 cannot
   give a container 1: `podman init` fails, "crun: setrlimit `RLIMIT_CORE`: Operation not
   permitted". crun sets the limits before it loads the seccomp filter: with a filter that refuses

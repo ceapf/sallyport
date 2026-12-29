@@ -5,9 +5,10 @@
 //! sure that the process has `sallyd`'s allocator settings, starting itself again once if not
 //! (`process::with_allocator_settings`).
 //!
-//! 1. umask 077, no core dumps, not dumpable; then the panic hook that writes through the
-//!    oplog. 2. Refuse root and set-id. 3. Check `$XDG_RUNTIME_DIR`, then create, check and
-//!    `flock` its `sallyport/` directory for the process's life (one `sallyd` per user).
+//! 1. umask 077, no core dumps (a host where no container's limit could stop one is refused),
+//!    not dumpable; then the panic hook that writes through the oplog. 2. Refuse root and
+//!    set-id. 3. Check `$XDG_RUNTIME_DIR`, then create, check and `flock` its `sallyport/`
+//!    directory for the process's life (one `sallyd` per user).
 //! 4. Under the lock: `config.toml`, then `images.lock` in the state directory (each through
 //!    the reader of trusted files, `sally_core::trusted`: no link followed in the path, the
 //!    folders on the way and the file checked, never blocking on a FIFO; a refusal ends the
@@ -360,6 +361,8 @@ struct DaemonChoices {
     cleanup: CleanupSchedule,
     /// Runs every launch task.
     spawner: Arc<dyn LaunchSpawner>,
+    /// Where each launch reads what the host does with core dumps: the kernel's own file.
+    core_pattern: PathBuf,
 }
 
 /// What `serve` chooses for its launcher, given the raised descriptor limit `nofile` and the
@@ -378,6 +381,7 @@ fn daemon_choices(nofile: u64, secrets_file: PathBuf) -> DaemonChoices {
         )),
         cleanup: CleanupSchedule::PRODUCTION,
         spawner: Arc::new(TokioSpawner),
+        core_pattern: PathBuf::from(super::startup::CORE_PATTERN),
     }
 }
 
@@ -486,6 +490,7 @@ async fn serve(
         egress,
         cleanup,
         spawner,
+        core_pattern,
     } = daemon_choices(nofile, dirs.paths.secrets_file());
     let notes = open_notes(lock).await?;
     let launcher = Launcher::new(LauncherParts {
@@ -508,6 +513,7 @@ async fn serve(
         cleanup,
         spawner,
         notes: Arc::clone(&notes),
+        core_pattern,
     });
     // Before the sweep, whose entries are of the same sessions.
     settle_notes(log, notes, &audit).await?;
