@@ -1028,6 +1028,25 @@ RT-NET-15). Each reply is just under the cap of 16 MiB; three runs, the least an
 
 - The third row has the most escapes that fit, each read and written anew: 8.4 million of two bytes.
 - The last one is only read: nothing of the object is passed on.
+
+What such replies do to other sessions was measured on the same day and host, release build, by
+hand (load 15.7 at the start, falling to 2.6). Four sessions ran in containers, over the registry and
+`control.sock`'s methods on one thread as the daemon has it, every client on a thread of its own. For
+30 s one session's harness asked over its four connections, each again once it had its answer, and
+its engine gave the third row's reply each time: 138, 148 and 144 replies in the three runs, close to
+the five a second that the rate allows. Meanwhile each of the three below was timed once, from its
+cause to its effect. Three runs with those replies and three without, the least and the most:
+
+| What | Without | With such replies |
+| --- | --- | --- |
+| Another session's stop, until it is answered with the session gone | 184 to 208 ms | 247 to 343 ms |
+| An approval's answer, until the command it allowed has run | 157 to 179 ms | 153 to 191 ms |
+| Another session's time limit, until that session is gone | 198 to 246 ms | 224 to 288 ms |
+| The longest that a woken task waited in the 30 s | 1.2 to 4.1 ms | 84 to 128 ms |
+
+- The last row is more than the 74 ms of one reply by itself: a woken task can wait for other work of
+  the thread too, and the machine was busier.
+- The audit log was the tests' own, in memory: its writer's time on a disk is not in these numbers.
 - No test asserts a time, because it depends on the build and the machine.
 
 ## A variable named alone in `podman create` (a harness's task)

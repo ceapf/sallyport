@@ -898,6 +898,22 @@ G7 Make the machine unusable
 │                                                    then the next, so approvals, stops and limits get
 │                                                    their turn in between → RT-NET-15; RESIDUAL: they
 │                                                    wait for one turn of each session; §6]
+├─ Grow or stall `sallyd` through an engine's replies (`infer.sock`): one whole reply at the cap
+│  after another, for a harness that asks for them and reads slowly
+│                                                   [read on the instance's own thread → RT-NET-15; at
+│                                                    most 16 MiB of raw bytes, counted before the
+│                                                    parse, one read at a time → RT-INF-08; RESIDUAL:
+│                                                    a session's four replies at once take up to
+│                                                    112 MiB, and each is checked, written out and
+│                                                    hashed in one turn of the one thread (at most
+│                                                    74 ms, measured; with such replies one after the
+│                                                    other for 30 s another session's stop, an
+│                                                    approval's answer and a time limit each took
+│                                                    effect within 0.35 s, measured, and a task waited
+│                                                    at most 128 ms; at most 5 a second for a session,
+│                                                    after 10 at once), so approvals, stops and limits
+│                                                    of every session wait for it; nothing is let
+│                                                    through; ARCHITECTURE §4.4]
 ├─ Fill the audit log's disk through net.sock       [the free-space floor watches the audit log's
 │                                                    filesystem for every session: the launch is
 │                                                    refused `disk-floor` below it, and a session is
