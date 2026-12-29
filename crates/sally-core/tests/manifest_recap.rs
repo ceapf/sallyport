@@ -1,7 +1,7 @@
 //! The recap line a launch shows last, just above its question (RT-MAN-05): how many lines are
-//! above it and what the manifest grants, in numbers; all that varies is its digits and the fixed
-//! words for hosts that are wide open. Each count has a counted and a not-counted case for every
-//! rule it follows.
+//! above it and what the manifest grants, in numbers; all that varies is its digits, the fixed
+//! words for hosts that are wide open and the fixed ending for the graphics card. Each count has a
+//! counted and a not-counted case for every rule it follows.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;

@@ -584,6 +584,7 @@ async fn serve(
         puller: Arc::new(crate::hf::hub::SystemHub::system()),
         engine,
         harness,
+        gpu: config.gpu.clone(),
     }))
     .listen(bind_control(lock)?, ids.uid, crash.clone());
     log.info(LOG, "serving", &[("socket", CONTROL_SOCK)]);

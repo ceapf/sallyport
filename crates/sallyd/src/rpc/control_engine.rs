@@ -15,6 +15,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use sally_core::config::GpuConfig;
 use sally_core::library::{HandOff, LibraryError};
 use sally_core::manifest::{Cpus, GpuLayers, Manifest, Model};
 use sally_core::model::hash::Digest;
@@ -38,6 +39,9 @@ const MAX_ENGINE_CPUS: u32 = 8;
 const LIBRARY_REF: &str = "library://";
 /// `model.ref` for whichever model the create names.
 const ANY_REF: &str = "any";
+/// The refusal of an engine that may run on the graphics card and fits there. TODO(#116): no
+/// engine runs there yet.
+const NOT_YET: &str = "model.gpu_layers: engines do not run on the graphics card yet";
 
 /// The engine's processors on a host with `nproc`: all but one, at least 1 and at most
 /// [`MAX_ENGINE_CPUS`].
@@ -45,29 +49,54 @@ fn engine_cpus(nproc: u32) -> Cpus {
     Cpus::from_millis(nproc.saturating_sub(1).clamp(1, MAX_ENGINE_CPUS) * 1000)
 }
 
-/// Why a create cannot have what the manifest's `layers` ask of the graphics card: the reason and
-/// the detail of the refusal. It is asked for every create, whatever its model: the launch's
-/// summary says that a number above 0 is refused, and a session without a `model` of the library
-/// has none to run there. Nothing asked of the card is ever run on the processor instead.
-pub(super) fn off_the_card(
+/// Where a create's engine runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Place {
+    /// On the processor.
+    Processor,
+    /// On the graphics card.
+    Card {
+        /// The most of the card's memory, in bytes, that the engine may be estimated to need.
+        memory: u64,
+    },
+}
+
+/// Where a create whose manifest asks for `layers` runs its engine, by what the user's
+/// `config.toml` lets a session have of the graphics card (`gpu`); else the reason and the detail
+/// of its refusal. It is asked for every create, whatever its `model` of the library: the launch's
+/// summary says that a number above 0 is refused, and a session without one has none to run there.
+/// Nothing asked of the card is ever run on the processor instead.
+pub(super) fn place_of(
     layers: GpuLayers,
     model: Option<&Digest>,
-) -> Option<(&'static str, &'static str)> {
-    let detail = match (layers, model) {
-        (GpuLayers::Auto | GpuLayers::Layers(0), _) => return None,
-        (GpuLayers::Layers(_), _) => {
+    gpu: &GpuConfig,
+) -> Result<Place, (&'static str, &'static str)> {
+    let detail = match (layers, model, gpu.memory) {
+        (GpuLayers::Auto | GpuLayers::Layers(0), ..) => return Ok(Place::Processor),
+        (GpuLayers::Layers(_), ..) => {
             "model.gpu_layers: a number above 0 is not supported: auto and 0 are the processor, \
              all is the graphics card"
         }
-        (GpuLayers::All, None) => {
+        (GpuLayers::All, None, _) => {
             "model.gpu_layers: this session has no model of the library to run on the graphics card"
         }
-        // TODO(#116): no engine runs there yet.
-        (GpuLayers::All, Some(_)) => {
-            "model.gpu_layers: engines do not run on the graphics card yet"
+        (GpuLayers::All, Some(_), None) => {
+            "model.gpu_layers: all needs [gpu] memory in config.toml, which is not set"
+        }
+        (GpuLayers::All, Some(model), Some(memory)) if gpu.models.contains(model) => {
+            return Ok(Place::Card {
+                memory: memory.bytes(),
+            });
+        }
+        (GpuLayers::All, Some(_), Some(_)) => {
+            return Err((
+                "gpu-model",
+                "model.gpu_layers: [gpu] models in config.toml does not name this model, so it may \
+                 not use the graphics card",
+            ));
         }
     };
-    Some(("gpu-unsupported", detail))
+    Err(("gpu-unsupported", detail))
 }
 
 /// Why no engine can be what the manifest's `m` asks for, for the model `digest`: the reason and
@@ -99,22 +128,22 @@ impl Drop for HashStop {
 /// the answer's own.
 ///
 /// The library's lock is waited for on a thread, which stays when the client leaves, though its
-/// connection does not. So it waits in one of `places`, kept until the library has answered:
+/// connection does not. So it waits in one of `slots`, kept until the library has answered:
 /// creates that leave while an import holds the library cannot take every thread, of which that
 /// import needs one more to end.
 async fn hand_off(
     lib: &SharedLibrary,
-    places: Arc<Semaphore>,
+    slots: Arc<Semaphore>,
     digest: &Digest,
     templates: Digest,
     left: &ClientLeft,
 ) -> Result<HandOff, Failed> {
     let d = digest.clone();
     let begun = async {
-        let place = places.acquire_owned().await;
-        let place = place.map_err(|_| Failed::Unavailable)?;
+        let slot = slots.acquire_owned().await;
+        let slot = slot.map_err(|_| Failed::Unavailable)?;
         on_library(lib, move |l| {
-            let _place = place;
+            let _slot = slot;
             l.begin_hand_off(&d)
         })
         .await
@@ -164,6 +193,8 @@ pub(super) struct EngineAsked<'a> {
     /// What the recording of its conversation takes.
     pub(super) recording: Option<RecordingStart>,
     pub(super) manifest: &'a Manifest,
+    /// Where it runs, by [`place_of`].
+    pub(super) place: Place,
 }
 
 impl<S: SessionSet> Control<S> {
@@ -180,6 +211,7 @@ impl<S: SessionSet> Control<S> {
             harness,
             recording,
             manifest,
+            place,
         } = asked;
         let m = &manifest.model;
         if let Some((reason, detail)) = unserved(m, digest) {
@@ -195,8 +227,8 @@ impl<S: SessionSet> Control<S> {
                           build and install the images";
             return Err(self.refuse_create("no-default-image", detail, client).await);
         }
-        let places = Arc::clone(&self.hand_offs);
-        let handed = hand_off(&self.p.library, places, digest, templates, left).await;
+        let slots = Arc::clone(&self.hand_offs);
+        let handed = hand_off(&self.p.library, slots, digest, templates, left).await;
         // Its loan is given back first: the model can be removed once the refusal is recorded.
         let Some(handed) = unless_left(handed, left.at().is_some()) else {
             let gone = StartError::Unwanted { id: None };
@@ -204,10 +236,20 @@ impl<S: SessionSet> Control<S> {
         };
         let sized = handed.and_then(|h| {
             let size = h.needs().size(m.context, host_share(self.p.env.mem_bytes));
+            // The host's share first: more of the card's memory cannot help a model above it.
+            let size = match place {
+                Place::Processor => size,
+                Place::Card { memory } => size.and_then(|s| s.on_card(memory)),
+            };
             Ok((size.map_err(|e| Failed::Library(e.into()))?, h))
         });
-        match sized {
-            Ok((size, model)) => Ok(ModelStart {
+        match (sized, place) {
+            // Every engine is started without the card: what was to run there is not started.
+            (Ok((_, model)), Place::Card { .. }) => {
+                drop(model);
+                Err(self.refuse_create("gpu-unsupported", NOT_YET, client).await)
+            }
+            (Ok((size, model)), Place::Processor) => Ok(ModelStart {
                 model: VerifiedModel::handed(model),
                 image,
                 size,
@@ -216,7 +258,7 @@ impl<S: SessionSet> Control<S> {
                 harness,
                 recording,
             }),
-            Err(f) => {
+            (Err(f), _) => {
                 let method = method::SESSIONS_CREATE;
                 Err(self.model_refused(method, Some(digest), &f, client).await)
             }
@@ -228,6 +270,7 @@ impl<S: SessionSet> Control<S> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use crate::rpc::testkit::gpu;
 
     fn digest(c: char) -> Digest {
         Digest::parse(&c.to_string().repeat(64)).unwrap()
@@ -257,27 +300,61 @@ mod tests {
         }
     }
 
-    /// Four askings, a detail for each that is refused; with a model of the library or without.
+    /// Without `all` the settings decide nothing, whatever the create's model: `auto` and 0 are
+    /// the processor, a number above 0 is refused, though the card may be had.
     #[test]
-    fn only_the_processor_is_had_without_a_refusal() {
+    fn only_all_asks_for_the_card() {
         let d = digest('a');
-        for model in [None, Some(&d)] {
-            for layers in [GpuLayers::Auto, GpuLayers::Layers(0)] {
-                assert_eq!(off_the_card(layers, model), None, "{layers:?}, {model:?}");
-            }
-            for n in [1, 5, u32::MAX] {
-                let (reason, detail) = off_the_card(GpuLayers::Layers(n), model).unwrap();
-                assert_eq!(reason, "gpu-unsupported", "{n}");
-                assert!(detail.contains("a number above 0"), "{n}: {detail}");
+        for set in [gpu(None, &[]), gpu(Some(1), &[]), gpu(Some(1), &[&d])] {
+            for model in [None, Some(&d)] {
+                for layers in [GpuLayers::Auto, GpuLayers::Layers(0)] {
+                    let place = place_of(layers, model, &set);
+                    assert_eq!(place, Ok(Place::Processor), "{layers:?}, {model:?}");
+                }
+                for n in [1, 5, u32::MAX] {
+                    let (reason, detail) = place_of(GpuLayers::Layers(n), model, &set).unwrap_err();
+                    assert_eq!(reason, "gpu-unsupported", "{n}");
+                    assert!(detail.contains("a number above 0"), "{n}: {detail}");
+                }
             }
         }
-        for (model, why) in [
-            (None, "no model of the library"),
-            (Some(&d), "do not run on the graphics card yet"),
+    }
+
+    /// `all` is the card with the memory set, for a model that is on the list, and else a refusal
+    /// that names what is missing: the model, then the memory, then the list.
+    #[test]
+    fn the_card_is_had_by_a_listed_model_with_a_memory_set() {
+        let (d, other) = (digest('a'), digest('b'));
+        for (model, set, reason, why) in [
+            (None, gpu(None, &[]), "gpu-unsupported", "no model of the"),
+            (
+                None,
+                gpu(Some(7), &[&d]),
+                "gpu-unsupported",
+                "no model of the",
+            ),
+            (Some(&d), gpu(None, &[]), "gpu-unsupported", "[gpu] memory"),
+            (
+                Some(&d),
+                gpu(None, &[&d]),
+                "gpu-unsupported",
+                "[gpu] memory",
+            ),
+            (Some(&d), gpu(Some(7), &[]), "gpu-model", "[gpu] models"),
+            (
+                Some(&d),
+                gpu(Some(7), &[&other]),
+                "gpu-model",
+                "[gpu] models",
+            ),
         ] {
-            let (reason, detail) = off_the_card(GpuLayers::All, model).unwrap();
-            assert_eq!(reason, "gpu-unsupported", "{model:?}");
-            assert!(detail.contains(why), "{model:?}: {detail}");
+            let refused = place_of(GpuLayers::All, model, &set).unwrap_err();
+            assert_eq!(refused.0, reason, "{model:?}, {set:?}");
+            assert!(refused.1.contains(why), "{model:?}, {set:?}: {refused:?}");
+        }
+        for listed in [&[&d][..], &[&other, &d]] {
+            let place = place_of(GpuLayers::All, Some(&d), &gpu(Some(7), listed));
+            assert_eq!(place, Ok(Place::Card { memory: 7 }));
         }
     }
 

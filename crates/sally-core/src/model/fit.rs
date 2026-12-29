@@ -149,6 +149,18 @@ pub enum ModelUnfit {
         /// The caller's bound in bytes.
         bound: u64,
     },
+    /// The estimate is above what the user's `config.toml` lets an engine need of the graphics
+    /// card's memory.
+    #[error(
+        "model-unfit: the engine needs {estimate} bytes, above the {bound} of [gpu] memory in \
+         config.toml"
+    )]
+    AboveCard {
+        /// The estimate in bytes.
+        estimate: u64,
+        /// `[gpu] memory` in bytes.
+        bound: u64,
+    },
     /// The architecture's engine memory is not what the formula covers (#413).
     #[error("model-unfit: the architecture {0} is not modelled")]
     Architecture(String),
@@ -281,6 +293,23 @@ pub struct EngineSize {
     pub context: u32,
     /// Bytes ([`engine_memory`]).
     pub memory: u64,
+}
+
+impl EngineSize {
+    /// This size for an engine on the graphics card, of whose memory it may need `bound` bytes
+    /// (`[gpu] memory`): a second bound on the one estimate, which is not made again.
+    ///
+    /// # Errors
+    /// [`ModelUnfit::AboveCard`]: the estimate is above `bound`.
+    pub fn on_card(self, bound: u64) -> Result<Self, ModelUnfit> {
+        if self.memory > bound {
+            return Err(ModelUnfit::AboveCard {
+                estimate: self.memory,
+                bound,
+            });
+        }
+        Ok(self)
+    }
 }
 
 impl EngineNeeds {

@@ -352,6 +352,7 @@ fn fx_of(
         puller,
         engine: engine(),
         harness: Some(crate::sandbox::ImageRef::parse(HARNESS).unwrap()),
+        gpu: sally_core::config::GpuConfig::default(),
     }));
     Fx {
         control,

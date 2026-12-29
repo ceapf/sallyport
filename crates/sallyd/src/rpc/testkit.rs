@@ -6,7 +6,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use sally_core::audit::{AuditError, NewEntry};
-use sally_core::manifest::AuditLevel;
+use sally_core::config::GpuConfig;
+use sally_core::manifest::{AuditLevel, ByteSize};
+use sally_core::model::hash::Digest;
 use serde_json::Value;
 
 use sally_proto::Stream;
@@ -20,6 +22,14 @@ use crate::llm::server::{Backend, BackendError, Llm, Reply, Settings, StreamItem
 use crate::sandbox::AuditSink;
 use crate::tools::ops::DISCONNECT;
 use crate::tools::shell::{AttachIo, Chunk, Ran, Status, Streamer};
+
+/// `[gpu]` with this `memory` in bytes and these `models`.
+pub fn gpu(memory: Option<u64>, models: &[&Digest]) -> GpuConfig {
+    GpuConfig {
+        memory: memory.map(ByteSize::from_bytes),
+        models: models.iter().map(|m| (*m).clone()).collect(),
+    }
+}
 
 /// How long a real-time test waits for something that comes within milliseconds when the code
 /// is right: a spawned task's end, a reply frame, a step beginning. One that never comes (an asker

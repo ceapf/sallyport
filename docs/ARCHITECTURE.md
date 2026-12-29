@@ -112,7 +112,8 @@ flowchart LR
 ```
 ~/.config/sallyport/
   config.toml                 # a trusted file (below); [sandbox] runtime, runtime_path, podman_path;
-                              # [recording] public_key, put there by `sally recording setup`
+                              # [recording] public_key, put there by `sally recording setup`;
+                              # [gpu] memory, models
   secrets.toml                # 0600; name = "value"
   manifests/*.yaml            # user manifests
 ~/.local/share/sallyport/
@@ -178,6 +179,26 @@ to start on a file that has it.
 These checks stop another local user and a link the user did not plant. What keeps a sandbox
 from either file is the mount rule (RT-FS-05: the config home, the data home and their
 `sallyport` folders are subtree rules), since a sandbox runs with the user's uid.
+
+`[gpu]` in `config.toml` says what a session may have of the graphics card. Neither setting has a
+default, and unless both are set no model may use the card; engines do not run on it yet in any
+case (TODO(#116)).
+
+- `[gpu] memory` is the most of the card's memory that an engine may be estimated to need. Take the
+  estimate of the largest model on your list, at the context you use, rounded up to a whole GiB.
+  Never more than the card's total, less what Windows shows in use without an engine, less 1 GiB.
+  Example: 4GiB for a model of 2.1 GiB at a context of 8192 (estimate 3,805 MiB; measured
+  2,980 MiB). It is checked before the start. The card does not enforce it. The estimate of a model
+  is in bytes `model.memory` in the `session.start` of a session that ran it on the processor, and a
+  create refused `model-unfit` for its size names it; a smaller file can have the larger one.
+  `sallyd` does not compare the setting with the card. A size of 0 refuses the file.
+- `[gpu] models` lists the SHA-256 of each model that may use the card, 64 lowercase hex digits. A
+  wrong entry, or a model named twice, refuses the file. Bring Windows, WSL and every graphics
+  driver up to date before you add one.
+
+`sallyd` reads both once, so a model taken off the list may use the card until `sallyd` is started
+again. A `sallyd` or `sally` from before these settings refuses a file that has them: update both
+first.
 
 `images.lock` is strict: `KEY=value` lines, each ending in a newline, no blank line, space or
 comment, each key once. `workspace`, `harness` and `inference` are
@@ -1216,14 +1237,15 @@ request is `-32000` with `data`
   from the secrets store, read afresh for each create through `sally_core::secrets::StoreNames`
   (the type `sally manifest validate|summary` uses too) and only when the manifest names a
   secret; a store that cannot be read refuses the create as `session.refuse` `secret-store`
-  (the store's error, never its text), not as a missing name. A valid manifest whose
-  `model.gpu_layers` is neither `auto` nor 0 is refused as `session.refuse` `gpu-unsupported`,
-  whatever the create's model is and before anything starts: a number above 0 always, `all` for a
-  session with no model of the library, and for every other until an engine runs on the graphics
-  card (TODO(#116)). A launch refusal is told the launcher's reason and the very detail its
-  `sandbox.refuse` holds (e.g. `no-default-image`, `digest-mismatch`); a launch refusal whose
-  `sandbox.refuse` could not be written gets no reply. A launch whose task ended without a
-  result (a panic, or the task dropped) is `launch-lost`, with two entries carrying the same
+  (the store's error, never its text), not as a missing name. What a valid manifest's
+  `model.gpu_layers` asks of the graphics card is looked at next, whatever the create's model is.
+  `auto` and 0 are the processor. Each refusal is a `session.refuse`, in this order: a number above
+  0 is `gpu-unsupported`; so is `all` for a session with no model of the library, and `all` without
+  `[gpu] memory` (§3.1); `all` for a model that `[gpu] models` does not name is `gpu-model`. The
+  rest of `all` is below, with the model. A launch refusal is told the launcher's reason and the
+  very detail its `sandbox.refuse` holds (e.g. `no-default-image`, `digest-mismatch`); a launch
+  refusal whose `sandbox.refuse` could not be written gets no reply. A launch whose task ended
+  without a result (a panic, or the task dropped) is `launch-lost`, with two entries carrying the same
   reason: its own `session.refuse` naming the session, in the control log before the reply,
   with the error's fixed text; and the launcher's `sandbox.refuse` in the session's log, after
   the cleanup's first try, whose detail is the panic message (masked before any cut) or a fixed
@@ -1248,7 +1270,11 @@ request is `-32000` with `data`
   the header come the context, the manifest's `model.context` lowered to the model's training
   context, and the engine's memory for it, at most 75% of the host's, else `model-unfit`: the
   context is not lowered to make it fit, and a model whose header does not say its shape or
-  training context is `model-unfit` too. The processors are the host's less one, 1 to 8. The
+  training context is `model-unfit` too. With `gpu_layers: all` the same estimate is then held to
+  `[gpu] memory`; above it is `model-unfit` too, and the reply's `detail`, not the entry, names that
+  setting. A model within both gives its use back and is refused as
+  `session.refuse` `gpu-unsupported`, since no engine runs on the card yet (TODO(#116)): it is not
+  run on the processor instead. The processors are the host's less one, 1 to 8. The
   hash stops when the create ends for any reason: a client that leaves during it is one
   `session.refuse` `start-failed`, cause `disconnect`, unless a check still found a fault, which
   is then the `model.refuse` above. `session.start` carries `model: {kind, driven: false, sha256,
@@ -2496,7 +2522,9 @@ sallyport/
   lowered further to make a model fit. Everything it cannot answer is the refusal `model-unfit`:
   a missing key, a key that is an array (#412) or of another type, a zero, an overflow, an answer
   above the caller's bound, and the 40 architectures whose memory is not this formula's, by name
-  (#413). An estimate for a GPU, with part of the layers on it, is not built.
+  (#413). For the graphics card the same estimate is held to a second bound, `[gpu] memory` (§3.1),
+  by `EngineSize::on_card`, whose refusal names that setting. An estimate for part of the layers on
+  the card is not built.
 - **The engine commit** (`sally-core::model::ENGINE_COMMIT`). The tensor type table
   (`model::gguf::types`), the key types (`model::gguf::keys`) and the refused architectures
   (`model::fit`) were read at this llama.cpp commit, and the pinned source of the image build is

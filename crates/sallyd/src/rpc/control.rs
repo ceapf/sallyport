@@ -21,6 +21,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use rustix::fd::OwnedFd;
 use sally_core::audit::Actor;
+use sally_core::config::GpuConfig;
 use sally_core::manifest::HostEnv;
 use sally_proto::{Closed, Flood, notification};
 use serde_json::{Map, Value, json};
@@ -95,6 +96,9 @@ pub struct ControlParts<S> {
     /// The harness image `images.lock` names, for a manifest that names none; without either a
     /// create that asks for a harness is refused.
     pub harness: Option<ImageRef>,
+    /// What the user's `config.toml` lets a session have of the graphics card, read once at start:
+    /// a model taken off its list counts from the daemon's next start.
+    pub gpu: GpuConfig,
 }
 
 /// The control socket's server.

@@ -2091,6 +2091,45 @@ fn rt_fs_05_the_daemon_refuses_a_mount_of_the_folder_of_the_runtime_it_runs() {
     );
 }
 
+/// `sallyd` holds a create that asks for the graphics card to the `[gpu]` of the `config.toml` it
+/// read at start: a model that the list does not name is `gpu-model`, and the one it names gets as
+/// far as the inference image, which is not installed here. With default settings both would be
+/// `gpu-unsupported`.
+#[test]
+fn a_create_for_the_card_is_held_to_the_config_read_at_start() {
+    let env = Env::new();
+    let (listed, other) = ("a".repeat(64), "b".repeat(64));
+    let config = env.root.join("config/sallyport/config.toml");
+    let text = std::fs::read_to_string(&config).unwrap();
+    let list = |model: &str| {
+        let gpu = format!("\n[gpu]\nmemory = \"4GiB\"\nmodels = [\"{model}\"]\n");
+        std::fs::write(&config, format!("{text}{gpu}")).unwrap();
+    };
+    list(&listed);
+    let mut d = env.start();
+    // Read once: what the file says from now on counts from the next start.
+    list(&other);
+    let mut c = sally_cli::client::Client::connect(&env.state().join("control.sock")).unwrap();
+    for (digest, why) in [(&other, "gpu-model"), (&listed, "no-default-image")] {
+        let manifest = "apiVersion: sallyport/v1\nkind: Manifest\nname: t\nmodel:\n  ref: any\n  \
+                        gpu_layers: all\n";
+        let model = serde_json::json!({
+            "kind": "library", "digest": digest, "templates": "c".repeat(64),
+        });
+        let p = serde_json::json!({"manifest": manifest, "model": model});
+        let r = c.call("sessions.create", p);
+        assert!(
+            matches!(&r, Err(sally_cli::client::Error::Refused(d)) if d.reason == why),
+            "{why}: {r:?}"
+        );
+    }
+    drop(c);
+    terminate(&mut d);
+    let out = d.finish();
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{said}");
+}
+
 /// The test image, loaded into `env`'s private podman store (the one `sallyd` uses there), as
 /// `localhost/<name>@sha256:…` with the digest that store gives it.
 fn load_test_image(env: &Env) -> String {

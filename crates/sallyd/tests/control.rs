@@ -110,6 +110,7 @@ fn control(
         engine,
         // The registry's own (`Lx::registry_logged`).
         harness: Some(test_image()),
+        gpu: sally_core::config::GpuConfig::default(),
     }))
 }
 
