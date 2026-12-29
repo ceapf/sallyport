@@ -2,7 +2,8 @@
 
 > **Status: pre-alpha. Not ready for use. No security guarantees yet.**
 > The security core and a minimal command line are built and tested (milestone M1 of 6, exited
-> 24 November 2026). Nothing is released, and the interfaces will change. Do not rely on
+> 24 November 2026), and a first real local model has run end to end inside the sandboxes
+> (28 December 2026). Nothing is released, and the interfaces will change. Do not rely on
 > Sallyport to contain anything today.
 
 Sallyport is a desktop suite for running local LLMs and agent harnesses inside rootless Podman
@@ -21,8 +22,8 @@ audited.
 
 ## What works today
 
-M1 is the security core with no model in it. On a Linux or WSL2 host with rootless Podman you
-can:
+The security core is there, and the first path from a local model to an agent in a sandbox. On a
+Linux or WSL2 host with rootless Podman you can:
 
 - build it and run its tests, including the red-team suite (`make lint test`, `make redteam`);
   many of its tests attack real containers;
@@ -44,6 +45,13 @@ six harmless acts in a session of its own, and the report says what stopped each
 how fast where the audit log shows it. The images are built and installed on your
 machine: `make images`, then, once `sallyd` has been started for the first time,
 `make images-install`, and `sallyd` started again. There is no installer and no UI.
+[`docs/dev/TRY_IT.md`](docs/dev/TRY_IT.md) goes through it by hand, step by step.
+
+The first real model ran this way on 28 December 2026, by hand, on commit `98ed30b1`: the harness
+was given a task under the manifest `manifests/examples/demo.yaml`, with the model file
+`granite-4.2-3b-Q4_K_M.gguf`, on the processor. It shows that the path works from end to end with a
+model that is no script. It was one run, and no test of what a model may try: that is the red-team
+suite's work.
 
 ## How it has been checked
 
@@ -66,13 +74,13 @@ machine: `make images`, then, once `sallyd` has been started for the first time,
 
 ## What comes next
 
-Next is first light: the first real local model running end to end inside the sandboxes. In
-order:
+What the first run did without, and is not built yet:
 
-1. Close the security items the exit report lists as due before a real model runs.
-2. Sandbox images, the rest of the model library, and the inference container.
-3. An agent harness in its own container, with review of staged changes before they reach your
-   files.
+- review of staged changes and a command that applies them: today what an agent writes stays staged,
+  and your files are not changed;
+- a GPU for the inference container, which runs on the processor today;
+- browsing the models of a Hugging Face repository: today one file of it is pulled by its name;
+- published images, an installer and the desktop UI.
 
 Each milestone's goal and state are in [`docs/MILESTONES.md`](docs/MILESTONES.md).
 

@@ -19,8 +19,8 @@ repository, imports a file and lists the library. Browsing is not built.
 
 **M3, inference zone.** Goal: chat with a verified GGUF through the broker; the engine lives in Z2
 with GPU and nothing else. State: in progress; `sally chat` asks a model of the library one prompt,
-with the engine in a container of its own. Its image is built on your machine (`make images`); none
-is published.
+with the engine in a container of its own, which gets no GPU yet and runs on the processor. Its
+image is built on your machine (`make images`); none is published.
 
 **M4, agent zone and reference harness.** Goal: a manifest runs a Python harness that uses the
 model through the broker and tools through policy; CI red-team drives it with the malicious mock
@@ -35,6 +35,14 @@ clients send no malformed frame: RT-AG-02 (d), 03, 06, 08, 11, 12, 13, 17 and 19
 (c), 04 and 09 do not either; the suite says why ("The model as the attacker"). Three legs wait:
 RT-MDL-10's engine half for the model corpus, RT-AG-10's run with a real small model for the GPU, and
 RT-AG-14's MCP half for the gateway (#68).
+
+**The first real model, across M2 to M4.** On 28 December 2026, on commit `98ed30b1`, a model that is
+no script ran end to end for the first time, by hand: a file of the library
+(`granite-4.2-3b-Q4_K_M.gguf`), the engine in its container on the processor, and the harness with a
+task under `manifests/examples/demo.yaml`. It needed the images of the three roles, the model checks
+and library, the engine's launch, the harness and `sally run`. It ends none of the three milestones.
+Not part of it, and still to come in them: a GPU (M3), browsing (M2), and the review and applying of
+staged changes (M4).
 
 **M5, desktop UI.** Goal: a non-expert can pull a model and chat or run an agent without touching
 YAML, and can see every approval and audit event. State: not started.
