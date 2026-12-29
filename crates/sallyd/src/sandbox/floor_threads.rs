@@ -301,11 +301,15 @@ impl Tell for Voice {
         }
     }
 
-    fn again(&self, held: Held) {
+    fn again(&self, held: Held, kills: u32) {
         self.oplog.error(
             "sandbox",
             "a session ended by the free-space floor was still there and is killed again",
-            &[("session", &self.sid), ("held", held.as_str())],
+            &[
+                ("session", &self.sid),
+                ("held", held.as_str()),
+                ("kills", &kills.to_string()),
+            ],
         );
     }
 }
@@ -487,7 +491,7 @@ mod tests {
         struct Quiet;
         impl Tell for Quiet {
             fn acted(&self, _: Held) {}
-            fn again(&self, _: Held) {}
+            fn again(&self, _: Held, _: u32) {}
         }
         /// Panics at the freeze, and is gone at the kill. Counts the kills.
         struct Bad(std::sync::Mutex<u32>);
@@ -522,7 +526,7 @@ mod tests {
         assert!(slot.breached() && slot.waits());
     }
 
-    /// The judge's word at each kill after the act.
+    /// The judge's word at a kill after the act: one line, with the number of such kills so far.
     #[test]
     fn each_kill_after_the_act_is_a_line() {
         let site = Site::make("floor-voice");
@@ -531,10 +535,10 @@ mod tests {
             sid: "s-1".into(),
             ending: site.ending(),
         };
-        voice.again(Held::Failed);
+        voice.again(Held::Failed, 40);
         let lines = site.logged();
         assert_eq!(lines.len(), 1, "{lines:?}");
-        for part in ["killed again", "s-1", "failed"] {
+        for part in ["killed again", "s-1", "failed", "40"] {
             assert!(lines[0].contains(part), "{lines:?}");
         }
     }
