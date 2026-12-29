@@ -144,6 +144,38 @@ async fn both_frames_are_the_exact_bytes() {
     assert_eq!(told(&chat), Some(want));
 }
 
+/// The recording adds nothing and takes nothing away: the engine is sent the same bytes, head
+/// included, and the asker gets the same reply, as with a backend that records nothing.
+#[tokio::test]
+async fn a_recorded_chat_is_sent_and_answered_as_one_that_is_not() {
+    let mut raw = answer("ok", &json!({"extra": 1}));
+    raw["choices"][0]["message"]["reasoning_content"] = "a thought".into();
+    let raw = sized(&raw.to_string());
+    let mut both = Vec::new();
+    for recorded in [true, false] {
+        let mut r = rig(if recorded { "with" } else { "without" }).await;
+        if !recorded {
+            let (conns, asked) = mpsc::unbounded_channel();
+            let refusal = Mutex::new(None);
+            let (crash, crashes) = CrashReporter::channel();
+            let door = Door { conns, refusal };
+            let (engine, lost) = Engine::begin(door, "m".to_owned(), Limits::default(), crash);
+            (r.engine, r.conns) = (Arc::new(engine), asked);
+            (r.lost, r._crashes) = (lost, crashes);
+        }
+        let asking = r.ask(&chat("hi"));
+        let mut conn = soon(r.conns.recv()).await.unwrap();
+        let sent = soon(request(&mut conn)).await;
+        conn.write_all(raw.as_bytes()).await.unwrap();
+        let Reply::Whole(reply) = soon(asking).await.unwrap().unwrap() else {
+            panic!("a stream")
+        };
+        assert_eq!(r.texts().len(), if recorded { 2 } else { 0 }, "control");
+        both.push((sent, reply.to_string()));
+    }
+    assert_eq!(both[0], both[1]);
+}
+
 /// The longest body that the check takes is sent and recorded, though it is longer once it is
 /// written anew. It fails with a bound of 4 MiB on the frame.
 #[tokio::test]
