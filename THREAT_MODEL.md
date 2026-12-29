@@ -421,7 +421,9 @@ G4 Run attacker code outside any sandbox
 │                                                    whose engine is not the one the model checks were
 │                                                    written for, is refused before `create` → RT-SUP-08;
 │                                                    RESIDUAL: a label is the builder's word, and the lock
-│                                                    is the user's own file; §6]
+│                                                    is the user's own file (§6); an older image with the
+│                                                    same contract number, and for the engine the same
+│                                                    commit, is launched: nothing compares its age]
 ├─ Code that runs while an image is built: a base image's program in a build step, a trigger in a
 │  base image's config, a changed download          [a step has no route, no host mount, no capability and
 │                                                    none of the user's podman configuration → RT-SUP-07;

@@ -76,8 +76,9 @@ suite's work.
 
 What the first run did without, and is not built yet:
 
-- review of staged changes and a command that applies them: today what an agent writes stays staged,
-  and your files are not changed;
+- review of staged changes and a command that applies them: today what an agent writes in a `staged`
+  folder stays staged, and that folder is not changed. In a folder that the manifest mounts `rw` or
+  `brokered` its writes do change your files;
 - a GPU for the inference container, which runs on the processor today;
 - browsing the models of a Hugging Face repository: today one file of it is pulled by its name;
 - published images, an installer and the desktop UI.

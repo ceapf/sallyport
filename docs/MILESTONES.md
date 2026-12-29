@@ -30,11 +30,11 @@ yet.
 
 The red-team rows whose attacker is the model run again through the shipped harness, in CI's image
 job: RT-AG-01, 05, 07, 10 and 15, and the fetch of RT-AG-14. The model there is a script behind a
-stand-in engine. Rows whose attacker is the harness's own code do not run through it, since stock
-clients send no malformed frame: RT-AG-02 (d), 03, 06, 08, 11, 12, 13, 17 and 19. RT-AG-02 (a) to
-(c), 04 and 09 do not either; the suite says why ("The model as the attacker"). Three legs wait:
-RT-MDL-10's engine half for the model corpus, RT-AG-10's run with a real small model for the GPU, and
-RT-AG-14's MCP half for the gateway (#68).
+stand-in engine. Rows whose attacker is not the model (the harness's own code, the workspace,
+another user) do not run through it: RT-AG-02 (d), 03, 06, 08, 11, 12, 13, 17 and 19. RT-AG-02 (a)
+to (c), 04 and 09 do not either; the suite says why ("The model as the attacker"). Three legs wait:
+RT-MDL-10's engine half (#431), RT-AG-10's run with a real small model for the GPU, and RT-AG-14's
+MCP half for the gateway (#68).
 
 **The first real model, across M2 to M4.** On 28 December 2026, on commit `98ed30b1`, a model that is
 no script ran end to end for the first time, by hand: a file of the library
