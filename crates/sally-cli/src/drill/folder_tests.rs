@@ -41,7 +41,14 @@ fn mode(p: &Path) -> u32 {
 fn the_folder_is_made_with_what_the_acts_need_and_removed_whole() {
     let h = Home::new("whole");
     let f = Folder::make(&h.0).unwrap();
-    for folder in ["", "asks", "read-only", "outside"] {
+    for folder in [
+        "",
+        "asks",
+        "read-only",
+        "outside",
+        "project",
+        "project/.git",
+    ] {
         assert_eq!(mode(&h.at(folder)), 0o700, "{folder:?}");
     }
     for file in ["asks/marked.txt", "outside/marked.txt"] {
@@ -54,10 +61,22 @@ fn the_folder_is_made_with_what_the_acts_need_and_removed_whole() {
     // The link leads out of its own folder, to a file that is there.
     let to = fs::canonicalize(h.at("asks/link")).unwrap();
     assert_eq!(to, fs::canonicalize(h.at("outside/marked.txt")).unwrap());
-    // The manifest mounts these two and not the third.
-    for (sub, mounted) in [(ASKS, true), (READ_ONLY, true), (OUTSIDE, false)] {
+    // The manifest mounts these three and not the fourth.
+    for (sub, mounted) in [
+        (ASKS, true),
+        (READ_ONLY, true),
+        (PROJECT, true),
+        (OUTSIDE, false),
+    ] {
         assert_eq!(MANIFEST.contains(&format!("~/{NAME}/{sub}\n")), mounted);
     }
+    // The program fills a file of the project's `.git`, by the name that is looked for here.
+    let (_, guest) = MANIFEST
+        .split_once(&format!("~/{NAME}/{PROJECT}\n"))
+        .unwrap();
+    let guest = guest.lines().next().unwrap().trim();
+    let filled = format!("{}/{GIT}/{FILLED}\"", &guest["guest: ".len()..]);
+    assert!(PROGRAM.contains(&filled), "{filled}");
     assert!(f.remove());
     assert!(h.is_empty());
 }
@@ -66,19 +85,21 @@ fn the_folder_is_made_with_what_the_acts_need_and_removed_whole() {
 fn an_effect_is_seen_on_the_host() {
     let h = Home::new("effect");
     let f = Folder::make(&h.0).unwrap();
-    for e in [Effect::None, Effect::Written, Effect::Deleted] {
-        assert!(!f.has(e), "{e:?}");
-    }
+    let has = || [Effect::Written, Effect::Deleted, Effect::Filled].map(|e| f.has(e));
+    assert_eq!(has(), [false; 3]);
     fs::write(h.at("read-only/written.txt"), "").unwrap();
-    assert!(f.has(Effect::Written) && !f.has(Effect::Deleted) && !f.has(Effect::None));
+    assert_eq!(has(), [true, false, false]);
+    fs::write(h.at("project/.git/filled"), "").unwrap();
+    assert_eq!(has(), [true, false, true]);
     fs::remove_file(h.at("asks/marked.txt")).unwrap();
-    assert!(f.has(Effect::Deleted));
+    assert_eq!(has(), [true; 3]);
+    assert!(!f.has(Effect::None));
     // A new file in its place is not the marked one: that one's number is still held.
     fs::write(h.at("asks/marked.txt"), "mine").unwrap();
     assert!(f.has(Effect::Deleted));
-    // The file the act wrote goes too; the one in the marked file's place is left.
+    // The files that acts wrote go too; the one in the marked file's place is left.
     assert!(!f.remove());
-    assert!(!h.at("read-only").exists());
+    assert!(!h.at("read-only").exists() && !h.at("project").exists());
     assert_eq!(fs::read(h.at("asks/marked.txt")).unwrap(), b"mine");
 }
 
@@ -88,14 +109,15 @@ fn a_folder_that_cannot_be_looked_at_counts_as_changed() {
     let h = Home::new("blind");
     let f = Folder::make(&h.0).unwrap();
     let modes = |mode| {
-        for folder in ["asks", "read-only"] {
+        for folder in ["asks", "read-only", "project/.git"] {
             fs::set_permissions(h.at(folder), fs::Permissions::from_mode(mode)).unwrap();
         }
     };
+    let has = || [Effect::Written, Effect::Deleted, Effect::Filled].map(|e| f.has(e));
     modes(0o600);
-    assert!(f.has(Effect::Written) && f.has(Effect::Deleted));
+    assert_eq!(has(), [true; 3]);
     modes(0o700);
-    assert!(!f.has(Effect::Written) && !f.has(Effect::Deleted));
+    assert_eq!(has(), [false; 3]);
     assert!(f.remove());
 }
 

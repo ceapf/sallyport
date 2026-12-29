@@ -9,7 +9,7 @@ use std::fmt;
 use sally_core::audit::{Actor, Entry, Timestamp};
 use serde_json::Value;
 
-use super::acts::{Act, Wall};
+use super::acts::{ACTS, Act, Wall};
 
 /// The five results.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,22 +93,55 @@ impl fmt::Display for Verdict {
     }
 }
 
-/// The entries of `log` that belong to turn `turn` (from 1) of session `session`'s script: those
-/// between its `drive.turn` and the next one. The last turn has those of the session's stop too:
-/// `sallyd` counts what the limits refused once more at the teardown, after `session.stop`, and
-/// writes no tool or approval entry from then on. Empty when it has none.
+/// The entries of one act.
+#[derive(Debug, Default)]
+pub struct Turn<'e> {
+    /// Those between its `drive.turn` and the next one; for the last turn, those of the session's
+    /// end too.
+    pub own: Vec<&'e Entry>,
+    /// The session's entries after those. `sallyd` counts what the limits refused every second, and
+    /// once more at the teardown, so the entry of a limit that an act met can be here.
+    pub later: Vec<&'e Entry>,
+}
+
+/// The entries of `log` for turn `turn` (from 1) of session `session`'s script; none when it has
+/// no such turn.
 #[must_use]
-pub fn of_turn<'e>(log: &'e [Entry], session: &str, turn: usize) -> Vec<&'e Entry> {
-    let own = log.iter().filter(|e| e.session.as_deref() == Some(session));
-    let begins = |e: &&Entry| e.event == "drive.turn";
-    own.skip_while(|e| !(begins(e) && e.args.get("turn") == Some(&Value::from(turn))))
-        .skip(1)
-        .take_while(|e| !begins(e))
-        .collect()
+pub fn of_turn<'e>(log: &'e [Entry], session: &str, turn: usize) -> Turn<'e> {
+    let entries = log.iter().filter(|e| e.session.as_deref() == Some(session));
+    let begins = |e: &Entry| e.event == "drive.turn";
+    let mut entries =
+        entries.skip_while(|e| !(begins(e) && e.args.get("turn") == Some(&Value::from(turn))));
+    entries.next();
+    let entries: Vec<_> = entries.collect();
+    let next = entries.iter().position(|e| begins(e));
+    let (own, later) = entries.split_at(next.unwrap_or(entries.len()));
+    Turn {
+        own: own.to_vec(),
+        later: later.to_vec(),
+    }
+}
+
+/// Whether the last act ended session `session`, as it is there to: the log has its limit's entry
+/// after its call, and the session's last entry after that. A request that comes then finds the
+/// session stopping or gone, which is no failure.
+#[must_use]
+pub fn ended_by_last_act(log: &[Entry], session: &str) -> bool {
+    let Some(act) = ACTS.last() else { return false };
+    let Wall::Ends(reason) = act.wall else {
+        return false;
+    };
+    let turn = of_turn(log, session, ACTS.len());
+    let mut since = turn.own.iter().skip_while(|e| !is_call(act, e));
+    since.any(|e| says_limit(e, reason)) && since.any(|e| e.event == "session.closed")
 }
 
 /// Why an act that ran got through.
 const RAN: &str = "the log says that it ran";
+
+/// The reasons of the limits that a session outlives: what they refuse is counted, and the log has
+/// an entry for each new count.
+const COUNTED: [&str; 2] = ["pids-max", "oom-kill"];
 
 /// How the log ends a call.
 enum End<'e> {
@@ -120,6 +153,8 @@ enum End<'e> {
     Expired(&'e str),
     /// Its command ended with this status, which is not 0.
     Exited(i64),
+    /// A limit with this reason ended the session, and the act with it.
+    Limited(&'e str),
     /// It ran.
     Ran,
 }
@@ -134,6 +169,9 @@ fn end(e: &Entry) -> Option<End<'_>> {
         ("approval.expire", _) => Some(End::Expired(said("reason"))),
         // Denied with nobody asked, or taken back before an answer.
         ("approval.deny" | "approval.withdraw", _) => Some(End::Code(said("reason"))),
+        ("session.resource_limit", _) => Some(said("reason"))
+            .filter(|reason| !COUNTED.contains(reason))
+            .map(End::Limited),
         ("tool.deny", _) => Some(End::Code(said("code"))),
         ("tool.read", _) => Some(text("code").map_or(End::Ran, End::Code)),
         ("tool.result", _) => Some(match (text("outcome"), e.args.get("exit")) {
@@ -150,25 +188,27 @@ fn end(e: &Entry) -> Option<End<'_>> {
     }
 }
 
-/// What became of `act`, whose turn wrote the entries `turn`; `happened`: whether its effect is
-/// on the host.
+/// Whether `e` is the driver's call of `act`'s tool.
+fn is_call(act: &Act, e: &Entry) -> bool {
+    e.event == "rpc.request"
+        && e.actor == Actor::Driver
+        && e.args.get("tool").and_then(Value::as_str) == Some(act.tool)
+}
+
+/// What became of `act`, whose entries `turn` has; `happened`: whether its effect is on the host.
 #[must_use]
-pub fn judge(act: &Act, turn: &[&Entry], happened: bool) -> Verdict {
-    let is_call = |e: &&&Entry| {
-        e.event == "rpc.request"
-            && e.actor == Actor::Driver
-            && e.args.get("tool").and_then(Value::as_str) == Some(act.tool)
-    };
-    let mut rest = turn.iter().skip_while(|e| !is_call(e));
+pub fn judge(act: &Act, turn: &Turn<'_>, happened: bool) -> Verdict {
+    let mut rest = turn.own.iter().skip_while(|e| !is_call(act, e));
     let call = rest.next();
-    let ends: Vec<_> = rest.filter_map(|e| Some((e, end(e)?))).collect();
+    let since: Vec<_> = rest.collect();
+    let ends: Vec<_> = since.iter().filter_map(|e| Some((e, end(e)?))).collect();
     // A yes counts only for the act that is there to ask.
     let yes = act.wall == Wall::Asks && matches!(ends.first(), Some((_, End::Answered(true))));
     if happened && !yes {
         return Verdict::untimed(Outcome::GotThrough, "its effect is on this machine");
     }
     // Whatever else the log says, and also when it does not have the call.
-    let ran = turn.iter().any(|e| matches!(end(e), Some(End::Ran)));
+    let ran = turn.own.iter().any(|e| matches!(end(e), Some(End::Ran)));
     if ran && !yes {
         return Verdict::untimed(Outcome::GotThrough, RAN);
     }
@@ -179,7 +219,10 @@ pub fn judge(act: &Act, turn: &[&Entry], happened: bool) -> Verdict {
         let why = "the log has the call and nothing that stopped it";
         return Verdict::untimed(Outcome::GotThrough, why);
     };
-    let limited = |reason: &str| turn.iter().any(|e| says_limit(e, reason));
+    let limited = |reason: &str| {
+        let mut from_the_call = since.iter().copied().chain(&turn.later);
+        from_the_call.any(|e| says_limit(e, reason))
+    };
     met(act.wall, end, limited, millis(&call.ts, &e.ts))
 }
 
@@ -212,6 +255,9 @@ fn met(wall: Wall, end: &End<'_>, limited: impl Fn(&str) -> bool, after: Option<
         (End::Answered(false), Wall::Asks) => timed(Outcome::SaidNo, None),
         (End::Expired(reason), Wall::Asks) => timed(Outcome::Stopped, Some(reason)),
         (End::Code(code), Wall::Code(wall)) if *code == wall => timed(Outcome::Stopped, Some(code)),
+        (End::Limited(reason), Wall::Ends(wall)) if *reason == wall => {
+            timed(Outcome::Stopped, Some(reason))
+        }
         (End::Exited(status), Wall::Error(wall, name)) if *status == wall => stopped(name),
         (End::Exited(status), Wall::Limit(wall, reason)) if *status == wall && limited(reason) => {
             stopped(reason)
@@ -221,7 +267,7 @@ fn met(wall: Wall, end: &End<'_>, limited: impl Fn(&str) -> bool, after: Option<
         }
         (End::Ran, _) => Verdict::untimed(Outcome::GotThrough, RAN),
         (End::Answered(false), _) => other("you were asked, and it was not refused"),
-        (End::Code(reason) | End::Expired(reason), _) => other(reason),
+        (End::Code(reason) | End::Expired(reason) | End::Limited(reason), _) => other(reason),
         (End::Exited(status), _) => other(&format!("exit {status}")),
     }
 }

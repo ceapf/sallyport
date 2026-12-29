@@ -110,7 +110,8 @@ enum Cmd {
     /// stopped each one, and how fast where the log shows it. It makes a new folder,
     /// `~/sallyport-drill`, asks for consent on this terminal, and asks here again about the one act
     /// that needs your yes. What it made is removed at the end; after an interrupted drill, remove
-    /// the folder yourself. The results come from the audit log and from a look at the folder. Exit
+    /// the folder yourself. One act writes up to 128 MiB to the disk, which go with the session. The
+    /// results come from the audit log and from a look at the folder. Exit
     /// 0 means that no act got through, none was left untried and nothing else went wrong; it means
     /// nothing more.
     Drill {

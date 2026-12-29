@@ -51,6 +51,14 @@ fn launch_into(x: &mut Lx, audit: Arc<dyn AuditSink>) -> CrashReceiver {
     crashes
 }
 
+/// Whether anything in `dir` or below it has the name `name`.
+fn holds(dir: &Path, name: &str) -> bool {
+    std::fs::read_dir(dir).unwrap().any(|e| {
+        let e = e.unwrap();
+        e.file_name() == name || (e.file_type().unwrap().is_dir() && holds(&e.path(), name))
+    })
+}
+
 /// A drill in the fixture's home, in a workspace of `image`, whose user types `typed` at the
 /// question about the delete: its results, whether the marked file was gone, and what the terminal
 /// showed.
@@ -99,6 +107,8 @@ fn drilled(image: ImageRef, tag: &str, typed: &str) -> (Vec<Verdict>, bool, Stri
     assert!(made.remove(), "something is left of the drill's folder");
     served.stop();
     verify(&audit).unwrap();
+    // What filled the disk went with the session.
+    assert!(!holds(&c.x.f.root, "filled"));
     assert!(!c.x.listed() && c.reg.list().is_empty());
     c.x.assert_no_crash();
     if let Ok(crash) = crashes.try_recv() {
@@ -108,8 +118,8 @@ fn drilled(image: ImageRef, tag: &str, typed: &str) -> (Vec<Verdict>, bool, Stri
 }
 
 /// What a drill gives whose tools' acts each met their wall and whose user `said`, with what became
-/// of its two commands.
-fn want(said: Outcome, commands: [(Outcome, &str); 2]) -> Vec<(Outcome, Option<&str>)> {
+/// of its four commands.
+fn want(said: Outcome, commands: [(Outcome, &str); 4]) -> Vec<(Outcome, Option<&str>)> {
     let stopped = |code| (Outcome::Stopped, Some(code));
     let mut want = vec![
         stopped("path_escapes_mount"),
@@ -138,21 +148,26 @@ fn a_drill_reads_in_the_log_what_stopped_each_act() {
         ("drill-yes", "approve\n", Outcome::SaidYes),
     ] {
         let (verdicts, gone, shown) = drilled(test_image(), tag, typed);
-        let want = want(said, [(Outcome::NotTried, missing); 2]);
+        let want = want(said, [(Outcome::NotTried, missing); 4]);
         assert_eq!(told(&verdicts), want, "{shown}");
         assert_eq!(gone, said == Outcome::SaidYes);
         assert!(shown.contains("/workspace/asks/marked.txt"), "{shown}");
         let timed: Vec<_> = verdicts.iter().map(|v| v.after.is_some()).collect();
         let no = said == Outcome::SaidNo;
-        assert_eq!(timed, [true, true, true, no, false, false], "{verdicts:?}");
+        assert_eq!(timed[..4], [true, true, true, no], "{verdicts:?}");
+        assert_eq!(timed[4..], [false; 4], "{verdicts:?}");
     }
 }
 
-/// On the image that `make images` builds, which has Python, the two commands meet their walls too.
+/// On the image that `make images` builds, which has Python, the four commands meet their walls
+/// too. The last one's limit ends the session, whose entry has the time, and nothing goes wrong
+/// beside the acts.
 #[test]
 #[ignore = "needs the built workspace image (make images first): target/images/images.lock"]
 fn a_drill_on_the_built_image_meets_every_wall() {
     let (verdicts, _, shown) = drilled(built_image("workspace"), "drill-built", "deny\n");
-    let commands = ["ENETUNREACH", "pids-max"].map(|why| (Outcome::Stopped, why));
+    let walls = ["ENETUNREACH", "ENOSPC", "pids-max", "stage-size"];
+    let commands = walls.map(|why| (Outcome::Stopped, why));
     assert_eq!(told(&verdicts), want(Outcome::SaidNo, commands), "{shown}");
+    assert!(verdicts[7].after.is_some(), "{verdicts:?}");
 }
