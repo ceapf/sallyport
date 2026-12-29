@@ -26,10 +26,10 @@ slow-timeout = { period = "7500ms", terminate-after = 4 }
 test-threads = 4
 
 # Four tests of RT-NET-15 stay out of mutation runs. Each opens 1024 TLS tunnels through one thread,
-# which takes a CI runner 12 to 17 s, longer than the slow period. The default profile runs them
-# (`make nextest`, `make redteam`, the `rust` and `redteam` jobs), and so does the `coverage` job,
-# which does not use nextest. Leaving them out hides nothing: a mutant that only they would catch is
-# reported as missed. Named in full, never by a pattern; `sally-core/tests/mutants_config.rs` holds
+# which takes a CI runner 7 to 17 s, up to more than twice the slow period. The other profiles run
+# them (`make nextest`, `make redteam`; in CI the `redteam-part` jobs, and the `rust` job on a push to
+# `main`), and so does the `coverage` job, which does not use nextest. Leaving them out hides
+# nothing: a mutant that only they would catch is reported as missed. Named in full, never by a pattern; `sally-core/tests/mutants_config.rs` holds
 # the four names, and that they are live tests.
 default-filter = '''
 not (

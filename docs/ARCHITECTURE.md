@@ -2998,9 +2998,9 @@ runs its tests under nextest's `mutants` profile (`.config/nextest.toml`, 4 test
 test past the 30 s per-test limit is terminated and its mutant counts as caught, and the gate
 lists it in the job summary. A test that runs past the 7.5 s slow period in the unmutated
 baseline fails the gate, which keeps the limit at least 4x the slowest test that runs there. That
-profile leaves out four tests by name, RT-NET-15's with 1024 connections, which take a CI runner 12
-to 17 s; the `rust`, `redteam` and `coverage` jobs run them, and a mutant that only they would catch
-is reported as missed. Every test process
+profile leaves out four tests by name, RT-NET-15's with 1024 connections, which take a CI runner 7
+to 17 s; the `redteam-part` and `coverage` jobs run them, and the `rust` job does on a push to
+`main`, and a mutant that only they would catch is reported as missed. Every test process
 runs under `prlimit --data` (2 GiB, so at most 8 GiB across the 4 threads), so a mutant that
 allocates without end fails its own test instead of exhausting the runner; the gate lists those
 too (#82). A run in which no mutant was caught, missed or timed out fails the gate (an unviable
