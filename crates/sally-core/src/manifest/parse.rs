@@ -234,19 +234,26 @@ pub fn to_yaml(m: &Manifest) -> Result<String, serde_saphyr::ser::Error> {
 mod tests {
     use serde::Deserialize;
     use serde::de::IgnoredAny;
+    use serde_saphyr::budget::BudgetBreach;
 
+    use super::super::types::ShellPolicy;
     use super::{Code, MAX_MANIFEST_BYTES, options, parse};
 
     /// `text` read under the manifest's options into a type that takes any YAML, so only the
     /// options' own limits can refuse it: through [`super::parse`] a deep or aliased value meets
     /// the manifest's schema first (an unknown field, or a list where a string goes), which
-    /// would refuse it whatever the limits said. The error's text when refused.
-    fn untyped(text: &str) -> Result<(), String> {
+    /// would refuse it whatever the limits said.
+    fn untyped(text: &str) -> Result<(), serde_saphyr::Error> {
         serde_saphyr::with_deserializer_from_str_with_options(text, options(), |de| {
             IgnoredAny::deserialize(de)
         })
         .map(|_| ())
-        .map_err(|e| e.to_string())
+    }
+
+    /// Which limit refused `text`, as the library's own type names it: the wording of its
+    /// messages changes between versions.
+    fn breach(text: &str) -> Option<BudgetBreach> {
+        untyped(text).err()?.budget_breach().cloned()
     }
 
     /// `n` sequences nested in one mapping value: depth `n + 1`.
@@ -267,11 +274,15 @@ mod tests {
     #[test]
     fn rt_man_01_nesting_past_the_depth_limit_is_refused_by_it() {
         for (what, text) in [("sequences", sequences(15)), ("mappings", mappings(16))] {
-            assert_eq!(untyped(&text), Ok(()), "control: {what} at depth 16");
+            let read = untyped(&text);
+            assert!(read.is_ok(), "control: {what} at depth 16: {read:?}");
         }
         for (what, text) in [("sequences", sequences(16)), ("mappings", mappings(17))] {
-            let e = untyped(&text).expect_err(what);
-            assert!(e.contains("budget breached: Depth"), "{what}: {e}");
+            let b = breach(&text);
+            assert!(
+                matches!(b, Some(BudgetBreach::Depth { depth: 17 })),
+                "{what}: {b:?}"
+            );
         }
     }
 
@@ -284,10 +295,14 @@ mod tests {
         let a = ten("x");
         let b = ten(&a);
         let written = format!("a: {a}\nb: {b}\nc: {}\n", ten(&b));
-        assert_eq!(untyped(&written), Ok(()), "control: the ladder written out");
+        let read = untyped(&written);
+        assert!(read.is_ok(), "control: the ladder written out: {read:?}");
         let ladder = format!("a: &a {a}\nb: &b {}\nc: {}\n", ten("*a"), ten("*b"));
-        let e = untyped(&ladder).expect_err("the ladder");
-        assert!(e.contains("budget breached: Anchors"), "{e}");
+        let b = breach(&ladder);
+        assert!(
+            matches!(b, Some(BudgetBreach::Anchors { anchors: 1 })),
+            "{b:?}"
+        );
     }
 
     /// RT-MAN-01, the node and document limits, each refused by its own error on input the
@@ -298,9 +313,13 @@ mod tests {
     fn rt_man_01_the_node_and_document_limits_answer_with_their_own_errors() {
         // The sequence is a node too: 19 999 items are 20 000 nodes.
         let list = |n: usize| format!("[{}]\n", vec!["a"; n].join(", "));
-        assert_eq!(untyped(&list(19_999)), Ok(()), "control: at the node limit");
-        let e = untyped(&list(20_000)).expect_err("one node past the limit");
-        assert!(e.contains("budget breached: Nodes"), "{e}");
+        let read = untyped(&list(19_999));
+        assert!(read.is_ok(), "control: at the node limit: {read:?}");
+        let b = breach(&list(20_000));
+        assert!(
+            matches!(b, Some(BudgetBreach::Nodes { nodes: 20_001 })),
+            "one node past the limit: {b:?}"
+        );
         let header = "apiVersion: sallyport/v1\nkind: Manifest\nname: t\nmodel:\n  ref: any\n";
         let deny = |n: usize| format!("{header}filesystem:\n  deny: {}", list(n));
         let e = parse(&deny(20_000)).expect_err("the node limit through parse");
@@ -310,9 +329,12 @@ mod tests {
             "{e:?}"
         );
         assert!(parse(&deny(100)).is_ok(), "control: a short list");
-        assert_eq!(untyped("a: 1\n"), Ok(()), "control: one document");
-        let e = untyped("a: 1\n---\nb: 2\n").expect_err("a second document");
-        assert!(e.contains("budget breached: Documents"), "{e}");
+        assert!(untyped("a: 1\n").is_ok(), "control: one document");
+        let b = breach("a: 1\n---\nb: 2\n");
+        assert!(
+            matches!(b, Some(BudgetBreach::Documents { documents: 2 })),
+            "a second document: {b:?}"
+        );
     }
 
     /// RT-MAN-01's subset: what goes on under a key stands further in than the key. A quoted text
@@ -330,6 +352,12 @@ mod tests {
                 "single quotes",
                 "description: 'a\naudit: off'\n",
                 "description: 'a\n  audit: off'\n",
+            ),
+            // The `\` takes the line break out, so the text would read `aaudit: off`.
+            (
+                "double quotes with a `\\` at the line's end",
+                "description: \"a\\\naudit: off\"\n",
+                "description: \"a\\\n  audit: off\"\n",
             ),
             (
                 "a tab",
@@ -356,7 +384,7 @@ mod tests {
 
     /// A number or a boolean is written as one: quoted it is a string, which the schema refuses,
     /// and a custom tag on it is no tag of a manifest. What a standard tag does:
-    /// `the_known_gap_of_number_spellings_reads_these_values`.
+    /// `the_known_gap_of_spellings_reads_these_values`.
     #[test]
     fn a_quoted_number_or_boolean_or_one_with_a_custom_tag_is_refused() {
         let header = "apiVersion: sallyport/v1\nkind: Manifest\nname: t\nmodel:\n  ref: any\n";
@@ -429,10 +457,10 @@ mod tests {
         }
     }
 
-    /// MANIFEST_SPEC, "Parsing rules", the known gap: other spellings of a number, a boolean and
-    /// a text that are accepted, each with the value it is read as.
+    /// MANIFEST_SPEC, "Parsing rules", the known gap: other spellings of a number, a boolean, a
+    /// text and a name of a fixed list that are accepted, each with the value it is read as.
     #[test]
-    fn the_known_gap_of_number_spellings_reads_these_values() {
+    fn the_known_gap_of_spellings_reads_these_values() {
         let header = "apiVersion: sallyport/v1\nkind: Manifest\nname: t\nmodel:\n  ref: any\n";
         let read =
             |body: &str| parse(&format!("{header}{body}")).unwrap_or_else(|e| panic!("{e:?}"));
@@ -463,8 +491,29 @@ mod tests {
             let m = read(&format!("runtime:\n  tmp_exec: {b}\n"));
             assert!(m.runtime.tmp_exec, "{b}");
         }
-        let m = read("description: !!timestamp 2026-12-26\n");
-        assert_eq!(m.description.as_deref(), Some("2026-12-26"));
+        for (text, read_as) in [
+            ("!!timestamp 2026-12-26", "2026-12-26"),
+            ("!!str 12", "12"),
+            ("! 12", "12"),
+            ("!!str true", "true"),
+            ("! true", "true"),
+            ("!!str ~", "~"),
+            ("! null", "null"),
+            ("!!str", ""),
+            ("!", ""),
+        ] {
+            let m = read(&format!("description: {text}\n"));
+            assert_eq!(m.description.as_deref(), Some(read_as), "{text}");
+        }
+        // A name of a fixed list as the one key of a map without a value.
+        for shell in ["{allow: ~}", "{allow}", "\n    allow:"] {
+            let m = read(&format!("tools:\n  shell: {shell}\n"));
+            assert_eq!(m.tools.shell, ShellPolicy::Allow, "{shell}");
+        }
+        for shell in ["{allow: x}", "{allow: ~, deny: ~}", "!allow ~"] {
+            let e = parse(&format!("{header}tools:\n  shell: {shell}\n"));
+            assert!(e.is_err(), "{shell}: {e:?}");
+        }
     }
 
     /// The other side of that gap: a text that reads as a number in any of these spellings has to
@@ -506,6 +555,38 @@ mod tests {
         assert!(!o.bom_inside_document_as_content);
         assert!(!o.local_tags_as_maps);
         assert!(!o.block_scalar_indent_at_least_one);
+        // On, a quoted number or boolean would be read as one.
+        assert!(!o.coerce_quoted_scalars);
+    }
+
+    /// RT-SEC-08, the control for what the parser itself says of a manifest it cannot read: with
+    /// the library's excerpt of the text on, its message holds the word that stands there, for
+    /// each of the six places of `rt_sec_08_what_the_parser_says_holds_no_manifest_text`. Under
+    /// [`options`], which turn the excerpt off, it does not.
+    #[test]
+    fn only_the_excerpt_would_put_manifest_text_into_the_parsers_own_message() {
+        let word = "x-0123456789-x";
+        for body in [
+            format!("description: *A/{word}\n"),
+            format!("description: &A/{word} x\n"),
+            format!("description: \"A/{word}\n"),
+            format!("tools:\n  builtin: [\"A/{word}\"\n"),
+            format!("runtime:\n    pids: 9\n  A/{word}: 1\n"),
+            format!("runtime:\n  <<: A/{word}\n"),
+        ] {
+            let text = format!(
+                "apiVersion: sallyport/v1\nkind: Manifest\nname: t\nmodel:\n  ref: any\n{body}"
+            );
+            let said = |excerpt: bool| {
+                let mut o = options();
+                o.with_snippet = excerpt;
+                let read = serde_saphyr::from_str_with_options::<super::Manifest>(&text, o);
+                read.expect_err(&body).to_string()
+            };
+            assert!(said(true).contains(word), "{body}: {}", said(true));
+            let ours = said(options().with_snippet);
+            assert!(!ours.contains(word), "{body}: {ours}");
+        }
     }
 
     /// RT-SEC-08: a schema or syntax error names the field by its path and says the reason and
@@ -535,6 +616,16 @@ mod tests {
                 "runtime:\n  memory: \"x y\"\n".to_owned(),
                 "runtime.memory",
                 "invalid value, expected ",
+            ),
+            (
+                "network:\n  acknowledge_unrestricted_egress: \"x y\"\n".to_owned(),
+                "network.acknowledge_unrestricted_egress",
+                "invalid boolean at line ",
+            ),
+            (
+                "runtime:\n  pids: \"x y\"\n".to_owned(),
+                "runtime.pids",
+                "invalid u32 at line ",
             ),
             (
                 mode.to_owned(),

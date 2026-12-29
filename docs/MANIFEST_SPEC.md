@@ -91,9 +91,12 @@ policy:                           # reserved for v2 signed org policies; parsed 
   documented rather than rejected, since the summary shows the value that was read: `!!int`,
   `!!float` and `!!bool` before a quoted value; numbers in hex, octal and binary (`0x1BB`, `0X1BB`,
   `0o673`, `0b110111011`), with `_` between digits or a leading `+`; `True` and `TRUE`;
-  `!!timestamp` before a text, which is read as it stands; and for `runtime.cpus` an exponent
-  (`2e0`) and a leading zero (`010` is 10, where a YAML 1.1 reader takes 8; an integer field
-  refuses it).
+  `!!timestamp` before a text, which is read as it stands; in a string field, `!!str` or a bare `!`
+  before an unquoted number, boolean or null (`description: !!str 12`, `!!str ~`), which is read as
+  that text, and before nothing, which is the empty text (the summary does not show the
+  description, which decides nothing); a name of a fixed list as the only key of a map without a
+  value (`shell: {allow: ~}` is `shell: allow`); and for `runtime.cpus` an exponent (`2e0`) and a
+  leading zero (`010` is 10, where a YAML 1.1 reader takes 8; an integer field refuses it).
 - `runtime.cpus` is a number with at most three decimals; NaN/infinity are parse errors.
 - Sizes are `<n>B|KiB|MiB|GiB|TiB` (decimal `GB` is an error); durations are `<n>s|m|h`.
 

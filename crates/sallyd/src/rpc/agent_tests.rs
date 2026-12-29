@@ -533,6 +533,41 @@ async fn a_cancel_suppresses_the_reply_but_never_stops_the_handler() {
     assert_eq!(r["id"], json!(7));
 }
 
+/// A call that ends while its `rpc.cancel` entry is being written is answered, and the cancel
+/// that comes too late leaves nothing on the connection: the id's next call is taken and answered,
+/// and every slot is back.
+#[tokio::test]
+async fn a_call_that_ends_while_its_cancel_is_recorded_leaves_nothing_behind() {
+    let (agent, fake, sink) = setup();
+    let mut c = start(&agent);
+    c.send(&call(7, "block")).await;
+    reach(&fake.calls, 1).await;
+    let held = sink.held();
+    c.send(
+        &json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 7}}),
+    )
+    .await;
+    // The cancel has found its call and waits for its entry; now the call ends.
+    reach(&sink.waiting, 1).await;
+    fake.release.notify_one();
+    let r = c.recv().await.expect("closed");
+    assert_eq!(r["id"], json!(7));
+    assert_eq!(r["result"]["content"][0]["text"], json!("ran block"));
+    assert_eq!(sink.last("rpc.cancel"), Value::Null, "the entry is held");
+    drop(held);
+    let r = c.call(&call(7, "echo")).await;
+    assert_eq!(r["id"], json!(7));
+    assert_eq!(r["result"]["content"][0]["text"], json!("ran echo"));
+    assert_eq!(sink.last("rpc.cancel"), json!({"id": 7}));
+    // Told once, by the number of the call that has ended.
+    assert_eq!(
+        fake.withdrawn.lock().unwrap().as_slice(),
+        [(101, Withdraw::Cancel)]
+    );
+    assert_eq!(denies(&sink), Vec::<String>::new());
+    assert_eq!(agent.in_flight.available_permits(), MAX_IN_FLIGHT);
+}
+
 #[tokio::test]
 async fn a_closed_connection_still_lets_its_calls_finish() {
     let (agent, fake, _) = setup();

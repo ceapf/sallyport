@@ -134,6 +134,9 @@ line per fact, with where it was found. Check a note again before relying on it 
   blind lines of rt_sup_04's fixture come from these captures); an earlier probe whose captures
   were not kept saw 0 in 6 (3 runs) and 2 to 7 in 40. rt_sup_04 counts a split blind exec as
   one exec.
+- strace 6.8 `-f -o` fills a pid of fewer than five digits up with blanks (`5885  bind(…`,
+  `4     execve(…`, but `424664 execve(…`), so a line is read by its first word, never by
+  `"<pid> "`. Pids are that short again once the host's counter has gone round (28 Dec 2026).
 - The OCI config, Podman 4.9.3 rootless crun: `capabilities: {}`; rlimits CORE, NOFILE, NPROC
   (NPROC podman's own hard limit; NOFILE the argv's `--ulimit nofile=512:512` since PR #335), and
   MSGQUEUE 0/0 from `--ulimit msgqueue=0:0`; hostname = 12-hex short id without `--hostname`;
