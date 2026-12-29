@@ -37,7 +37,8 @@ fn runner(x: &Lx, r: &sallyd::sandbox::Running) -> PodmanExec {
 
 /// The `sleep` processes in the container, by their arguments (the entry's own is excluded).
 fn sleeps(container: &str, args: &str) -> usize {
-    let (_, out) = exec_in(container, &["ps", "-o", "args"]);
+    // A look that fails is no "none": these sessions have no mount whose walk would pause them.
+    let out = succeeded(exec_in(container, &["sh", "-c", &marked("ps -o args")]));
     out.lines()
         .filter(|l| l.trim() == format!("sleep {args}"))
         .count()
@@ -222,6 +223,8 @@ fn an_argv_that_looks_like_podman_flags_is_the_command() {
         // The command sees the fixed environment, not one the argv names.
         let out = run.run(&["env".to_owned()], "/").await;
         let env = String::from_utf8_lossy(&out.stdout.kept).into_owned();
+        assert_eq!(out.status, Status::Exited(0), "{env}");
+        assert!(env.lines().any(|l| l.starts_with("PATH=")), "{env:?}");
         assert!(!env.lines().any(|l| l.starts_with("X=")), "{env}");
         x.stop(r).await;
     });

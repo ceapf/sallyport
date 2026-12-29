@@ -146,8 +146,10 @@ fn in_private_mounts(inner: &str, name: &str, done: &str, prefix: &str) {
     );
     assert!(out.status.success(), "{text}");
     assert!(text.contains(done), "the inner run happened: {text}");
-    let info = podman(&["unshare", "cat", "/proc/self/mountinfo"]);
-    let info = String::from_utf8_lossy(&info.stdout);
+    let read = podman(&["unshare", "cat", "/proc/self/mountinfo"]);
+    let info = String::from_utf8_lossy(&read.stdout);
+    let whole = read.status.success() && info.contains(" / / ");
+    assert!(whole, "control: the root's mount is read: {read:?}");
     // Only this test's prefix: other tests' overlays live in the pause namespace meanwhile.
     assert!(
         !info.contains(prefix),

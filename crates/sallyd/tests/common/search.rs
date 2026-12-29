@@ -5,6 +5,8 @@
 //! search's own.
 #![allow(dead_code, clippy::unwrap_used, clippy::expect_used)]
 
+use super::container::ANSWERED;
+
 /// The positive controls a search plants before it looks.
 pub struct Plants<'a> {
     /// Shell lines that write the planted files.
@@ -96,7 +98,8 @@ pub fn fixed_patterns(patterns: &[String]) -> String {
 /// A shell script that prints `unreadable <path>` for every file or directory under `dirs` the
 /// container's user may not read (a directory: may not list or enter), so a file search cannot
 /// pass by skipping what it may not open (Task 9b security review L3). `dirs` are the places
-/// `sallyd` or the sandbox writes, where an unreadable entry would hide a leak.
+/// `sallyd` or the sandbox writes, where an unreadable entry would hide a leak. Its last line is
+/// [`ANSWERED`], since a good answer has no other.
 pub fn unreadable_script(dirs: &[&str]) -> String {
     let dirs = dirs.join(" ");
     format!(
@@ -104,7 +107,7 @@ pub fn unreadable_script(dirs: &[&str]) -> String {
            if [ -d \"$p\" ]; then [ -r \"$p\" ] && [ -x \"$p\" ] || echo \"unreadable $p\";\n\
            else [ -r \"$p\" ] || echo \"unreadable $p\"; fi\n\
          done\n\
-         exit 0\n"
+         echo {ANSWERED}\n"
     )
 }
 

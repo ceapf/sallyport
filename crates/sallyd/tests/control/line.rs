@@ -122,11 +122,8 @@ fn stops(c: &Cx) -> usize {
 /// `ps` in `container` shows the marked [`SLEEP`].
 async fn sleeping(container: &str) -> bool {
     let c = container.to_owned();
-    let (code, out) = tokio::task::spawn_blocking(move || exec_in(&c, &["ps"]))
-        .await
-        .unwrap();
-    assert_eq!(code, 0, "{out}");
-    out.contains(SLEEP[1])
+    let ps = tokio::task::spawn_blocking(move || exec_in(&c, &["sh", "-c", &marked("ps")]));
+    succeeded(ps.await.unwrap()).contains(SLEEP[1])
 }
 
 /// What the RT-CLI-01 commands print last on stderr: plain text, which arrives as it is (the

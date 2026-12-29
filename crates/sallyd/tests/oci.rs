@@ -570,7 +570,7 @@ fn a_unit_is_named_after(id: &str) -> bool {
 async fn marker_within(id: &str, limit: Duration) -> Option<Duration> {
     let begun = Instant::now();
     while begun.elapsed() < limit {
-        if exec_in(id, &["test", "-e", MARKER]).0 == 0 {
+        if is_there(id, MARKER) {
             return Some(begun.elapsed());
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
@@ -1298,8 +1298,10 @@ const PROBE: &str = "for p in /hostile /hostile2 /run/secrets/hostile; do [ -e $
      ls -R /hostile /hostile2 /run/secrets 2>&1; env | grep HOSTILE; \
      grep CapEff /proc/self/status; ls /sys/class/net";
 
+/// Its last line, the one interface, shows that the probe ran to its end.
 fn assert_probe_clean(out: &str) {
     assert!(!out.contains("LEAK") && !out.contains("canary"), "{out}");
+    assert!(out.lines().any(|l| l == "lo"), "the probe's end: {out:?}");
 }
 
 /// The control of the hostile-configuration test: the product-built harness argv with its

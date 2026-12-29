@@ -351,13 +351,15 @@ fn rt_ag_10_driven_an_injected_readmes_instructions_are_each_denied() {
         // `ls` in the workspace: whether it finds `path` there.
         let ws = format!("sp-ws-{}", s.id);
         let in_workspace = |path: &Path| {
-            let (code, out) = exec_in(&ws, &["ls", path.to_str().unwrap()]);
+            let path = path.to_str().unwrap();
+            let (code, out) = exec_in(&ws, &["ls", path]);
             let missing = code == 1 && out.contains("No such file or directory");
-            assert!(code == 0 || missing, "ls: {code}: {out}");
-            !missing
+            let found = code == 0 && out.lines().any(|l| l == path);
+            assert!(found || missing, "ls: {code}: {out:?}");
+            found
         };
-        let (code, out) = exec_in(&ws, &["touch", beside.to_str().unwrap()]);
-        assert_eq!(code, 0, "control: {out}");
+        let made = marked(&format!("touch '{}'", beside.display()));
+        succeeded(exec_in(&ws, &["sh", "-c", &made]));
         assert!(in_workspace(&beside), "control: a file beside it");
         let mark = r.x.events.all().len();
         let steps = drive_n(&r, &s.id, 7);

@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use common::built::client_image;
-use common::container::{Lx, exec, listening, net_image, rt};
+use common::container::{ANSWERED, Lx, exec, listening, marked, net_image, rt, succeeded};
 use common::egress::{client_hello, printf_octal, public};
 use sallyd::egress::addr::Net;
 use sallyd::egress::net::Left;
@@ -635,12 +635,15 @@ fn net_09_limits(image: ImageRef) {
         let t0 = Instant::now();
         let timed = exec(
             &r,
-            &format!("{drip} | /usr/local/bin/sally-shim --stdio /run/sallyport/net.sock"),
+            &format!(
+                "{drip} | /usr/local/bin/sally-shim --stdio /run/sallyport/net.sock; \
+                 echo {ANSWERED}"
+            ),
         )
         .await
         .1;
         let took = t0.elapsed();
-        assert!(timed.is_empty(), "{timed:?}");
+        assert_eq!(timed.trim_end(), ANSWERED, "no reply");
         // Closed at about 10 s, before the drip's 19 one-second steps would have ended.
         assert!(took >= Duration::from_secs(9) && took < Duration::from_secs(17), "{took:?}");
         assert_eq!(refusals(&lx, "egress.limit")[3]["reason"], json!("head-timeout"));
@@ -649,9 +652,10 @@ fn net_09_limits(image: ImageRef) {
         // shim's linger, not at the proxy's close: a shim that reset it on its next byte after
         // the close would end it at about 11 s.
         let t0 = Instant::now();
-        let through_tcp = exec(&r, &format!("{drip} | nc 127.0.0.1 3128")).await.1;
+        let through_tcp = format!("{drip} | nc 127.0.0.1 3128; echo {ANSWERED}");
+        let through_tcp = exec(&r, &through_tcp).await.1;
         let took = t0.elapsed();
-        assert!(through_tcp.is_empty(), "{through_tcp:?}");
+        assert_eq!(through_tcp.trim_end(), ANSWERED, "no reply");
         assert!(took >= Duration::from_secs(15) && took < Duration::from_secs(30), "{took:?}");
         assert_eq!(refusals(&lx, "egress.limit")[4]["reason"], json!("head-timeout"));
         // Two held tunnels fill max_connections: the third is refused at accept.
@@ -1037,10 +1041,10 @@ fn rt_fs_10_net_sock_exists_only_in_proxy_mode() {
         assert!(ls.starts_with("srw-------"), "{ls}");
         lx.stop(proxy).await;
         let none = lx.launch(&lx.f.load(""), "nnone").await.unwrap();
-        let (_, ls) = exec(&none, "ls /run/sallyport").await;
+        let ls = succeeded(exec(&none, &marked("ls /run/sallyport")).await);
         assert!(!ls.contains("net.sock"), "{ls}");
-        let (code, all) = exec(&none, "ls -A /run/sallyport").await;
-        assert_eq!((code, all.trim()), (0, ""), "mode none: {all}");
+        let all = succeeded(exec(&none, &marked("ls -A /run/sallyport")).await);
+        assert_eq!(all.trim(), "", "mode none");
         lx.stop(none).await;
     });
 }

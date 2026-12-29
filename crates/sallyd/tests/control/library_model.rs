@@ -71,8 +71,7 @@ async fn waited_for(c: &Cx) -> SessionInfo {
     .await;
     let s = c.reg.list()[0].clone();
     let instance = format!("sp-infer-{}", s.id);
-    let asked = || exec_in(&instance, &["test", "-e", "/tmp/asked"]).0 == 0;
-    until_done(&c.x, "the engine", asked).await;
+    until_done(&c.x, "the engine", || is_there(&instance, "/tmp/asked")).await;
     s
 }
 

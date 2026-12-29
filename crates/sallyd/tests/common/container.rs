@@ -1948,6 +1948,44 @@ pub async fn exec(r: &Running, script: &str) -> (i32, String) {
         .unwrap()
 }
 
+/// What a command of a test prints last where its good answer would be empty, or would only lack
+/// something: `podman exec` once answered exit 0 with its output lost, and such a test would have
+/// passed on that.
+pub const ANSWERED: &str = "the-command-ran";
+
+/// `script`, which prints [`ANSWERED`] once it succeeded. A failure keeps its exit code and prints
+/// none.
+#[allow(dead_code)] // Not every test file has a command with an empty answer.
+pub fn marked(script: &str) -> String {
+    format!("{script} && echo {ANSWERED}")
+}
+
+/// The output of a [`marked`] command that succeeded, without the marker's line. Panics on a
+/// failure, and on a success without the marker.
+#[allow(dead_code)] // As `marked`.
+#[track_caller]
+pub fn succeeded((code, out): (i32, String)) -> String {
+    assert_eq!(code, 0, "{out}");
+    let (marks, said): (Vec<&str>, Vec<&str>) = out.lines().partition(|l| *l == ANSWERED);
+    assert_eq!(marks, [ANSWERED], "exit 0 without its marker: {out:?}");
+    said.join("\n")
+}
+
+/// Whether `path` is there in `container`. A success without the marker is a panic and no answer.
+#[allow(dead_code)] // As `marked`.
+#[track_caller]
+pub fn is_there(container: &str, path: &str) -> bool {
+    let answer = exec_in(
+        container,
+        &["sh", "-c", &marked(&format!("test -e '{path}'"))],
+    );
+    let there = answer.0 == 0;
+    if there {
+        succeeded(answer);
+    }
+    there
+}
+
 /// The cgroup folder of a container on the host.
 #[allow(dead_code)] // Only the tests of a kill's order and of a frozen container read it.
 pub async fn cgroup(x: &Lx, container: &str) -> PathBuf {

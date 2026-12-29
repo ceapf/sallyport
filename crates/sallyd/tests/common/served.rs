@@ -263,8 +263,8 @@ pub async fn harness(x: &Lx, s: &SessionInfo, image: ImageRef) -> RoleRunning {
         "i=0; until {}; do i=$((i+1)); [ $i -lt 100 ] || exit 1; sleep 0.1; done",
         listening(8080)
     );
-    let (code, out) = within(h.name(), &ready).await;
-    assert_eq!(code, 0, "the relay never listened: {out}");
+    // A failure here: the relay never listened.
+    succeeded(within(h.name(), &marked(&ready)).await);
     h
 }
 

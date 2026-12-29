@@ -173,8 +173,8 @@ async fn sh_then(r: &Running, script: &str, then: impl FnOnce()) -> (i32, String
     while !run.is_finished() {
         assert!(Instant::now() < end, "{begun} never came");
         let (c, begun) = (r.container().to_owned(), begun.clone());
-        let seen = tokio::task::spawn_blocking(move || exec_in(&c, &["test", "-e", &begun]).0);
-        if seen.await.unwrap() == 0 {
+        let seen = tokio::task::spawn_blocking(move || is_there(&c, &begun));
+        if seen.await.unwrap() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1925,8 +1925,7 @@ fn rt_ag_09_a_busy_walk_does_not_delay_another_sessions_floor() {
         let busy = x.launch(&tree, "busy").await.unwrap();
         let script = "cd /workspace/o; for d in $(seq 1 100); do mkdir t$d; \
              (cd t$d; seq 1 2000 | xargs touch); done";
-        let (code, out) = sh(&busy, script).await;
-        assert_eq!(code, 0, "{out}");
+        succeeded(sh(&busy, &marked(script)).await);
         let rw =
             x.f.load(&mounts(&[mount("~/code/myproject", "/workspace/p", "rw")]));
         let writer = x.launch(&rw, "writer").await.unwrap();

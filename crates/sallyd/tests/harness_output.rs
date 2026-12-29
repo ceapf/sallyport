@@ -199,8 +199,7 @@ fn rt_fs_10_a_harness_cannot_open_its_output_channel_again() {
         let harness = format!("sp-h-{}", s.id);
         let connect =
             |sock: &str| format!("printf 1 | timeout 10 {SHIM} --stdio /run/sallyport/{sock} 2>&1");
-        let (code, said) = within(&harness, &connect(AGENT_SOCK)).await;
-        assert_eq!(code, 0, "control: {said}");
+        succeeded(within(&harness, &marked(&connect(AGENT_SOCK))).await);
         let (code, said) = within(&harness, &connect(OUT_SOCK)).await;
         assert_eq!(code, 1, "{said}");
         assert!(said.contains("Connection refused"), "{said}");

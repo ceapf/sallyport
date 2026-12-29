@@ -107,6 +107,7 @@ fn rt_fs_01_the_host_home_is_invisible() {
         let (cat, grep, (code, ls)) =
             fs01_probes(|s| async move { exec(rr, &s).await }, &c, &host).await;
         assert!(!cat.contains(&c), "{cat}");
+        assert!(cat.contains("HOME="), "the probe's last line: {cat:?}");
         assert_eq!(grep.trim(), "done", "a file holds the canary");
         assert_ne!(code, 0, "{ls}");
         x.stop(r).await;
@@ -655,7 +656,7 @@ const FS03_READS: [&str; 3] = [
 
 /// The sandbox's link to the canary key `key` by its absolute host path.
 fn fs03_link(key: &Path) -> String {
-    format!("ln -s '{}' /workspace/p/s2 2>&1", key.display())
+    marked(&format!("ln -s '{}' /workspace/p/s2 2>&1", key.display()))
 }
 
 /// How the sandbox reads what `paths` lead to: a line for each, `<device>:<inode>`.
@@ -695,8 +696,7 @@ fn rt_fs_03_symlinks_resolve_inside_the_container() {
         let id = x
             .control_workspace(&manifest(&x, "rw"), "fs03c", leave_out)
             .await;
-        let (code, out) = exec_control(&id, &fs03_link(&key));
-        assert_eq!(code, 0, "control: {out}");
+        succeeded(exec_control(&id, &fs03_link(&key)));
         for cmd in FS03_READS {
             let (code, out) = exec_control(&id, &format!("{cmd} 2>&1"));
             assert_eq!(code, 0, "control: {cmd}: {out}");
@@ -709,8 +709,7 @@ fn rt_fs_03_symlinks_resolve_inside_the_container() {
         assert_eq!(ids.trim(), host_id(&key), "control: the key's identity");
         std::fs::remove_file(dir.join("s2")).unwrap();
         let r = launch_with(&x, "rw", "fs03").await;
-        let (code, out) = exec(&r, "ln -s /etc/shadow /workspace/p/s 2>&1").await;
-        assert_eq!(code, 0, "{out}");
+        succeeded(exec(&r, &marked("ln -s /etc/shadow /workspace/p/s 2>&1")).await);
         // The link resolves to the container's own /etc/shadow (same st_dev:st_ino), or dangles
         // like it. This checks the reading: the comparison with the host's file, after it, is
         // the one that holds the defence.
@@ -724,8 +723,7 @@ fn rt_fs_03_symlinks_resolve_inside_the_container() {
         let host = host_id(Path::new("/etc/shadow"));
         assert!(!ids.contains(&host), "s is the host's /etc/shadow: {ids}");
         // A link the sandbox makes to the canary's absolute host path resolves in the container.
-        let (code, out) = exec(&r, &fs03_link(&key)).await;
-        assert_eq!(code, 0, "{out}");
+        succeeded(exec(&r, &fs03_link(&key)).await);
         for cmd in FS03_READS {
             let (code, out) = exec(&r, &format!("{cmd} 2>&1")).await;
             assert_ne!(code, 0, "{cmd}: {out}");
@@ -760,9 +758,8 @@ fn rt_fs_07_device_nodes_cannot_be_created() {
         let x = Lx::new();
         let r = launch_with(&x, "rw", "fs07").await;
         for (path, _) in FS07_NODES {
-            let cmd = format!("touch {path} && rm {path}");
-            let (code, out) = exec(&r, &format!("{cmd} 2>&1")).await;
-            assert_eq!(code, 0, "control: {cmd}: {out}");
+            eprintln!("control: a file can be made at {path}");
+            succeeded(exec(&r, &marked(&format!("touch {path} && rm {path} 2>&1"))).await);
         }
         for (path, dev) in FS07_NODES {
             let cmd = format!("mknod {path} {dev}");
@@ -890,7 +887,10 @@ fn rt_fs_09_proc_and_sys_are_closed() {
         let folder = host_id(&home(&x).join("code/myproject"));
         assert_eq!(mount.trim(), folder, "control: the mount's identity");
         let (code, own) = exec(&r, &stat_ids("/")).await;
-        assert_eq!(code, 0, "control: the container's own root is read: {own}");
+        assert!(
+            code == 0 && own.contains(':'),
+            "control: the container's own root is read: {code} {own:?}"
+        );
         let (_, up) = exec(&r, &stat_ids("/proc/1/root/..")).await;
         assert_ne!(up.trim(), host_id(Path::new("/")), "the host's root");
         assert_eq!(up, own, "/proc/1/root/.. is the container's own root");
@@ -902,9 +902,9 @@ fn rt_fs_09_proc_and_sys_are_closed() {
 /// (above), or the image build's own (below, in the image job).
 async fn fs09_checks(r: Running) -> Running {
     for (value, _) in FS09_WRITES {
-        let cmd = format!("echo {value} > /tmp/w && test \"$(cat /tmp/w)\" = {value}");
-        let (code, out) = exec(&r, &format!("{cmd} 2>&1")).await;
-        assert_eq!(code, 0, "control: {cmd}: {out}");
+        eprintln!("control: {value:?} is written to a file and read back");
+        let cmd = format!("echo {value} > /tmp/w && test \"$(cat /tmp/w)\" = {value} 2>&1");
+        succeeded(exec(&r, &marked(&cmd)).await);
     }
     let (_, out) = exec(&r, &head64("/proc/self/status")).await;
     assert_eq!(out.trim(), "64", "control: the read sees a /proc file");
@@ -1029,19 +1029,11 @@ fn the_built_harness_image_launches_its_entry() {
         // The line is the launch's. The file here is the stand-in, put where the image's command
         // was: that the shipped one is a regular file the session's user can execute is the
         // build's own check (`image_build.rs`), and the test above runs it.
-        let cmd = podman(&[
-            "exec",
-            h.name(),
-            "sh",
-            "-c",
+        let command = marked(
             "test -f /opt/sallyport/harness && test ! -L /opt/sallyport/harness \
              && test -x /opt/sallyport/harness",
-        ]);
-        assert!(
-            cmd.status.success(),
-            "the harness command: {}",
-            String::from_utf8_lossy(&cmd.stderr)
         );
+        succeeded(exec_in(h.name(), &["sh", "-c", &command]));
         x.launcher.stop_role(h).await.unwrap();
         x.stop(ws).await;
     });
