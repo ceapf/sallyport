@@ -43,6 +43,11 @@ put crates/sally-shim/src/deep/part_tests.rs 'tests'
 put crates/sally-shim/tests/relay.rs 'tests'
 put crates/sally-shim/examples/stand_in_engine.rs 'example'
 put crates/sallyd/src/lib.rs 'sallyd'
+put crates/sallyd/examples/build_podman.rs 'helper'
+put crates/sallyd/src/daemon/helper.rs 'helper'
+put crates/sallyd/src/sandbox/hermetic.rs 'helper'
+put crates/sallyd/src/sandbox/hermetic_tests.rs 'tests'
+put crates/sallyd/src/sandbox/podman.rs 'launches too'
 put Cargo.toml 'workspace'
 put Cargo.lock 'lock'
 put rust-toolchain.toml 'toolchain'
@@ -73,10 +78,13 @@ put crates/sallyd/src/lib.rs 'other'
 put README.md 'other'
 expect 0 "nothing of an image changed"
 
-# Each file that goes into an image, or decides how the relay is built, needs one of the two.
+# Each file that goes into an image, or decides how the relay or an image is built, needs one of the
+# two.
 for file in images/pins images/harness/harness images/new/file crates/sally-shim/Cargo.toml \
   crates/sally-shim/src/relay.rs crates/sally-shim/src/deep/part.rs crates/sally-shim/build.rs \
-  Cargo.toml rust-toolchain.toml .cargo/config.toml .cargo/config; do
+  Cargo.toml rust-toolchain.toml .cargo/config.toml .cargo/config \
+  crates/sallyd/examples/build_podman.rs crates/sallyd/src/daemon/helper.rs \
+  crates/sallyd/src/sandbox/hermetic.rs; do
   start
   put "$file" 'other'
   expect 1 "$file changed and nothing said" "$file"
@@ -91,10 +99,12 @@ for file in images/pins images/harness/harness images/new/file crates/sally-shim
   expect 0 "$file changed and the number raised"
 done
 
-# What never reaches an image, or changes nothing there, needs neither.
+# What never reaches an image, or changes nothing there, needs neither; nor does podman.rs, which
+# sallyd's launches use too (the script's header says why).
 for file in crates/sally-shim/tests/relay.rs crates/sally-shim/examples/stand_in_engine.rs \
   crates/sally-shim/src/relay_tests.rs crates/sally-shim/src/deep/part_tests.rs Cargo.lock \
-  .cargo/mutants.toml crates/sallyd/images/x; do
+  .cargo/mutants.toml crates/sallyd/images/x crates/sallyd/src/sandbox/hermetic_tests.rs \
+  crates/sallyd/src/sandbox/podman.rs; do
   start
   put "$file" 'other'
   expect 0 "$file alone"
@@ -239,10 +249,16 @@ while read -r name _ file; do
   listed "${file#"$root/"}" || bad "the build copies $name from $file, which the list lacks"
 done <<<"$sources"
 [ "$n" -ge 6 ] || bad "the build names $n files of the checkout, want 6 or more: $sources"
+# A path of the list that matches nothing is silent in git, so a file that was renamed shows here.
 for file in images/pins images/bases images/env images/contract images/build.sh images/engine.sh \
-  images/engine/flags Cargo.toml rust-toolchain.toml crates/sally-shim/Cargo.toml; do
+  images/engine/flags Cargo.toml rust-toolchain.toml crates/sally-shim/Cargo.toml \
+  crates/sallyd/examples/build_podman.rs crates/sallyd/src/daemon/helper.rs \
+  crates/sallyd/src/sandbox/hermetic.rs; do
   listed "$file" || bad "the list lacks $file"
 done
+# The helper's two modules are watched as one file each: a part split off must join the list.
+parts="$(cd "$root" && git ls-files -- crates/sallyd/src/daemon/helper crates/sallyd/src/sandbox/hermetic)"
+[ -z "$parts" ] || bad "the build's helper has parts that the list may lack: $parts"
 # The relay's crate: every file but its tests and its example, and what is left out by its name is
 # compiled for the tests only.
 while read -r file; do

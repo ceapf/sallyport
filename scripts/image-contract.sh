@@ -4,7 +4,7 @@
 # an installed image built before the change. The number goes up when what sallyd expects of an image
 # changes, and when a security fix changes what goes into one.
 #   check <base> <head> <description file>
-#            fails when <head> changes such a file since its merge base with <base>, unless the
+#            fails when <head> changes a watched file since its merge base with <base>, unless the
 #            number is higher than there or the description has the line
 #              Image contract: not raised, no security fix here: <why>
 #            A lower number, or one not in the form the image build reads, always fails: images that
@@ -20,13 +20,15 @@ usage="usage: image-contract.sh check <base> <head> <description file> | files"
 here="$(cd "$(dirname "$0")" && pwd)"
 
 # What goes into a bundled image: images/ (its files, its pins and the build itself), the relay's
-# crate without its tests, and what decides how cargo builds the relay. Not Cargo.lock: the relay
-# has no dependency (make shim-check). The relay's own command in the Makefile is held by the test.
-# Not watched: what the build helper gives a build step (crates/sallyd/examples/build_podman.rs,
-# which calls sallyd's own code: mainly daemon/helper.rs and sandbox/{hermetic,podman}.rs). A security
-# fix there that changes what a step sees or leaves in an image raises the number by hand. The number
-# is part of each image's build key and the helper is not (#437), so without a raise `make images`
-# takes the old image again.
+# crate without its tests, what decides how cargo builds the relay, and the part of the build's
+# podman helper that only the image build uses (crates/sallyd: examples/build_podman.rs,
+# daemon/helper.rs and sandbox/hermetic.rs). Not Cargo.lock: the relay has no dependency (make
+# shim-check). The relay's own command in the Makefile is held by the test.
+# Not watched: the rest of what the helper gives a build step, mainly sandbox/podman.rs. sallyd's
+# launches use it too, so most changes there are not about an image. A security fix there that changes
+# what a step sees or leaves in an image raises the number by hand. The number is part of each
+# image's build key and the helper is not (#437), so without a raise `make images` takes the old
+# image again.
 paths=(
   ':(top)images'
   ':(top)crates/sally-shim'
@@ -34,6 +36,9 @@ paths=(
   ':(top)rust-toolchain.toml'
   ':(top).cargo/config.toml'
   ':(top).cargo/config'
+  ':(top)crates/sallyd/examples/build_podman.rs'
+  ':(top)crates/sallyd/src/daemon/helper.rs'
+  ':(top)crates/sallyd/src/sandbox/hermetic.rs'
   ':(top,exclude)crates/sally-shim/tests'
   ':(top,exclude)crates/sally-shim/examples'
   ':(top,exclude)crates/sally-shim/src/*_tests.rs'
@@ -79,16 +84,18 @@ check() {
   fi
   git diff --name-only --no-renames "$from" "$head" -- "${paths[@]}" >"$tmp/changed"
   if [ ! -s "$tmp/changed" ]; then
-    echo "image-contract: ok, nothing that goes into an image changed"
+    echo "image-contract: ok, none of the files it watches changed"
   elif [ "$is" -gt "$was" ]; then
     echo "image-contract: ok, raised from $was to $is"
   elif said "$text"; then
     echo "image-contract: ok, the description says why the number stays $is. The review judges the"
-    echo "reason; it stands for all of these files, which go into the images:"
+    echo "reason; it stands for all of these files, which go into the images or decide how they are"
+    echo "built:"
     sed 's/^/  /' "$tmp/changed"
   else
     {
-      echo "image-contract: these files go into the images, and images/contract is still $is:"
+      echo "image-contract: these files go into the images or decide how they are built, and" \
+        "images/contract is still $is:"
       sed 's/^/  /' "$tmp/changed"
       echo "If one of the changes is a security fix, or sallyd now expects something else of an"
       echo "image, raise images/contract by one. If not, write this line into the pull request's"
