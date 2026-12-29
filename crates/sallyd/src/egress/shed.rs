@@ -1,6 +1,10 @@
 //! The admission rate of a session's `net.sock` and the count of the connections closed over it,
 //! which the accept loop (`net.rs`) writes as one `egress.shed` for each interval.
 
+use std::future::poll_fn;
+use std::pin::pin;
+use std::task::Poll;
+
 use tokio::time::Instant;
 
 use super::net::SHED_INTERVAL;
@@ -74,6 +78,21 @@ impl Shedding {
     }
 }
 
+/// Ends once it is `at`: the clock is asked at every poll, before the timer. The timer fires only
+/// when the runtime's driver has run, and the clients that the socket's own thread hands over may
+/// wake the accept loop before that.
+pub(super) async fn reached(at: Instant) {
+    let mut timer = pin!(tokio::time::sleep_until(at));
+    poll_fn(|cx| {
+        if at <= Instant::now() {
+            Poll::Ready(())
+        } else {
+            timer.as_mut().poll(cx)
+        }
+    })
+    .await;
+}
+
 /// Writes the `egress.shed` owed, if any, and records whether it was written.
 pub(super) async fn write_shed<R, D, H>(proxy: &Proxy<R, D, H>, shedding: &mut Shedding)
 where
@@ -86,6 +105,7 @@ where
         if proxy.shed(closed, window_ms).await {
             shedding.written();
         } else {
+            // TODO(#637): a slow append that fails is due again at once.
             shedding.failed(now);
         }
     }

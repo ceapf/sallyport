@@ -823,6 +823,42 @@ async fn the_count_is_written_before_waiting_connections_are_accepted() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// The interval ends by the clock: one client that the socket's thread has handed over already,
+/// when the clock moves and before the runtime's driver runs, is taken after the count's entry. Its
+/// own entry, for a uid that is not the session's, shows when it was taken.
+#[tokio::test(start_paused = true)]
+async fn a_client_handed_over_before_the_timer_fires_comes_after_the_count() {
+    use super::super::server::ADMISSION_BURST;
+    let dir = scratch("shedclock");
+    let sock = dir.join("net.sock");
+    let audit = Arc::new(Ends::default());
+    let frozen = freeze();
+    let mut s = session(Arc::clone(&audit), 32, None, CrashReporter::channel().0);
+    s.clients.uid = Clients::own().uid.wrapping_add(1);
+    let handle = start_session(Arc::new(OnePublic), &sock, s);
+    let burst = ADMISSION_BURST as usize;
+    assert_eq!(flood(&sock, burst + 1).await, (0, burst + 1));
+    settle("the burst's entries", || audit.rows().len() == burst).await;
+    // The loop does not run while this thread sleeps; the socket's own thread does.
+    let last = std::os::unix::net::UnixStream::connect(&sock).unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    tokio::time::advance(SHED_INTERVAL).await;
+    settle("both entries", || audit.rows().len() == burst + 2).await;
+    let rows = audit.rows();
+    assert_eq!(
+        rows[burst], "egress.shed rate closed=1 window_ms=1000",
+        "the count before the client: {rows:?}"
+    );
+    assert!(
+        rows[burst + 1].starts_with("egress.deny peer-uid"),
+        "{rows:?}"
+    );
+    frozen.thaw().await;
+    assert_eq!(handle.shutdown().await.entries, 0);
+    drop(last);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// The rate comes before the 429: a flood against a full cap is answered 429, each with its
 /// entry, only within the burst; the rest is closed unread and counted.
 #[tokio::test(start_paused = true)]
