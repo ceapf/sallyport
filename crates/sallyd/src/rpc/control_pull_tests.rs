@@ -102,6 +102,15 @@ async fn until(what: &str, cond: impl Fn() -> bool) {
     tokio::time::timeout(STORE_WAIT, all).await.expect(what);
 }
 
+/// Waits until the pull that ended has given its place back. Its last entry comes before that, so
+/// a next pull asked for right after the entry can still be refused.
+async fn place_is_free(f: &Fx) {
+    until("the place stayed taken", || {
+        f.control.pulls.available_permits() == MAX_PULLS
+    })
+    .await;
+}
+
 /// Bytes of `sha`'s partial (0: none).
 fn partial(f: &Fx, hex: &str) -> u64 {
     let path = f
@@ -366,6 +375,7 @@ async fn a_pull_whose_connection_closes_is_stopped_and_goes_on_later() {
     assert_eq!(partial(&f, &hex), BATCH as u64);
     assert_eq!(listed(&f), 0);
 
+    place_is_free(&f).await;
     let mut w = f.connect_storing();
     let r = w.call("models.pull", ask("m.gguf")).await;
     assert_eq!(r["result"]["digest"], json!(hex), "{r}");
@@ -436,6 +446,7 @@ async fn one_pull_runs_at_a_time() {
         f.sink.last("model.refuse")["reason"] == json!("stopped")
     })
     .await;
+    place_is_free(&f).await;
     let r = second.call("models.pull", ask("m.gguf")).await;
     assert_eq!(r["result"]["digest"], json!(hex), "{r}");
     assert_eq!(pulls(&f), 2);
@@ -471,10 +482,7 @@ async fn a_pull_stopped_while_the_library_is_held_keeps_its_place() {
         until("not one thread waits", || handles() == none + 2).await;
     }
     release();
-    until("the place stayed taken", || {
-        f.control.pulls.available_permits() == MAX_PULLS
-    })
-    .await;
+    place_is_free(&f).await;
     let mut w = f.connect_storing();
     let r = w.call("models.pull", ask("m.gguf")).await;
     assert!(r["result"]["digest"].is_string(), "{r}");
@@ -798,10 +806,7 @@ async fn a_stop_during_the_final_check_waits_for_its_verdict() {
     assert_eq!(f.sink.last("model.refuse")["digest"], json!(hex));
     let events = f.events();
     assert_eq!(events.len(), 5, "one refusal of each call: {events:?}");
-    until("the place stayed taken", || {
-        f.control.pulls.available_permits() == MAX_PULLS
-    })
-    .await;
+    place_is_free(&f).await;
 }
 
 /// A pull stopped while its whole file is checked stores nothing when the check passes: its gate
