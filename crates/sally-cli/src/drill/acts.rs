@@ -245,7 +245,8 @@ mod tests {
     /// on a filesystem that compresses; what is not synced may count only later; without a pause all
     /// of it is on a fast disk before the limit can act; and the counter of the processes' limit is
     /// read once a second. Where a line stands counts too, so whole blocks are compared: the sync and
-    /// the pause come after every write, and the file of /tmp is made inside the `try`.
+    /// the pause come after every write, and the file of /tmp is made inside the `try`, whose early end
+    /// has a status of its own.
     #[test]
     fn the_program_keeps_what_its_acts_rely_on() {
         for block in [
@@ -259,6 +260,9 @@ mod tests {
                 left -= f.write(bytes(min(left, MIB)))
     except OSError as e:
         if e.errno == errno.ENOSPC and left > 2 * MIB:
+            # Full long before its limit: that is not the limit's doing.
+            sys.exit(1)
+        raise
 "#,
             r"
     except OSError:
