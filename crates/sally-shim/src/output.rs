@@ -14,6 +14,8 @@ use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::{ExitStatus, Stdio};
 
+use crate::relay::Limiter;
+
 /// The output socket in a harness's container. Fixed here: no argument or variable names it.
 pub const OUT_SOCKET: &str = "/run/sallyport/out.sock";
 
@@ -88,13 +90,14 @@ impl Reporter {
     }
 }
 
-/// Opens the three connections to `socket`, each named by its first byte.
+/// Opens the three connections to `socket`, each named by its first byte. The connects are made
+/// through `limiter`, so its watchdog sees one that stays pending ([`Limiter::connect`]).
 ///
 /// # Errors
 /// A connection that could not be made or named; the error names the step, never the path.
-pub fn open(socket: &Path) -> io::Result<(Streams, Reporter)> {
+pub fn open(limiter: &Limiter, socket: &Path) -> io::Result<(Streams, Reporter)> {
     let named = |name: u8| {
-        let mut stream = UnixStream::connect(socket)?;
+        let mut stream = limiter.connect(socket)?;
         stream.write_all(&[name])?;
         Ok(stream)
     };

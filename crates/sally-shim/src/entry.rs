@@ -3,8 +3,8 @@
 //! [`main`] is all the binary does, with what [`Wiring`] gives it. Each of the relay's own ends
 //! (the crate docs' closed list) goes through one [`Ender`](crate::end::Ender) and exits with
 //! [`RESERVED`](crate::end::RESERVED); in `run` mode every end the main thread receives kills
-//! the child and reaps it first (the ender's own exit, and a panic on the main thread, leave it
-//! to the container's end: crate docs).
+//! the child and reaps it first, if it has started (the ender's own exit, and a panic on the main
+//! thread, leave it to the container's end: crate docs).
 
 use std::ffi::OsString;
 use std::io::{self, Write, stderr, stdin, stdout};
@@ -23,9 +23,10 @@ use crate::output::{self, Report};
 use crate::relay::{self, Limiter};
 
 /// The status of a relay that never came up (a bind, the logger, the watchdog or an accept loop
-/// that could not start, `run`'s output socket that could not be opened, or `run`'s command that
-/// did not start: it comes up once its start has finished), of `run`'s command whose status could
-/// not be read, and of stdio mode's errors (its stdin thread that cannot start among them).
+/// that could not start, `run`'s output socket that could not be opened (one whose connect stays
+/// pending ends with [`RESERVED`]), or `run`'s command that did not start: it comes up once its
+/// start has finished), of `run`'s command whose status could not be read, and of stdio mode's
+/// errors (its stdin thread that cannot start among them).
 pub const NOT_UP: u8 = 1;
 
 /// The status of a usage error.
@@ -108,12 +109,14 @@ fn idle(
     causes: &Receiver<Cause>,
     wiring: &Wiring,
 ) -> io::Result<u8> {
-    if !start(listeners, ender, wiring)? {
-        // No listener: nothing can end it (a park may wake by itself).
+    if listeners.specs.is_empty() {
+        // No listener: nothing starts, and nothing can end it (a park may wake by itself).
         loop {
             thread::park();
         }
     }
+    let limiter = watched(listeners.max_connections, ender)?;
+    start(listeners, &limiter, ender, wiring)?;
     // The ender holds a sender, so the channel stays open.
     let cause = causes.recv().unwrap_or(Cause::ListenerReturned);
     say_last(wiring, end::line(cause, false));
@@ -123,7 +126,8 @@ fn idle(
 /// `run`: the output connections, the listeners, then the command; its status is the relay's
 /// unless the relay is ended first, which ends the command first ([`run_child`]). How the command
 /// ended is reported once it is reaped, before the relay's own last line; one that did not start,
-/// or whose status could not be read, has no report.
+/// as after an end that came while the output opened, or whose status could not be read, has no
+/// report.
 fn run(
     listeners: Listeners,
     command: &[String],
@@ -131,8 +135,17 @@ fn run(
     causes: &Receiver<Cause>,
     wiring: &Wiring,
 ) -> io::Result<u8> {
-    let (streams, reporter) = output::open(&wiring.out)?;
-    start(listeners, ender, wiring)?;
+    let limiter = watched(listeners.max_connections, ender)?;
+    // This thread waits for these connects, so the ender exits for it when one stays pending. One
+    // that comes through or fails before that exit has ended the relay all the same. (A cause sent
+    // after this look ends the command, in `run_child`.)
+    let opened = output::open(&limiter, &wiring.out);
+    if let Ok(cause) = causes.try_recv() {
+        say_last(wiring, end::line(cause, false));
+        return Ok(RESERVED);
+    }
+    let (streams, reporter) = opened?;
+    start(listeners, &limiter, ender, wiring)?;
     match run_child(command, streams.into_stdio(), causes, wiring.poll)? {
         RunEnd::Exited(status) => {
             if let Some(report) = Report::of(status) {
@@ -163,30 +176,13 @@ fn stdio_mode(socket: &Path, ender: &Ender, wiring: &Wiring) -> io::Result<u8> {
     Ok(0)
 }
 
-/// Binds every listener, starts the logger, the connect watchdog and one accept loop per
-/// listener, then writes the readiness lines: only once everything has started. `false` when
-/// there are no listeners (nothing then starts).
-fn start(listeners: Listeners, ender: &Ender, wiring: &Wiring) -> io::Result<bool> {
-    let Listeners {
-        specs,
-        max_connections,
-    } = listeners;
-    if specs.is_empty() {
-        return Ok(false);
-    }
-    // Bind everything first so a bad port fails the whole start, not one listener.
-    let mut bound = Vec::new();
-    for spec in specs {
-        bound.push((relay::bind(&spec)?, spec.socket));
-    }
-    let addrs = bound
-        .iter()
-        .map(|(listener, _)| listener.local_addr())
-        .collect::<io::Result<Vec<_>>>()?;
+/// The limiter of a listening mode, its logger and watchdog started: a connect made through it
+/// that stays pending past its bound ends the relay through `ender`.
+fn watched(max: usize, ender: &Ender) -> io::Result<Arc<Limiter>> {
     // The one logger thread, before the accept loops: from here on no accept loop or
     // connection writes to stderr itself.
     let log = relay::logger(stderr())?;
-    let limiter = Limiter::new(max_connections, log);
+    let limiter = Limiter::new(max, log);
     limiter.end_with(ender.clone());
     // #313: a connect to the server's socket still pending past its bound means the relay can
     // serve no one (`relay::CONNECT_BOUND`).
@@ -194,8 +190,28 @@ fn start(listeners: Listeners, ender: &Ender, wiring: &Wiring) -> io::Result<boo
     relay::watchdog(&limiter, move |waited| {
         on_stall.end(Cause::StalledConnect(waited));
     })?;
+    Ok(limiter)
+}
+
+/// Binds every listener and starts one accept loop per listener over `limiter` ([`watched`]),
+/// then writes the readiness lines: only once everything has started.
+fn start(
+    listeners: Listeners,
+    limiter: &Arc<Limiter>,
+    ender: &Ender,
+    wiring: &Wiring,
+) -> io::Result<()> {
+    // Bind everything first so a bad port fails the whole start, not one listener.
+    let mut bound = Vec::new();
+    for spec in listeners.specs {
+        bound.push((relay::bind(&spec)?, spec.socket));
+    }
+    let addrs = bound
+        .iter()
+        .map(|(listener, _)| listener.local_addr())
+        .collect::<io::Result<Vec<_>>>()?;
     for (listener, socket) in bound {
-        let (limiter, ender, serve) = (Arc::clone(&limiter), ender.clone(), wiring.serve);
+        let (limiter, ender, serve) = (Arc::clone(limiter), ender.clone(), wiring.serve);
         // Any listener ending ends the relay: half a service is worse than a visible failure
         // the broker can see.
         thread::Builder::new()
@@ -211,7 +227,7 @@ fn start(listeners: Listeners, ender: &Ender, wiring: &Wiring) -> io::Result<boo
     for addr in addrs {
         say(&format!("sally-shim: listening on {addr}"));
     }
-    Ok(true)
+    Ok(())
 }
 
 /// Starts `command` (`[absolute path, args...]`, never looked up in `PATH`) with an empty

@@ -21,8 +21,9 @@ use std::time::Duration;
 
 /// The status of each of the relay's own ends ([`Cause`]), in every mode (`run` mode passes its
 /// child's own status through, so it is a diagnostic, never evidence). A relay that never came
-/// up exits 1, and so does `run` mode whose command's status could not be read, and stdio mode
-/// for its other errors; a usage error exits 2 (the crate docs' table).
+/// up exits 1, but for `run` mode whose connect to its output socket stayed pending; so does `run`
+/// mode whose command's status could not be read, and stdio mode for its other errors; a usage
+/// error exits 2 (the crate docs' table).
 pub const RESERVED: u8 = 70;
 
 /// Longest wait for a last line on the way out ([`crate::say_last`]): a stderr that stopped
