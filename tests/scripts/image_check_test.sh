@@ -148,8 +148,8 @@ printf 'workspace python3\n' >"$tmp/bases"
 no_base "a base the pins do not name" "'python3', the base of workspace, is not in the pins" \
   workspace "$tmp/bases"
 
-# An image that starts from nothing: the inference image alone, by the one exact line, and with no
-# step to run.
+# An image that starts from nothing: the two inference images alone, the processor's and the card's,
+# by the one exact line, and with no step to run.
 scratch="FROM scratch
 COPY llama-server /usr/local/bin/llama-server
 "

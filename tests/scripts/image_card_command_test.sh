@@ -32,15 +32,18 @@ IMAGES_SRC="$repo/images"
 export XDG_DATA_HOME="$tmp/data"
 CARD_ROOM_BYTES=1
 
+# A step fails when its line is the one in $tmp/fails.
 step() {
   echo "$*" >>"$tmp/steps"
-  [ "$1" != "$(cat "$tmp/fails")" ]
+  [ "$*" != "$(cat "$tmp/fails")" ]
 }
 # The images of a build and the pins it is told are what a step's line shows.
 fetch_inputs() { step "fetch-inputs" "${1##*/}"; }
 fetch_card() { step "fetch-card" "${1##*/}"; }
 build_engine() { step "engine" "${1##*/}" "${10:-engine}"; }
 build_images() { step "images" "${1##*/}" "${@:10}"; }
+retire_lock() { step "retire" "${1#"$repo"/}" "${2:-}"; }
+card_pins_agree() { step "agree" "${1##*/}" "${2##*/}"; }
 
 # run <word>...: main in a shell of its own; what it said in $said, its status in $rc.
 run() {
@@ -74,26 +77,54 @@ check "gpu: everything, and the images in one call: $steps" \
 $both" ]'
 check "gpu does not say that the card's image is missing: $said" \
   '[[ "$said" != *"make images-gpu"* ]]'
+# Without the fetch the two files of pins are compared here, before an engine is compiled, and an
+# earlier lock and both engines' records are gone before that.
+first="retire target/images engine/record
+retire target/images engine-gpu/record
+agree pins pins-gpu"
 run gpu-build
-check "gpu-build: the same without the fetch: $steps" '[ "$rc" -eq 0 ] && [ "$steps" = "$both" ]'
+check "gpu-build: the pins compared, then the same without the fetch: $steps" \
+  '[ "$rc" -eq 0 ] && [ "$steps" = "$first
+$both" ]'
 
-CARD_ROOM_BYTES=9000000000000000000
-for word in gpu gpu-build; do
-  run "$word"
-  check "$word with too little room is refused before any step ($said)" \
-    '[ "$rc" -ne 0 ] && [ -z "$steps" ] && [[ "$said" == *"free"*"$tmp"* ]]'
+# Each of the two folders alone has too little room, by a df that knows one of them as full.
+CARD_ROOM_BYTES=1000
+df() {
+  echo Avail
+  if [ "${!#}" = "$(cat "$tmp/full")" ]; then echo 999; else echo 1000; fi
+}
+for full in "$repo" "$tmp/data/sallyport"; do
+  echo "$full" >"$tmp/full"
+  for word in gpu gpu-build; do
+    run "$word"
+    check "$word with too little room at $full is refused before any step ($said)" \
+      '[ "$rc" -ne 0 ] && [ -z "$steps" ] && [[ "$said" == *"free at $full,"* ]]'
+  done
+  run all
+  check "the processor's build asks for no such room ($said)" '[ "$rc" -eq 0 ]'
 done
-run all
-check "the processor's build asks for no such room ($said)" '[ "$rc" -eq 0 ]'
+echo none >"$tmp/full"
+run gpu
+check "room enough at both is enough ($said)" '[ "$rc" -eq 0 ]'
+unset -f df
 CARD_ROOM_BYTES=1
 
-for first in fetch-card engine; do
-  echo "$first" >"$tmp/fails"
-  run gpu
-  check "gpu ends at $first when that fails: $steps" \
-    '[ "$rc" -ne 0 ] && [[ "$(tail -1 "$tmp/steps")" == "$first "* ]] && [[ "$steps" != *images* ]]'
-done
-echo none >"$tmp/fails"
+# ends <word> <step>: the word's run ends at that step when it fails, with nothing after it.
+ends() {
+  echo "$2" >"$tmp/fails"
+  run "$1"
+  check "$1 ends at '$2' when that fails: $steps" \
+    '[ "$rc" -ne 0 ] && [ "$(tail -1 "$tmp/steps")" = "'"$2"'" ]'
+  echo none >"$tmp/fails"
+}
+while IFS= read -r line; do
+  ends gpu "$line"
+done <<<"fetch-card pins
+$both"
+while IFS= read -r line; do
+  ends gpu-build "$line"
+done <<<"$first
+$both"
 
 run card
 check "another word is refused ($said)" '[ "$rc" -eq 2 ] && [ -z "$steps" ]'

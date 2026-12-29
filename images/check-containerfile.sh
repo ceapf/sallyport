@@ -17,8 +17,9 @@
 # - only these instructions, in any case: one FROM, first, naming exactly the pinned reference of
 #   the base that images/bases sets for this image, no other image's; RUN with no flag and no
 #   heredoc; COPY with no flag and no heredoc; ENV, LABEL, USER, WORKDIR, ENTRYPOINT, CMD. The
-#   image named `inference`, and no other, starts from nothing (`FROM scratch`): it holds the
-#   engine alone, and then no RUN is allowed.
+#   images named `inference` and `inference-gpu`, and no other, start from nothing (`FROM scratch`):
+#   the first holds its engine alone, the second its engine with the loader and the C libraries. In
+#   both no RUN is allowed.
 # Exit 0 when the file passes; else exit 1 and one line on stderr naming the line.
 export LC_ALL=C
 set -euo pipefail

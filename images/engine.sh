@@ -280,7 +280,10 @@ check_engine_image() (
     while read -r name path; do
       what=""
       [[ "$name" == llama-server ]] || what=library
-      needs="$(elf_needs "$dir/.elf.$n.tmp" "$what")" || exit 1
+      if ! needs="$(elf_needs "$dir/.elf.$n.tmp" "$what")"; then
+        echo "images: $img: that was $path" >&2
+        exit 1
+      fi
       while IFS= read -r what; do
         printf '%s: %s\n' "$path" "$what"
       done <<<"$needs" >>"$dir/libs" || exit 1

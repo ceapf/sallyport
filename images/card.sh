@@ -27,6 +27,8 @@ CARD_KIND=card
 # What a build of the card's image needs free, in bytes: the archives, their copy in the build's
 # context, the compile image and the finished one.
 CARD_ROOM_BYTES=21474836480
+# The most seconds one download may take: the matrix library's 944 MB pass at 270 kB a second.
+CARD_FETCH_TIMEOUT=3600
 
 # card_room <bytes> <dir>...: each folder's filesystem has that much free, else one line that names
 # the first that has not. The image store lies beside sallyd's state directory.
@@ -144,13 +146,14 @@ card_inputs() (
   done
 )
 
-# card_built <out> <context> <commit of the processor's engine>: the engine, the loader and every
-# library in the context of the card's image are the ones that the engine's build recorded, and
-# that engine has the processor's commit, which one line of the lock gives for both. Prints it.
+# card_built <out> <held> <commit of the processor's engine>: the engine, the loader and every
+# library in the context of the card's image are the ones that the engine's build recorded, by the
+# hashes that context_at_use printed (<held>; a file hashed again may have changed), and that
+# engine has the processor's commit, which one line of the lock gives for both. Prints it.
 card_built() (
   set -euo pipefail
-  local record="$1/engine-gpu/record" ctx="$2" plain="$3" kind name value commit="" f got
-  local -A sums=()
+  local record="$1/engine-gpu/record" held="$2" plain="$3" kind name value commit="" f
+  local -A sums=() has=()
   if [[ -z "$plain" ]]; then
     echo "images: inference-gpu: built only beside the processor's inference image" >&2
     exit 1
@@ -163,9 +166,11 @@ card_built() (
       esac
     done <"$record"
   fi
+  while read -r name value; do
+    has["$name"]="$value"
+  done <<<"$held"
   for f in llama-server "${CARD_LIBS[@]}"; do
-    got="$(_sha "$ctx/$f")" || exit 1
-    if [[ -z "$commit" || "$got" != "${sums[$f]:-}" ]]; then
+    if [[ -z "$commit" || -z "${has[$f]:-}" || "${has[$f]}" != "${sums[$f]:-}" ]]; then
       echo "images: inference-gpu: $1/engine-gpu holds no $f with its record: build it first" >&2
       exit 1
     fi
@@ -179,9 +184,11 @@ card_built() (
 
 # fetch_card <pins> <out> <state dir> <helper> <curl> <max bytes> <timeout s>: the inputs of all the
 # images, the card's too, each once. The two pins files are compared before anything is asked for,
-# so an input that stands in both is the same one. A fetch that fails leaves neither engine's record.
+# so an input that stands in both is the same one. A fetch that fails leaves neither engine's
+# record.
 fetch_card() (
   set -euo pipefail
+  retire_lock "$2" engine/record || exit 1
   retire_lock "$2" engine-gpu/record || exit 1
   card_pins_agree "$1" "$1-gpu" || exit 1
   fetch_inputs "$@" || exit 1

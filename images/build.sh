@@ -61,15 +61,15 @@
 #          machine's record holds host paths (its home, its user name): never publish one
 #          unredacted. A CI runner's holds the runner's paths only.
 # gpu      fetch and build, and the engine image for the graphics card besides (images/card.sh);
-#          gpu-build is the same without the fetch. Refused at once where the disk has too little
-#          room. The card's own inputs are those of images/pins-gpu, compared with images/pins
+#          gpu-build is the same without the fetch. Refused at once, before anything is moved, where
+#          sallyd's state directory is missing or the disk has too little room. The card's own inputs are those of images/pins-gpu, compared with images/pins
 #          first. After the processor's engine the card's is compiled, into
 #          target/images/engine-gpu/ with a record of its own, and its tables are compared with the
 #          same snapshots. The card's image is built last, and its checks differ: the loader and
 #          the C libraries are compared by their bytes as the engine is, what each of those files
 #          would load is on the list images/inference-gpu/libs, a second variable names the folder
 #          of the driver, and a third label says what the image is for. One images.lock at the end
-#          names all the images; a failure anywhere leaves none.
+#          names all the images; a failure after those two looks leaves none.
 # install  Copies a checked images.lock into sallyd's state directory (separate from build). A
 #          lock that names the inference image without the engine's commit, or the commit alone,
 #          or the card's image without those two, is refused.
@@ -80,8 +80,8 @@
 # images.lock.previous and the records images.fetched and engine/record (for the card's image
 # engine-gpu/record too) to their .previous names (retire_lock: renames, never a delete), so a
 # fetch or build that fails leaves no images.lock for the install to copy and no record. A run
-# stopped before either starts (a failed shim or helper build in `make images`, no build helper)
-# moves nothing: the earlier lock stays. Each context goes into a directory named by its key and is
+# stopped before either starts (a failed shim or helper build in `make images`, no build helper, and
+# for `gpu` no state directory or too little room) moves nothing: the earlier lock stays. Each context goes into a directory named by its key and is
 # reused only when identical; a differing one is refused by name. The key covers the context's
 # inputs (bytes and modes), the pins, images/contract and build_context's own text, so a changed
 # build flag never reuses an older tag.
@@ -155,8 +155,8 @@ print("clean")
 # inspect`) with the committed list (argv[3]: read_env's lines) and the contract (argv[4]), and
 # prints `equal` only when the environment is that list in that order and the labels are exactly
 # the contract label and, when the engine's commit is given (argv[5]), its label, and when a kind of
-# engine is given too (argv[6]), the kind's. The arrays are compared decoded, so a value holding a newline cannot pass as two entries. Any exception
-# refuses: nothing is printed.
+# engine is given too (argv[6]), the kind's. The arrays are compared decoded, so a value holding a
+# newline cannot pass as two entries. Any exception refuses: nothing is printed.
 # shellcheck disable=SC2016 # Python source
 IMAGE_CONFIG_PY='
 import json, sys
@@ -393,7 +393,8 @@ _has_command() {
 
 # _launched <image>: "name path" lines: each file of the context that the launch starts, and where
 # it lies in the image. The relay, and in the harness image its command; in the inference image
-# the engine, and in the graphics card's the loader and the libraries too. The walk from outside and the comparison of the bytes both take their paths here.
+# the engine, and in the graphics card's the loader and the libraries too. The walk from outside and
+# the comparison of the bytes both take their paths here.
 _launched() {
   case "$1" in
     inference)
@@ -620,9 +621,9 @@ check_base() (
 )
 
 # check_image <helper> <image> <ref> <contract> <env list> [<engine commit> [<kind of engine>]]: the
-# image's config, labels and environment, then its files from outside, running nothing from it. The walk mounts
-# the image under `podman unshare`, unmounts it on exit, and then confirms its mount point is no
-# longer listed (another image's mount is not its own).
+# image's config, labels and environment, then its files from outside, running nothing from it. The
+# walk mounts the image under `podman unshare`, unmounts it on exit, and then confirms its mount
+# point is no longer listed (another image's mount is not its own).
 check_image() (
   set -euo pipefail
   local helper="$1" img="$2" ref="$3" contract="$4" envfile="$5" commit="${6:-}" cfg want mounted
@@ -906,7 +907,7 @@ build_images() (
       sums[llama-server]="$sha"
       plain="$commit"
     elif [[ "$img" == inference-gpu ]]; then
-      commit="$(card_built "$out" "$ctx" "$plain")" || exit 1
+      commit="$(card_built "$out" "$held" "$plain")" || exit 1
     fi
     # A file with no hash here has none to equal, and is refused.
     launched="$(_launched "$img")" || exit 1
@@ -1064,6 +1065,7 @@ main() {
     fetch | build | all) ;;
     gpu | gpu-build)
       images+=(inference-gpu)
+      _state_dir_ok "$state" || exit 1
       card_room "$CARD_ROOM_BYTES" "$root" "$state" || exit 1
       ;;
     *)
@@ -1089,7 +1091,13 @@ main() {
       ;;
     gpu)
       fetch_card "$IMAGES_SRC/pins" "$out" "$state" "$h" "$FETCH_CURL" "$FETCH_MAX_BYTES" \
-        "$FETCH_TIMEOUT" || exit 1
+        "$CARD_FETCH_TIMEOUT" || exit 1
+      ;;
+    gpu-build)
+      # As the card's fetch does before it asks for anything.
+      retire_lock "$out" engine/record || exit 1
+      retire_lock "$out" engine-gpu/record || exit 1
+      card_pins_agree "$IMAGES_SRC/pins" "$IMAGES_SRC/pins-gpu" || exit 1
       ;;
   esac
   [[ "$word" != fetch ]] || return 0

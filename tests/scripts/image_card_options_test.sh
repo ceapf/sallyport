@@ -35,6 +35,8 @@ options() {
   [ "$(grep -c '^options=($' "$1")" -eq 1 ] || return 1
   # shellcheck disable=SC2016 # the file's own text
   [ "$(grep -Fc '"${options[@]}"' "$1")" -eq 1 ] || return 1
+  # shellcheck disable=SC2016
+  [ "$(grep -Fxc '/opt/cmake/bin/cmake -S "$src" -B "$build" "${options[@]}"' "$1")" -eq 1 ] || return 1
   # Added to later, or set again, the list would not be what is read here.
   [ "$(grep -Ec '(^|[^[:alnum:]_])options(\[[^]]*\])?\+?=' "$1")" -eq 1 ] || return 1
   sed -n '/^options=($/,/^)$/p' "$1" >"$tmp/block"
@@ -42,9 +44,10 @@ options() {
   sed '1d;$d' "$tmp/block" | LC_ALL=C sort
 }
 
-# bound <file>: its lines on how many compilers run at once.
+# bound <file>: its lines on how many compilers run at once, and its calls of cmake whole: an option
+# written beside the list would come after it and win.
 bound() {
-  grep -E '^(\(\()?jobs' "$1"
+  grep -E '^(\(\()?jobs|cmake( |$).*(-S|--build)' "$1"
 }
 
 # same <processor's> <card's>: they differ in the named lines and in nothing else. Else what differs.
@@ -90,6 +93,8 @@ for side in plain card; do
   refused "$side: an option added" "$side" 's/^options=\($/&\n  -DGGML_BLAS=ON/'
   refused "$side: an option added later" "$side" 's/^jobs="\$\(nproc\)"$/options+=(-DGGML_BLAS=ON)\n&/'
   refused "$side: another bound" "$side" 's/jobs=14$/jobs=32/'
+  refused "$side: an option beside the list" "$side" 's/^.*"\$\{options\[@\]\}"$/& -DLLAMA_OPENSSL=ON/'
+  refused "$side: another target" "$side" 's/--target llama-server/--target all/'
 done
 refused "card: another card's code" card 's/^  -DCMAKE_CUDA_ARCHITECTURES=120a-real$/  -DCMAKE_CUDA_ARCHITECTURES=native/'
 refused "card: the whole program static" card 's/-pie -static-libstdc\+\+/-static-pie/'

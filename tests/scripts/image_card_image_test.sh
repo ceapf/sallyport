@@ -6,7 +6,8 @@
 # the build and leaves no lock, although the processor's image had passed: a file, folder or link
 # more, among them a shell, a file of the driver, the loader's preload and cache files and a config
 # file of the engine; the engine, the loader or a library exchanged for another of the same name,
-# mode and owner; a program that would load something else or carries a search path; a variable more;
+# mode and owner; an engine or a library that would load something else (image_inference_test.sh has
+# the search paths); a program in a library's place and the other way round; a variable more;
 # the card's label missing, wrong or on the processor's image; another commit in the card's record;
 # a library that is not its record's. The card's image is never built alone. Runs via
 # `make test-scripts`.
@@ -73,9 +74,14 @@ done
 _launched inference-gpu | while read -r _ p; do
   printf '%s: none\n' "$p"
 done >"$src/inference-gpu/libs"
-: >"$pins"
-: >"$pins-gpu"
-# The two files of pins are compared in tests of their own; here both are empty.
+# Two inputs, one of them in both files; neither goes into the images that are built here.
+mkdir "$src/engine" "$src/engine-gpu"
+: >"$src/engine/Containerfile"
+some="$(printf 'd%.0s' {1..64})"
+printf 'file cmake https://files.example/cmake %s 5 engine\n' "$some" >"$pins"
+printf 'file cmake https://files.example/cmake %s 5 engine-gpu\nfile cuda-nvcc %s %s 5 engine-gpu\n' \
+  "$some" https://files.example/cuda-nvcc "$some" >"$pins-gpu"
+# The two files of pins are compared in tests of their own.
 card_pins_agree() { [ ! -e "$tmp/pins-differ" ]; }
 
 cat >"$tmp/helper" <<EOF
@@ -113,6 +119,7 @@ chmod 755 "$tmp/helper" "$tmp/pbin/podman"
 reset() {
   chmod -R u+rwx "$plain" "$card" 2>/dev/null || true
   rm -rf "$plain" "$card" "$out/context" "$tmp/pins-differ"
+  : >"$src/engine-gpu/Containerfile"
   cp "$tmp/program" "$out/engine/llama-server"
   cp "$tmp/program" "$out/engine-gpu/llama-server"
   # Bytes after the end of what readelf reads: each file of the card's has its own.
@@ -179,10 +186,23 @@ check "the record holds the hash of the engine, the loader and every library" \
    for f in llama-server "${CARD_LIBS[@]}"; do
      grep -Fxq "output $f $(_sha "$out/engine-gpu/$f")" "$out/images.fetched" || exit 1
    done'
+check "the record names each input once, the card's too: $(grep '^file ' "$out/images.fetched")" \
+  '[ "$(grep "^file " "$out/images.fetched")" = "file cmake $some https://files.example/cmake
+file cuda-nvcc $some https://files.example/cuda-nvcc" ]'
 rc=0
 images inference || rc=$?
-check "the processor's image alone builds, and the lock says nothing of the card's ($err)" \
-  '[ "$rc" -eq 0 ] && ! grep -q gpu "$out/images.lock"'
+check "the processor's image alone builds, and neither lock nor record names the card's ($err)" \
+  '[ "$rc" -eq 0 ] && ! grep -q "gpu\|cuda" "$out/images.lock" "$out/images.fetched"'
+# The hashes that the context's own check gave are what is compared, not the files once more.
+held="$(for f in llama-server "${CARD_LIBS[@]}"; do echo "$f $(_sha "$out/engine-gpu/$f")"; done)"
+check "the control: the hashes of the record pass" \
+  '[ "$(card_built "$out" "$held" "$commit")" = "$commit" ]'
+for f in llama-server "${CARD_LIBS[@]}"; do
+  check "another hash of $f is refused" \
+    '! card_built "$out" "$(sed "s/^$f .*/$f $some/" <<<"$held")" "$commit" >/dev/null 2>&1'
+  check "no hash of $f is refused" \
+    '! card_built "$out" "$(grep -v "^$f " <<<"$held")" "$commit" >/dev/null 2>&1'
+done
 rc=0
 images inference-gpu || rc=$?
 check "the card's image alone is refused ($err)" \
@@ -216,6 +236,20 @@ differs "a library in the engine's place" \
    cp "$tmp/library" "$card/usr/local/bin/llama-server" &&
    sed -i "s/^output llama-server .*/output llama-server $(_sha "$tmp/library")/" \
      "$out/engine-gpu/record"' "was not read as a position-independent program"
+# The same for each library: the host's own maths library needs others, and a program is none.
+as_library() {
+  cp "$1" "$out/engine-gpu/$f" && cp "$1" "$card$p" &&
+    sed -i "s/^output $f .*/output $f $(_sha "$1")/" "$out/engine-gpu/record"
+}
+while read -r f p; do
+  [ "$f" != llama-server ] || continue
+  differs "$f that would load something else" \
+    'as_library "$(readlink -f /lib/x86_64-linux-gnu/libm.so.6)"' "libs differs"
+  check "the difference names $p" '[[ "$err" == *"$p: "*"NEEDED"* ]]'
+  differs "a program in the place of $f" 'as_library "$tmp/program"' "that was $p"
+done <"$tmp/launched"
+differs "an input for an image with no build step" 'rm "$src/engine-gpu/Containerfile"' \
+  "which has no Containerfile"
 
 # Variables and labels.
 differs "one variable more" \

@@ -106,6 +106,9 @@ mv "$tmp/changed" "$pins-gpu"
 fetched fetch_card
 check "pins that disagree are refused ($err)" '[ "$rc" -ne 0 ] && [[ "$err" == *"cmake differs"* ]]'
 check "and nothing was asked for" '[ ! -s "$tmp/calls" ]'
+for f in images.lock engine/record engine-gpu/record; do
+  check "pins that disagree leave no $f" '[ ! -e "$out/$f" ] && [ -e "$out/$f.previous" ]'
+done
 
 if [ "$fail" -ne 0 ]; then
   exit 1
