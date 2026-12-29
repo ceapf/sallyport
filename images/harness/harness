@@ -9,8 +9,9 @@ the relay's stdio mode. It holds no rule of the sandbox and enforces none. Whate
 the broker decides, and another program in its place gets the same answers.
 
 The model's text goes to standard output. Standard input is never read. It exits 0 only when the
-model ended its turn; when it stops for any other reason, once its packages have loaded, it exits 1
-with one line on standard error that says why, in this program's own words. Of a reply that line
+model ended its turn with an answer, a text that is not blank; when it stops for any other reason,
+once its packages have loaded, it exits 1 with one line on standard error that says why, in this
+program's own words. Of a reply that line
 repeats a status and, when it is a short word, the error code.
 """
 
@@ -69,7 +70,7 @@ SYSTEM = (
 
 
 class Failed(Exception):
-    """The run is over without the model having ended it; the text says why."""
+    """The run is over without an answer from the model; the text says why."""
 
 
 def cause(error: BaseException) -> str:
@@ -247,7 +248,8 @@ async def run_call(tools: ClientSession, name: str, arguments: dict[str, Any] | 
 
 
 async def converse(task: str, tools: ClientSession, model: AsyncOpenAI) -> None:
-    """Asks and runs until the model ends its turn without a tool call."""
+    """Asks and runs until the model ends its turn without a tool call. A turn that ends so with no
+    text, or a blank one, answers nothing: the run has failed."""
     with blaming("the tools"):
         await tools.initialize()
         listed = [offered(tool) for tool in (await tools.list_tools()).tools]
@@ -260,6 +262,8 @@ async def converse(task: str, tools: ClientSession, model: AsyncOpenAI) -> None:
         if text:
             print(text, flush=True)
         if not calls:
+            if not text.strip():
+                raise Failed("the model ended its turn without an answer")
             return
         if step == STEP_LIMIT:
             # The model would not read what these calls give, so they are not run.
