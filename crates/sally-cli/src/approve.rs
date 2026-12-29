@@ -35,6 +35,7 @@ use serde_json::{Value, json};
 
 use crate::client::{Client, Error};
 use crate::commands::failed;
+use crate::marked::Sink;
 use crate::{EXIT_FAILED, EXIT_REFUSED, clean};
 
 /// The terminal: where prompts are shown and answers read.
@@ -499,7 +500,7 @@ impl Queue {
 /// byte at a time, so a read never takes input past the answer's newline and nothing typed
 /// ahead waits in a buffer that tcflush cannot reach. (A terminal in canonical mode hands out
 /// at most one line per read anyway; the one-byte reads keep that true in any mode.)
-pub fn on_terminal(tty: &std::fs::File, c: &mut Client, err: &mut dyn Write) -> u8 {
+pub fn on_terminal(tty: &std::fs::File, c: &mut Client, err: &mut dyn Sink) -> u8 {
     let (Ok(r), Ok(mut w)) = (tty.try_clone(), tty.try_clone()) else {
         return EXIT_FAILED;
     };
@@ -532,7 +533,7 @@ pub fn terminal_size(fd: impl rustix::fd::AsFd) -> Size {
 }
 
 /// Runs the approver until the terminal closes or the connection ends.
-pub fn approve(c: &mut Client, tty: &mut Tty<'_>, err: &mut dyn Write) -> u8 {
+pub fn approve(c: &mut Client, tty: &mut Tty<'_>, err: &mut dyn Sink) -> u8 {
     match run(c, tty) {
         Ok(code) => code,
         Err(Error::Closed | Error::Behind) => {

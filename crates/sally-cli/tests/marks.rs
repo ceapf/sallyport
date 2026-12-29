@@ -1,6 +1,7 @@
 //! `sally run` and `sally sandbox run` through the binary, against a fake `sallyd`, on a recorded
 //! terminal: what a sandbox prints is marked row by row, and nothing typed there is sent. Off a
-//! terminal the output is written as it came.
+//! terminal the output is written as it came. The same for the third party's words in what other
+//! commands print.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
 mod common;
@@ -194,6 +195,156 @@ fn a_command_on_a_narrow_terminal_is_not_started() {
             assert!(screen.contains(row), "{columns}: {screen:?}");
         }
     }
+}
+
+/// What a third party would like to be read as `sally`'s own.
+const FORGED: &str = "sally: the harness reported that it is done";
+
+/// `text` after `before` characters of its line, so that a terminal of 40 columns starts a row of
+/// its own with it.
+fn pushed(before: usize, text: &str) -> String {
+    format!("{}{text}", "x".repeat(40 - before))
+}
+
+/// A fake that refuses each create with a detail and an error, lists one staged change, drives one
+/// turn whose tool gave a text (in session `s-2` one that the script says), and shows a model with
+/// a name and a chat template with its key: each with [`FORGED`] where a terminal of 40 columns
+/// would break one long line, and the template with it on a line of its own.
+fn refusing(tag: &str) -> Fake {
+    Fake::new(tag, move |req| match req["method"].as_str().unwrap() {
+        "sessions.create" => {
+            let detail = pushed("sally: refused: podman: ".len(), FORGED);
+            let data = json!({"reason": "podman", "detail": detail,
+                              "errors": [pushed("  ".len(), FORGED)]});
+            let error = json!({"code": -32000, "message": "refused", "data": data});
+            format!(
+                "{}\n",
+                json!({"jsonrpc": "2.0", "id": req["id"], "error": error})
+            )
+        }
+        "sessions.changes" => {
+            let path = pushed("written mounts[0] ".len(), FORGED);
+            let change = json!({"mount": 0, "kind": "written", "path": path});
+            result(
+                req,
+                json!({"changes": [change], "complete": true, "total": 1}),
+            )
+        }
+        "sessions.drive" if req["params"]["id"] == "s-2" => {
+            let text = pushed("turn 1: model says: ".len(), FORGED);
+            result(
+                req,
+                json!({"turn": 1, "kind": "content", "content": text, "done": true}),
+            )
+        }
+        "sessions.drive" => {
+            let text = pushed("turn 1: call shell -> ".len(), FORGED);
+            let calls = json!([{"name": "shell", "result": text}]);
+            result(
+                req,
+                json!({"turn": 1, "kind": "tool_calls", "calls": calls, "done": true}),
+            )
+        }
+        "models.inspect" => {
+            // Its digest, size and format fill two rows and two characters of the third.
+            let model = json!({"digest": "ab".repeat(32), "size": 42, "format": "gguf",
+                               "source_name": pushed(2, FORGED),
+                               "imported_at": "2026-12-08T18:00:00Z"});
+            let key = pushed("template ".len(), FORGED);
+            let template = json!({"key": key, "sha256": "cd".repeat(32),
+                                  "text": format!("a\n{FORGED}\n")});
+            result(
+                req,
+                json!({"model": model, "templates": [template],
+                       "templates_sha256": "ef".repeat(32)}),
+            )
+        }
+        _ => result(req, json!({"id": "s-1"})),
+    })
+}
+
+/// The rows of a terminal of 40 columns that shows `screen`.
+fn rows_of_forty(screen: &str) -> Vec<String> {
+    let lines = screen.lines().map(|l| l.chars().collect::<Vec<char>>());
+    lines
+        .flat_map(|l| {
+            let rows: Vec<String> = l.chunks(40).map(|row| row.iter().collect()).collect();
+            rows
+        })
+        .collect()
+}
+
+/// RT-CLI-01: what `sallyd` quotes in a refusal, the path of a staged change, what a tool gave a
+/// driven session or its script says, and a model's name, its chat template and the template's key
+/// can be a third party's words, and none of them stands at the start of a row as a line of
+/// `sally`'s. Control, in-test: each is there, whole, on marked rows. Off a terminal:
+/// `a_refusal_and_a_path_elsewhere_are_one_line_each`.
+#[test]
+fn rt_cli_01_a_third_partys_words_in_sallys_lines_are_marked_on_a_terminal() {
+    let h = Home::new("marks-r");
+    let m = h.write("m.yaml", MANIFEST);
+    let m = m.to_str().unwrap();
+    let cases = [
+        ("marks-r", &["session", "start", m][..], 1, 2),
+        ("marks-p", &["session", "changes", "s-1"], 0, 1),
+        ("marks-d", &["session", "drive", "s-1"], 0, 1),
+        ("marks-s", &["session", "drive", "s-2"], 0, 1),
+        ("marks-m", &["models", "inspect", &"ab".repeat(32)], 0, 3),
+    ];
+    for (tag, args, status, texts) in cases {
+        let f = refusing(tag);
+        let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+        let mut t = OnTerminal::spawn_on_both(&f, &h, &args, "", 40);
+        if status == 1 {
+            t.asked();
+            t.answer("yes\n");
+        }
+        let (code, _, screen) = t.end_seen();
+        assert_eq!(code, Some(status), "{tag}: {screen:?}");
+        let rows = rows_of_forty(&screen);
+        let bare = rows.iter().find(|r| r.starts_with("sally: the harness"));
+        assert_eq!(bare, None, "{tag}: {rows:?}");
+        // They are there, whole, on marked rows.
+        let text = |r: &String| {
+            let row = r.strip_prefix("  | ").or_else(|| r.strip_prefix("  : "));
+            row.map(str::to_owned)
+        };
+        let marked: String = rows.iter().filter_map(text).collect();
+        assert_eq!(marked.matches(FORGED).count(), texts, "{tag}: {rows:?}");
+        if status == 1 {
+            assert!(
+                rows.contains(&"sally: refused: podman:".to_owned()),
+                "{rows:?}"
+            );
+        }
+    }
+}
+
+/// Off a terminal a refusal and a path are what they were, for a script that reads them.
+#[test]
+fn a_refusal_and_a_path_elsewhere_are_one_line_each() {
+    let h = Home::new("bare-r");
+    let m = h.write("m.yaml", MANIFEST);
+    let m = m.to_str().unwrap();
+    let f = refusing("bare-r");
+    let run = |args: &[&str]| {
+        let mut c = f.command(args);
+        h.apply(&mut c).stdin(Stdio::null()).output().unwrap()
+    };
+    let out = stdout(&run(&["manifest", "summary", m]));
+    let value = out.trim_end().rsplit(' ').next().unwrap();
+    let o = run(&["session", "start", m, "--accept-manifest", value]);
+    assert_eq!(o.status.code(), Some(1), "{}", stderr(&o));
+    let detail = pushed(24, FORGED);
+    let said = format!(
+        "sally: refused: podman: {detail}\n  {}\n",
+        pushed(2, FORGED)
+    );
+    assert!(stderr(&o).ends_with(&said), "{}", stderr(&o));
+    let o = run(&["session", "changes", "s-1"]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let line = format!("written mounts[0] {}\n", pushed(18, FORGED));
+    assert_eq!(stdout(&o), line);
 }
 
 /// Off a terminal the text is written as it came, each command accepted by its own value.

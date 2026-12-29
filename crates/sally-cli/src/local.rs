@@ -14,8 +14,7 @@ use sally_core::manifest::{HostEnv, Rejected, Validated, load, summary};
 use sally_core::secrets::StoreNames;
 
 use crate::commands::{Out, Printer, read_manifest};
-use crate::consent;
-use crate::{EXIT_FAILED, EXIT_OK, EXIT_REFUSED, clean};
+use crate::{EXIT_FAILED, EXIT_OK, EXIT_REFUSED, clean, consent, marked};
 
 /// The default and the most entries `audit tail` prints.
 pub const TAIL_DEFAULT: usize = 20;
@@ -240,7 +239,8 @@ fn report(r: &VerifyReport) -> String {
     )
 }
 
-/// `sally audit tail [-n N]`: the newest entries, one line each, escaped (it does not verify).
+/// `sally audit tail [-n N]`: the newest entries, one line each, escaped (it does not verify). An
+/// entry can hold what a sandbox chose, so on a terminal each stands on marked rows.
 /// TODO(#120): `--follow` across rotation, and `--session`/`--event` filters.
 /// 1 when a line in the files read was not an entry; 2 when the log could not be read.
 pub fn audit_tail(dir: &Path, n: usize, o: &mut Out<'_>) -> u8 {
@@ -254,7 +254,7 @@ pub fn audit_tail(dir: &Path, n: usize, o: &mut Out<'_>) -> u8 {
     for l in &t.lines {
         // Escaped, not clean-checked: these bytes come from disk, not from a reply `sallyd`
         // promised clean, so an escape here is no sign of a fault and does not change the code.
-        let _ = writeln!(o.out, "{}", sally_core::text::escape(l.as_bytes()));
+        let _ = marked::item(o.out, &sally_core::text::escape(l.as_bytes()));
     }
     if t.unparsed > 0 {
         let _ = writeln!(

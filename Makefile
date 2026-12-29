@@ -287,7 +287,8 @@ MUTANTS_WIDE_TESTS_SALLYD := --lib --test=argv --test=scan
 # per mutant.
 MUTANTS_WIDE_TESTS_SHIM := --lib --test=relay --test=relay_bin --test=relay_write_errors \
                            --test=relay_nothread --test=relay_panic
-MUTANTS_WIDE_TESTS_CLI := --lib --test=cli --test=secrets_argv --test=harden --test=recording
+MUTANTS_WIDE_TESTS_CLI := --lib --test=cli --test=secrets_argv --test=harden --test=marks \
+                          --test=recording
 MUTANTS_WIDE_TESTS_KEYS := --lib --test=program
 MUTANTS_SHARD ?=
 MUTANTS_OUT ?=

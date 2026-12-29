@@ -35,18 +35,20 @@ pub fn session_drive(c: &mut Client, id: &str, o: &mut Out<'_>) -> u8 {
     EXIT_FAILED.max(p.code())
 }
 
-/// One step's lines. The texts arrive escaped by `sallyd`; the printer checks them again.
+/// One step's lines. The texts arrive escaped by `sallyd`; the printer checks them again, and on a
+/// terminal draws what the script and a tool chose on marked rows.
 fn show(p: &mut Printer<'_, '_>, s: &Step) {
     let turn = s.turn.to_string();
     match s.kind {
         TurnKind::Content => {
             let text = s.content.as_deref().unwrap_or_default();
-            p.line(&["turn ", &turn, ": model says: ", text]);
+            p.quoted(&["turn ", &turn, ": model says: "], &[text], &[]);
         }
         TurnKind::ToolCalls if s.calls.is_empty() => p.line(&["turn ", &turn, ": no calls"]),
         TurnKind::ToolCalls => {
             for c in &s.calls {
-                p.line(&["turn ", &turn, ": call ", &c.name, " -> ", &c.result]);
+                let words = [c.name.as_str(), " -> ", &c.result];
+                p.quoted(&["turn ", &turn, ": call "], &words, &[]);
             }
         }
         TurnKind::Fail => p.line(&["turn ", &turn, ": the model failed"]),

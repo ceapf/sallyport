@@ -13,10 +13,11 @@ use std::io::{self, Write};
 use sally_proto::{Output, Source, Stream, notification};
 use serde_json::{Value, json};
 
+use crate::approve::Size;
 use crate::clean;
 use crate::client::Error;
 use crate::commands::Out;
-use crate::marked::{Rows, SizeOf, check_width};
+use crate::marked::{Rows, Sink, SizeOf, check_width};
 
 /// `sally`'s last line after a sandbox's output that failed the clean-check.
 pub(crate) const NOT_CLEAN: &str = "sally: some output was not clean; it is shown escaped";
@@ -59,6 +60,15 @@ impl<'w, 's> Side<'w, 's> {
             None => Self::Plain { w, open: false },
         }
     }
+
+    /// Ends its open row, before the other stream's text: the two may share one terminal. A line
+    /// open off a terminal is left as it is.
+    fn end_row(&mut self) -> io::Result<()> {
+        match self {
+            Self::Marked(rows) => rows.end(),
+            Self::Plain { .. } => Ok(()),
+        }
+    }
 }
 
 /// What was shown of a sandbox's output, once nothing more of it comes.
@@ -76,13 +86,13 @@ pub(crate) struct Shown {
 /// open on either stream (the two may share one terminal), a newline goes first, written only once
 /// a line of `sally`'s follows.
 pub(crate) struct OwnLines<'a> {
-    w: &'a mut dyn Write,
+    w: &'a mut dyn Sink,
     open: bool,
 }
 
 impl<'a> OwnLines<'a> {
     /// On `w`, after what was `shown`.
-    pub(crate) fn after(shown: &Shown, w: &'a mut dyn Write) -> Self {
+    pub(crate) fn after(shown: &Shown, w: &'a mut dyn Sink) -> Self {
         Self {
             w,
             open: shown.open,
@@ -101,6 +111,12 @@ impl Write for OwnLines<'_> {
 
     fn flush(&mut self) -> io::Result<()> {
         self.w.flush()
+    }
+}
+
+impl Sink for OwnLines<'_> {
+    fn terminal(&self) -> Option<Size> {
+        self.w.terminal()
     }
 }
 
@@ -141,11 +157,28 @@ impl<'w, 's> Streams<'w, 's> {
         Ok(())
     }
 
-    /// Shows `line`, a line of a third party's text, on `stream`; checked here too.
+    /// Shows `line`, a line of a third party's text, on `stream`; checked here too. On a terminal
+    /// its rows are one item's ([`Rows::item`]).
     pub(crate) fn line(&mut self, stream: Stream, line: &str) {
-        let mut checked = clean::line(line);
-        checked.text.push('\n');
-        self.checked(stream, &checked);
+        let checked = clean::line(line);
+        self.dirty |= !checked.clean;
+        let (side, other) = self.sides(stream);
+        let written = match side {
+            Side::Marked(rows) => {
+                let ended = other.end_row();
+                rows.item(&checked.text).and(ended)
+            }
+            Side::Plain { .. } => self.text(stream, &(checked.text + "\n")),
+        };
+        self.keep(written);
+    }
+
+    /// The side of `stream`, and the other one.
+    fn sides(&mut self, stream: Stream) -> (&mut Side<'w, 's>, &mut Side<'w, 's>) {
+        match stream {
+            Stream::Stdout => (&mut self.out, &mut self.err),
+            Stream::Stderr => (&mut self.err, &mut self.out),
+        }
     }
 
     /// Whether everything so far was written out.
@@ -171,19 +204,13 @@ impl<'w, 's> Streams<'w, 's> {
         if text.is_empty() {
             return Ok(());
         }
-        let (side, other) = match stream {
-            Stream::Stdout => (&mut self.out, &mut self.err),
-            Stream::Stderr => (&mut self.err, &mut self.out),
-        };
+        let (side, other) = self.sides(stream);
         match side {
             // TODO(#581): anything but `sally` that moves the terminal's cursor (a key typed there,
             // between two rows too; another program; Ctrl-Z and then `fg`) is not seen here, and
             // what comes next can then stand on a row without the mark.
             Side::Marked(rows) => {
-                let ended = match other {
-                    Side::Marked(other) => other.end(),
-                    Side::Plain { .. } => Ok(()),
-                };
+                let ended = other.end_row();
                 // A stream that failed is no reason to lose the other one's text.
                 rows.text(text).and(ended)
             }
@@ -305,6 +332,11 @@ mod tests {
                 Ok(())
             }
         }
+        impl Sink for Screen<'_> {
+            fn terminal(&self) -> Option<Size> {
+                Some(eighty())
+            }
+        }
 
         let screen = RefCell::new(Vec::new());
         let (mut out, mut err) = (Screen(&screen), Screen(&screen));
@@ -327,9 +359,11 @@ mod tests {
         for (stream, text) in pieces {
             streams.text(stream, text).unwrap();
         }
+        streams.text(Stdout, "e").unwrap();
+        streams.line(Stderr, "f");
         assert!(!streams.end().open);
         let shown = String::from_utf8(screen.take()).unwrap();
-        assert_eq!(shown, "  | abc\n  | sally: \n  | d\n");
+        assert_eq!(shown, "  | abc\n  | sally: \n  | d\n  | e\n  | f\n");
     }
 
     /// The mark stands wherever a terminal is, and a file beside it holds the text alone.
@@ -393,6 +427,26 @@ mod tests {
             streams.end();
             assert_eq!(to_err, b"  | x\n");
         }
+    }
+
+    /// The same, where the row ends for a line of the other stream, which is written all the same.
+    #[test]
+    fn a_row_that_cannot_be_ended_for_a_line_is_an_error() {
+        let (mut full, mut to_err) = (Full("  | a".len()), Vec::new());
+        let mut o = Out {
+            out: &mut full,
+            err: &mut to_err,
+        };
+        let sizes = Sizes {
+            out: Some(&eighty),
+            err: Some(&eighty),
+        };
+        let mut streams = Streams::on(&mut o, sizes);
+        streams.text(Stdout, "a").unwrap();
+        streams.line(Stderr, "x");
+        assert!(!streams.is_whole());
+        streams.end();
+        assert_eq!(to_err, b"  | x\n");
     }
 
     /// Once some of the output was not clean, all of it is so, whatever comes after.

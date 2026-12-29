@@ -7,6 +7,37 @@ use std::thread::JoinHandle;
 
 use serde_json::{Value, json};
 
+use crate::approve::Size;
+use crate::marked::Sink;
+
+/// Text kept in memory, taken for a terminal of 50 columns.
+#[derive(Default)]
+pub(crate) struct Screen(pub(crate) Vec<u8>);
+
+impl io::Write for Screen {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        self.0.write(b)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Sink for Screen {
+    fn terminal(&self) -> Option<Size> {
+        Some(Size {
+            columns: 50,
+            rows: 24,
+        })
+    }
+}
+
+impl Sink for Full {
+    fn terminal(&self) -> Option<Size> {
+        None
+    }
+}
+
 /// A stream that takes this many bytes and then none, as a full disk does.
 pub(crate) struct Full(pub(crate) usize);
 

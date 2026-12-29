@@ -1,14 +1,47 @@
 //! Text of a model or a sandbox on the user's terminal, drawn to be told from `sally`'s own: each
-//! row is printed with [`GUTTER`] before it, which none of `sally`'s lines starts with, and is
-//! broken here before a terminal that tells its width would break it, so a long line puts no row
-//! without the mark on its screen. [`crate::streams`] says where a row can lack it all the same.
+//! row is printed with a mark before it, [`GUTTER`] or, for the later rows of one item, `  : `.
+//! None of `sally`'s lines starts with either. A row is broken here before a terminal that tells its
+//! width would break it, so a long line puts no row without a mark on its screen.
+//! [`crate::streams`] says where a row can lack it all the same.
 
-use std::io::{self, Write};
+use std::io::{self, IsTerminal as _, Write};
 
 use sally_core::text::escaped_rows;
 
 use crate::EXIT_REFUSED;
-use crate::approve::{GUTTER, MIN_COLUMNS, Size};
+use crate::approve::{GUTTER, MIN_COLUMNS, Size, terminal_size};
+
+/// The mark of an item's rows after its first, as long as [`GUTTER`]. A third party can choose
+/// where a row ends and what the next one says, so one item is told from two by the mark alone,
+/// which no text can print. None of `sally`'s lines starts with it.
+const MORE: &str = "  : ";
+
+/// A stream that `sally` writes its own lines on, which knows whether it is a terminal: a third
+/// party's words in such a line go on marked rows there ([`Rows::item`]), and stay in the line
+/// anywhere else.
+pub trait Sink: Write {
+    /// Its size, if it is a terminal.
+    fn terminal(&self) -> Option<Size>;
+}
+
+impl Sink for io::Stdout {
+    fn terminal(&self) -> Option<Size> {
+        self.is_terminal().then(|| terminal_size(self))
+    }
+}
+
+impl Sink for io::Stderr {
+    fn terminal(&self) -> Option<Size> {
+        self.is_terminal().then(|| terminal_size(self))
+    }
+}
+
+/// Text kept in memory is no terminal.
+impl Sink for Vec<u8> {
+    fn terminal(&self) -> Option<Size> {
+        None
+    }
+}
 
 /// `escaped`, printable ASCII that a third party chose, as whole rows behind the mark, each
 /// short enough for the narrowest terminal a question is asked on: no part of it can fill a row
@@ -39,6 +72,25 @@ pub(crate) fn check_width(size: Size, err: &mut dyn Write) -> Result<(), u8> {
         "sally: the terminal is narrower than {MIN_COLUMNS} columns; not started"
     );
     Err(EXIT_REFUSED)
+}
+
+/// Writes `escaped`, one line that passed the clean-check and holds a third party's words, on `w`:
+/// as an item on marked rows on a terminal ([`Rows::item`]), and as the line it is anywhere else.
+///
+/// # Errors
+/// The stream takes no more.
+pub(crate) fn item(w: &mut dyn Sink, escaped: &str) -> io::Result<()> {
+    match w.terminal() {
+        Some(size) => Rows::on(w, Some(&|| size)).item(escaped),
+        None => writeln!(w, "{escaped}"),
+    }
+}
+
+/// `row` in pieces of at most `width` characters: an escape that is longer than a row of a very
+/// narrow terminal is cut here and not by the terminal.
+fn cut(row: &str, width: usize) -> Vec<String> {
+    let characters: Vec<char> = row.chars().collect();
+    characters.chunks(width).map(String::from_iter).collect()
 }
 
 /// How the size of a terminal is read, each time anew.
@@ -102,6 +154,24 @@ impl<'w, 's> Rows<'w, 's> {
         }
         self.w.write_all(shown.as_bytes())?;
         self.w.flush()
+    }
+
+    /// Writes `escaped`, one line that passed the clean-check, as an item of its own: its first row
+    /// behind [`GUTTER`], each later one behind [`MORE`], and no row ends inside an escape that a
+    /// row can hold. An empty one is an empty row.
+    ///
+    /// # Errors
+    /// As [`Self::text`].
+    pub(crate) fn item(&mut self, escaped: &str) -> io::Result<()> {
+        let ended = self.end();
+        let width = self.width();
+        let rows: Vec<String> = escaped_rows(escaped, width)
+            .iter()
+            .flat_map(|row| cut(row, width))
+            .collect();
+        let shown = format!("{GUTTER}{}\n", rows.join(&format!("\n{MORE}")));
+        self.w.write_all(shown.as_bytes())?;
+        self.w.flush().and(ended)
     }
 
     /// Ends the open row, if there is one: what follows is not the text's.
@@ -218,6 +288,78 @@ mod tests {
             assert_eq!(first.len(), GUTTER.len() + held, "{columns}");
             assert!(out.lines().all(|l| l.starts_with(GUTTER)), "{columns}");
         }
+    }
+
+    /// What `escaped` looks like as an item on a terminal of `columns` (`None`: not a terminal),
+    /// behind an open row.
+    fn as_item(columns: Option<u16>, escaped: &str) -> String {
+        let mut out = Vec::new();
+        let size = || Size {
+            columns: columns.unwrap_or_default(),
+            rows: 24,
+        };
+        let size: SizeOf<'_> = &size;
+        let mut rows = Rows::on(&mut out, columns.map(|_| size));
+        rows.text("o").unwrap();
+        rows.item(escaped).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        out.strip_prefix("  | o\n").unwrap().to_owned()
+    }
+
+    /// The rows of one item cannot be read as two: those after its first have a mark of their own
+    /// at every width, which no text can print there, and an escape is cut only where no row holds
+    /// it.
+    #[test]
+    fn the_rows_of_an_item_after_its_first_have_a_mark_of_their_own() {
+        for (columns, text, rows) in [
+            (None, "123456 78", "  | 123456 78\n"),
+            (Some(10), "", "  | \n"),
+            (Some(10), "12345", "  | 12345\n"),
+            (Some(10), "123456", "  | 12345\n  : 6\n"),
+            (Some(10), "  x", "  |   x\n"),
+            (Some(10), "ab\\x1bcd", "  | ab\n  : \\x1bc\n  : d\n"),
+            (Some(8), "a\\x1bb", "  | a\n  : \\x1\n  : b\n  : b\n"),
+            (Some(7), "a\\x1bb", "  | a\n  : \\x\n  : 1b\n  : b\n"),
+            (Some(6), "abc", "  | a\n  : b\n  : c\n"),
+            (Some(1), "ab", "  | a\n  : b\n"),
+        ] {
+            assert_eq!(as_item(columns, text), rows, "{columns:?} {text}");
+        }
+        // Of an unknown size: as on the narrowest terminal a question is asked on.
+        let long = "x".repeat(36);
+        let rows = format!("  | {}\n  : x\n", "x".repeat(35));
+        assert_eq!(as_item(Some(0), &long), rows);
+    }
+
+    /// An item that the stream does not take whole is an error, and so is the end of the row
+    /// before it.
+    #[test]
+    fn an_item_that_is_not_taken_is_an_error() {
+        /// A stream that takes everything but a line end by itself.
+        struct NoEnd(Vec<u8>);
+        impl Write for NoEnd {
+            fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+                if b == b"\n" {
+                    return Err(io::ErrorKind::StorageFull.into());
+                }
+                self.0.write(b)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut full = Full(5);
+        assert!(Rows::on(&mut full, None).item("ab").is_err());
+        assert!(Rows::on(&mut Held, None).item("a").is_err());
+        let mut no_end = NoEnd(Vec::new());
+        let mut rows = Rows::on(&mut no_end, None);
+        rows.text("a").unwrap();
+        assert!(rows.item("b").is_err());
+        assert_eq!(
+            no_end.0, b"  | a  | b\n",
+            "the item is written all the same"
+        );
     }
 
     /// The size is read again for each piece: a terminal made narrower breaks the open row at its

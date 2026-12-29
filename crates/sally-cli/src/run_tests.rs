@@ -7,6 +7,7 @@ use std::thread::JoinHandle;
 
 use super::*;
 use crate::EXIT_OK;
+use crate::approve::Size;
 
 #[test]
 fn whole_text_passes_and_a_split_character_is_carried() {
@@ -387,6 +388,11 @@ fn own_lines_write_the_newline_once_and_pass_a_flush_on() {
         fn flush(&mut self) -> std::io::Result<()> {
             self.flushes += 1;
             Ok(())
+        }
+    }
+    impl Sink for Err {
+        fn terminal(&self) -> Option<Size> {
+            None
         }
     }
     let mut err = Err {
@@ -797,6 +803,12 @@ impl std::io::Write for Signalling {
 
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
+    }
+}
+
+impl Sink for Signalling {
+    fn terminal(&self) -> Option<Size> {
+        None
     }
 }
 

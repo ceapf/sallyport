@@ -125,10 +125,18 @@ sally session drive <id>
 ```
 
 ```text
-turn 1: call fs_list -> {"entries":[],"path":"/workspace/p","truncated":false,"unlisted":0}
-turn 2: call shell -> denied: no-approver
-turn 3: model says: done: made /workspace/p/hello
+turn 1: call
+  | fs_list -> {"entries":[],"path":"/workspace/p","truncated":false,"unlisted"
+  : :0}
+turn 2: call
+  | shell -> denied: no-approver
+turn 3: model says:
+  | done: made /workspace/p/hello
 ```
+
+The rows with a mark are what the script says and what a tool gave. A row that would be longer than
+the terminal goes on in the next one, which has `  : ` before it. Off a terminal each turn is one
+line, with no mark.
 
 Nobody was watching for prompts, so the shell call was denied and `~/code/try-it` is still
 empty. Turn 3 says otherwise: a model's message is only text. Stop the session:
@@ -166,12 +174,15 @@ approve, deny or deny-all?
 Type `approve`. The drive goes on:
 
 ```text
-turn 2: call shell -> {"exit":0,"killed":null,"stderr":"","stderr_cut":false,"stdout":"","stdout_cut":false}
-turn 3: model says: done: made /workspace/p/hello
+turn 2: call
+  | shell -> {"exit":0,"killed":null,"stderr":"","stderr_cut":false,"stdout":""
+  : ,"stdout_cut":false}
+turn 3: model says:
+  | done: made /workspace/p/hello
 ```
 
 `ls ~/code/try-it` now shows `hello`. Answer `deny` instead and turn 2 reads
-`call shell -> denied: denied`, and nothing is made.
+`shell -> denied: denied`, and nothing is made.
 
 The terminal that runs `sally session drive` never asks you anything: anything there that looks
 like a prompt is the script's text, escaped.
@@ -186,7 +197,8 @@ sally audit verify
 ```
 
 The session's entries for the call are actor `driver`, never `harness`: `drive.turn`,
-`rpc.request`, `tool.pending`, `tool.run`; the approval is `user`. A turn's entry holds the
+`rpc.request`, `tool.pending`, `tool.run`; the approval is `user`. An entry can hold what a sandbox
+chose, so on a terminal `sally audit tail` prints each on marked rows. A turn's entry holds the
 message's size and a value under the session's key, never its text or its plain hash.
 `sally audit verify` checks the whole hash chain. Logs from before entries used that key hold
 plain hashes, which can confirm a guess of a short content: do not give them away.
