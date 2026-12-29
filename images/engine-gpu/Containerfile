@@ -1,0 +1,15 @@
+# The build of the engine for the graphics card: the same llama.cpp from the same pinned source as
+# images/engine, compiled with NVIDIA's CUDA 12.9 (images/pins-gpu), with no network and no
+# capability. A place to compile in, like that one: never locked, installed or run.
+#
+# Whoever moves the compiler's pin runs `make images-gpu`: CI's `make images` does not build this,
+# and libc-header-start.h is made for the C library of this one base.
+#
+# CPU level: as images/engine. Graphics cards: NVIDIA's 50 series alone (compile.sh).
+FROM docker.io/library/buildpack-deps@sha256:9ee2912b56201d736f585ef31f2ded84cd003b072c500d771d754d02c7f66dcc
+COPY engine-source cmake cuda-nvcc cuda-cudart cuda-cccl cuda-cublas /opt/in/
+COPY compile.sh tables.cpp libc-header-start.h /opt/in/
+RUN bash /opt/in/compile.sh
+USER 65534:65534
+ENTRYPOINT []
+CMD []
