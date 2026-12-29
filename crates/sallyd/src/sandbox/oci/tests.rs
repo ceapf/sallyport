@@ -312,7 +312,7 @@ fn good(i: &Intent, f: &Facts) -> Value {
             "cwd": "/",
             "capabilities": {},
             "rlimits": [
-                {"type": "RLIMIT_CORE", "hard": 0, "soft": 0},
+                {"type": "RLIMIT_CORE", "hard": SANDBOX_CORE, "soft": SANDBOX_CORE},
                 {"type": "RLIMIT_NOFILE", "hard": SANDBOX_NOFILE, "soft": SANDBOX_NOFILE},
                 {"type": "RLIMIT_NPROC", "hard": OWN_NPROC, "soft": OWN_NPROC},
                 {"type": "RLIMIT_MSGQUEUE", "hard": SANDBOX_MSGQUEUE, "soft": SANDBOX_MSGQUEUE}
@@ -852,8 +852,11 @@ const SANDBOX_NOFILE: u64 = 512;
 /// The launcher's message-queue limit (`--ulimit msgqueue=0:0`), written out likewise.
 const SANDBOX_MSGQUEUE: u64 = 0;
 
+/// The launcher's core limit (`--ulimit core=1:1`), written out likewise.
+const SANDBOX_CORE: u64 = 1;
+
 #[test]
-fn rlimits_are_core_zero_the_launcher_s_nofile_and_msgqueue_and_podman_s_nproc_within_sallyd_s_own()
+fn rlimits_are_core_one_the_launcher_s_nofile_and_msgqueue_and_podman_s_nproc_within_sallyd_s_own()
 {
     let set = |k: usize, hard: u64, soft: u64| {
         move |v: &mut Value| {
@@ -861,8 +864,18 @@ fn rlimits_are_core_zero_the_launcher_s_nofile_and_msgqueue_and_podman_s_nproc_w
             rlimits(v)[k]["soft"] = json!(soft);
         }
     };
-    refused("process.rlimits.RLIMIT_CORE", set(0, 1, 0));
-    refused("process.rlimits.RLIMIT_CORE", set(0, 0, 1));
+    // RLIMIT_CORE is exactly the launcher's 1/1 (RT-FS-27): 0 lets a host's crash program run.
+    for (hard, soft) in [
+        (0, 0),
+        (SANDBOX_CORE, 0),
+        (0, SANDBOX_CORE),
+        (2, SANDBOX_CORE),
+        (2, 2),
+        (u64::MAX, SANDBOX_CORE),
+        (u64::MAX, u64::MAX),
+    ] {
+        refused("process.rlimits.RLIMIT_CORE", set(0, hard, soft));
+    }
     refused("process.rlimits.RLIMIT_NPROC", set(2, OWN_NPROC + 1, 1));
     // RLIMIT_NOFILE is exactly the launcher's 512/512: soft and hard each, either way, and a
     // value that would pass a "within sallyd's own" rule (security review).
@@ -887,7 +900,8 @@ fn rlimits_are_core_zero_the_launcher_s_nofile_and_msgqueue_and_podman_s_nproc_w
         rlimits(v).push(json!({"type": "RLIMIT_AS", "hard": 1, "soft": 1}));
     });
     refused("process.rlimits.RLIMIT_CORE", |v| {
-        rlimits(v).push(json!({"type": "RLIMIT_CORE", "hard": 0, "soft": 0}));
+        let core = json!({"type": "RLIMIT_CORE", "hard": SANDBOX_CORE, "soft": SANDBOX_CORE});
+        rlimits(v).push(core);
     });
     // RLIMIT_MSGQUEUE is exactly the launcher's 0/0, soft and hard each (RT-AG-09).
     for (hard, soft) in [

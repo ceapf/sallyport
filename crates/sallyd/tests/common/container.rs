@@ -1664,6 +1664,11 @@ impl Lx {
                 );
                 argv.drain(at..at + 2);
             }
+            LeaveOut::Core => {
+                let at = ulimit_at(&argv, "core=");
+                assert_eq!(argv[at + 1], "core=1:1", "the product core limit");
+                argv[at + 1] = "core=0:0".to_owned();
+            }
             LeaveOut::GitShields { guest } => remove_binds_below(&mut argv, guest),
             LeaveOut::Probe => {}
         }
@@ -1729,6 +1734,9 @@ pub enum LeaveOut<'a> {
     /// The message-queue limit: `--ulimit msgqueue=0:0` is removed, so podman's inherited limit
     /// applies.
     Msgqueue,
+    /// The core limit of 1: `--ulimit core=1:1` becomes `core=0:0`, which a host's crash program
+    /// is started in spite of. Never without a limit, so that no control leaves a dump.
+    Core,
     /// The git shields of the mount at `guest` (RT-FS-12): every bind and overlay below it is
     /// removed.
     GitShields { guest: &'a str },

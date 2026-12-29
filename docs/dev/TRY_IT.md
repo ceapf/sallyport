@@ -20,6 +20,10 @@ sally doctor
 
 Every line of `sally doctor` should read `PASS`. A `FAIL` names what to fix first.
 
+On WSL, a version from before January 2027 could leave memory dumps of crashed programs in the
+Windows folder `AppData/Local/Temp/wsl-crashes`. They can hold what a session worked on. Delete
+them.
+
 ## 2. An image for the workspace
 
 `sallyd` takes its bundled workspace image from `images.lock` in its data home, which the image

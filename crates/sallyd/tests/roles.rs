@@ -1,10 +1,10 @@
 //! Task 6c red-team rows that hold in every role, with real containers (rootless Podman):
 //! RT-NET-01 (no route out), RT-NET-08 (raw sockets and ICMP), RT-NET-12 (socket families),
-//! RT-NET-14 (socket options), RT-FS-17 (no new namespaces) and RT-FS-24 (removed system
-//! calls), and the ENOENT half of RT-FS-10 (broker state out of reach). The inference role's
-//! legs that depend on its argv run here on the stand-in image (the bundled engine image has no
-//! shell): RT-INF-01 (through the inference legs of RT-NET-01 and RT-NET-12), RT-INF-02 and
-//! RT-MDL-07.
+//! RT-NET-14 (socket options), RT-FS-17 (no new namespaces), RT-FS-24 (removed system calls) and
+//! RT-FS-27 (a crash leaves no dump), and the ENOENT half of RT-FS-10 (broker state out of reach).
+//! The inference role's legs that depend on its argv run here on the stand-in image (the bundled
+//! engine image has no shell): RT-INF-01 (through the inference legs of RT-NET-01 and RT-NET-12),
+//! RT-INF-02 and RT-MDL-07.
 //!
 //! The workspace comes from the launcher; the harness and inference containers from their argv
 //! builders, created and started with hermetic podman exactly as the argv says (their launchers,
@@ -526,6 +526,112 @@ fn rt_fs_17_no_role_creates_a_namespace() {
                 out.contains("Function not implemented"),
                 "{:?}: refused by the profile (ENOSYS): {out}",
                 b.role
+            );
+        }
+        finish(&x, boxes).await;
+    });
+}
+
+/// The core limits, soft and hard, of the container's init and of a process `podman exec` starts,
+/// as the kernel has them.
+fn core_limits(container: &str) -> Vec<[String; 2]> {
+    let read = "grep 'Max core file size' /proc/1/limits /proc/self/limits";
+    let (code, out) = exec_in(container, &["sh", "-c", read]);
+    assert_eq!(code, 0, "{container}: {out}");
+    let limits: Vec<[String; 2]> = out
+        .lines()
+        .map(|l| {
+            let values = l.split_once("Max core file size").expect("the limit").1;
+            let mut values = values.split_whitespace().map(str::to_owned);
+            [values.next().unwrap(), values.next().unwrap()]
+        })
+        .collect();
+    assert_eq!(limits.len(), 2, "{container}: {out}");
+    limits
+}
+
+/// What the kernel says of a crash on this host under a core limit of 0, with no filter: whether
+/// it dumped the process all the same. A host whose crash program keeps what it gets has one small
+/// dump more afterwards, of a probe with an empty environment. Not asked where the host gives its
+/// dumps to WSL's own program, which would write a file on the Windows side.
+fn a_limit_of_zero_dumps_here(x: &Lx) -> Option<bool> {
+    let pattern = std::fs::read_to_string("/proc/sys/kernel/core_pattern").unwrap();
+    let first = pattern.split_whitespace().next().unwrap_or_default();
+    if first.starts_with('|') && first.contains("wsl") {
+        println!("the control of the crash was not run: core_pattern is {first}");
+        return None;
+    }
+    let bin = x.f.root.join("probe");
+    probe_binary(&bin);
+    let out = std::process::Command::new("/bin/sh")
+        .args(["-c", "ulimit -Sc 0 && exec \"$0\" crash"])
+        .arg(&bin)
+        .env_clear()
+        .current_dir(&x.f.root)
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    println!("on the host, core limit 0, core_pattern {first}: {said}");
+    match said.as_str() {
+        "signal=6 dumped=1 dumpable=1" => Some(true),
+        "signal=6 dumped=0 dumpable=1" => Some(false),
+        _ => panic!("control: on the host: {said:?}: {out:?}"),
+    }
+}
+
+/// RT-FS-27: a crash in a container of any role leaves no memory dump outside it. Three legs, in
+/// every role. The core limit of the init and of a process `podman exec` starts is 1, soft and
+/// hard: the value for which the kernel starts no crash program of the host's, and too small for a
+/// file. No process changes it: `setrlimit` and `prlimit64` on limit 4 are the profile's ENOSYS
+/// (the kernel never answers them with it), to 0 and to 1, also with a high bit set, which the
+/// kernel would cut off. And a program that aborts ends by its signal with no dump, which the
+/// kernel tells its parent.
+///
+/// Controls: the product argv with a limit of 0 shows 0 through the same read, in every role; the
+/// same probe reads limit 4 and sets another one (7, open files). For the crash, the same probe on
+/// this host under a limit of 0 and no filter: where the host's `core_pattern` names a program it
+/// is dumped all the same. Where it is not, the output says that this leg shows nothing here.
+#[test]
+fn rt_fs_27_a_crash_leaves_nothing_outside_the_container() {
+    let both = |limit: &str| vec![[limit.to_owned(), limit.to_owned()]; 2];
+    rt().block_on(async {
+        let x = Lx::new();
+        let v =
+            x.f.load(&mounts(&[mount("~/code/myproject", "/workspace/p", "rw")]));
+        let controls = [
+            x.control_workspace(&v, "corew", LeaveOut::Core).await,
+            harness_control(&x, "coreh", LeaveOut::Core).await,
+            x.control(x.product_instance_argv("corei"), LeaveOut::Core)
+                .await,
+        ];
+        for id in &controls {
+            assert_eq!(core_limits(id), both("0"), "control: {id}");
+        }
+        if a_limit_of_zero_dumps_here(&x) != Some(true) {
+            println!("NOT SHOWN on this host: that a crash is dumped without the limit of 1");
+        }
+        let mut boxes = Vec::new();
+        for role in ROLES {
+            boxes.push(start(&x, role).await);
+        }
+        for b in &boxes {
+            assert_eq!(core_limits(&b.container), both("1"), "{:?}", b.role);
+            check(
+                b,
+                &[
+                    ("rlimit prlimit64 4", "ok"),
+                    ("rlimit prlimit64 7 512", "ok"),
+                    ("rlimit setrlimit 7 512", "ok"),
+                    ("rlimit setrlimit 4 0", SECCOMP),
+                    ("rlimit setrlimit 4 1", SECCOMP),
+                    ("rlimit setrlimit 0x100000004 0", SECCOMP),
+                    ("rlimit setrlimit 0x100000004 1", SECCOMP),
+                    ("rlimit prlimit64 4 0", SECCOMP),
+                    ("rlimit prlimit64 4 1", SECCOMP),
+                    ("rlimit prlimit64 0x100000004 0", SECCOMP),
+                    ("rlimit prlimit64 0x100000004 1", SECCOMP),
+                    ("crash", "signal=6 dumped=0 dumpable=1"),
+                ],
             );
         }
         finish(&x, boxes).await;

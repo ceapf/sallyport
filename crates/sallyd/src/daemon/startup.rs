@@ -2,10 +2,11 @@
 //! hardening, the identity checks, the allocator's settings, and the single-instance lock on the
 //! runtime directory.
 //!
-//! The decisions are pure functions ([`check_ids`], [`has_allocator_settings`],
-//! [`check_state_dir`], [`nofile_target`]), unit-tested here with the lock. The calls that change
-//! this process for good (umask, limits, dumpable, its restart) are in `process.rs`: a test cannot
-//! make them without breaking the test process, so the `sallyd` binary's tests cover them.
+//! The decisions are pure functions ([`check_ids`], [`check_core_dumps`] with the two it calls,
+//! [`has_allocator_settings`], [`check_state_dir`], [`nofile_target`]), unit-tested here with the
+//! lock. The calls that change this process for good (umask, limits, dumpable, its restart) are in
+//! `process.rs`: a test cannot make them without breaking the test process, so the `sallyd`
+//! binary's tests cover them.
 
 use std::ffi::OsString;
 use std::os::fd::OwnedFd;
@@ -60,6 +61,20 @@ pub enum StartError {
         #[source]
         source: std::io::Error,
     },
+    /// The hard core limit is 0, so podman could not be given the limit that keeps a crash from
+    /// leaving a dump.
+    #[error(
+        "the hard limit on core dumps is 0 and sallyd needs 1: with 0 a host's crash program still \
+         gets a sandbox's memory, with 1 it is not started; raise the hard limit `core` to 1 or \
+         more (/etc/security/limits.conf, or LimitCORE= in the unit that starts sallyd)"
+    )]
+    CoreLimit,
+    /// The host gives core dumps to a socket, whatever the limit.
+    #[error(
+        "{CORE_PATTERN} begins with @: the kernel gives a sandbox's memory to that socket when a \
+         program in it crashes, whatever its core limit; set another core_pattern"
+    )]
+    CoreSocket,
     /// A hardening call failed.
     #[error("{what}: {source}")]
     Harden {
@@ -94,6 +109,53 @@ pub fn check_ids(uid: u32, euid: u32, gid: u32, egid: u32) -> Result<(), StartEr
         });
     }
     Ok(())
+}
+
+/// Where the kernel says what it does with a core dump: a file's name, or `|` and a program, or
+/// `@` and a socket.
+pub const CORE_PATTERN: &str = "/proc/sys/kernel/core_pattern";
+
+/// Refuses a host on which a sandbox's crash could leave a dump all the same: both checks of a
+/// start, of its `hard` core limit and of the `pattern` read from [`CORE_PATTERN`].
+///
+/// # Errors
+/// As [`check_core_limit`] and [`check_core_pattern`].
+pub fn check_core_dumps(
+    hard: Option<u64>,
+    pattern: std::io::Result<Vec<u8>>,
+) -> Result<(), StartError> {
+    check_core_limit(hard)?;
+    check_core_pattern(pattern)
+}
+
+/// Refuses a hard core limit of 0 (`None`: unlimited): an unprivileged process cannot raise it,
+/// so no container could get its limit of 1 (RT-FS-27).
+///
+/// # Errors
+/// [`StartError::CoreLimit`].
+pub fn check_core_limit(hard: Option<u64>) -> Result<(), StartError> {
+    if hard == Some(0) {
+        return Err(StartError::CoreLimit);
+    }
+    Ok(())
+}
+
+/// Refuses a host whose `core_pattern`, as read from [`CORE_PATTERN`], names a socket: there the
+/// kernel does not look at the core limit at all. A kernel without the file makes no core dumps.
+/// Asked at start and again at every launch, since root on the host can change it (RT-FS-27).
+///
+/// # Errors
+/// [`StartError::CoreSocket`]; [`StartError::Harden`] when the file cannot be read.
+pub fn check_core_pattern(pattern: std::io::Result<Vec<u8>>) -> Result<(), StartError> {
+    match pattern {
+        Ok(p) if p.starts_with(b"@") => Err(StartError::CoreSocket),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(source) => Err(StartError::Harden {
+            what: CORE_PATTERN,
+            source,
+        }),
+    }
 }
 
 /// The setting `sallyd` runs with (glibc's own default, 128 KiB, but fixed): a larger block is
@@ -214,6 +276,53 @@ mod tests {
         let e = check_ids(1000, 1000, 1000, 1001).unwrap_err();
         assert!(matches!(e, StartError::SetId { what: "gid", .. }), "{e}");
         assert!(e.to_string().contains("1000") && e.to_string().contains("1001"));
+    }
+
+    #[test]
+    fn a_hard_core_limit_of_zero_is_refused_and_says_how_to_raise_it() {
+        for hard in [Some(1), Some(2), Some(u64::MAX), None] {
+            assert!(check_core_limit(hard).is_ok(), "{hard:?}");
+        }
+        let e = check_core_limit(Some(0)).unwrap_err();
+        assert!(matches!(e, StartError::CoreLimit), "{e}");
+        let text = e.to_string();
+        assert!(
+            text.contains("limits.conf") && text.contains("LimitCORE"),
+            "{text}"
+        );
+    }
+
+    /// A program and a file are stopped by the limit; a socket is not. A pattern that cannot be
+    /// read is not taken for a harmless one; one that is not there is a kernel without dumps.
+    #[test]
+    fn a_core_pattern_that_names_a_socket_is_refused() {
+        for text in ["core", "|/usr/lib/crash %p", "/var/core/%p@%h", "", "\n"] {
+            assert!(check_core_pattern(Ok(text.into())).is_ok(), "{text:?}");
+        }
+        for text in ["@/run/dumps.sock\n", "@@/run/dumps.sock", "@"] {
+            let e = check_core_pattern(Ok(text.into())).unwrap_err();
+            assert!(matches!(e, StartError::CoreSocket), "{text:?}: {e}");
+            assert!(e.to_string().contains(CORE_PATTERN), "{e}");
+        }
+        let failed = |kind: std::io::ErrorKind| check_core_pattern(Err(kind.into()));
+        assert!(failed(std::io::ErrorKind::NotFound).is_ok());
+        let e = failed(std::io::ErrorKind::PermissionDenied).unwrap_err();
+        assert!(
+            matches!(e, StartError::Harden { what, .. } if what == CORE_PATTERN),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn a_start_needs_both_a_hard_core_limit_and_a_pattern_without_a_socket() {
+        let start = |hard: u64, pattern: &str| check_core_dumps(Some(hard), Ok(pattern.into()));
+        assert!(start(1, "core").is_ok());
+        assert!(matches!(start(0, "core"), Err(StartError::CoreLimit)));
+        assert!(matches!(
+            start(1, "@/run/dumps.sock"),
+            Err(StartError::CoreSocket)
+        ));
+        assert!(start(0, "@/run/dumps.sock").is_err());
     }
 
     /// [`has_allocator_settings`] in the environment `env`.

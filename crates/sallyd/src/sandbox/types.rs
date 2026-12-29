@@ -91,8 +91,8 @@ pub const WORKDIR: &str = "/";
 
 /// Every container's descriptor limit, soft and hard (`--ulimit nofile=512:512`, RT-AG-09): the
 /// most open files one sandbox process has. It does not bound descriptors in flight (#271).
-/// Hard equals soft: every seccomp profile allows `setrlimit` and `prlimit64`, so a lower soft
-/// limit alone could be raised.
+/// Hard equals soft: every seccomp profile lets a process set this limit, so a lower soft limit
+/// alone could be raised.
 pub const NOFILE_LIMIT: u64 = 512;
 
 /// The `--ulimit` value that sets [`NOFILE_LIMIT`] (`nofile=512:512`).
@@ -111,6 +111,19 @@ pub const MSGQUEUE_LIMIT: u64 = 0;
 #[must_use]
 pub fn msgqueue_ulimit() -> String {
     format!("msgqueue={MSGQUEUE_LIMIT}:{MSGQUEUE_LIMIT}")
+}
+
+/// Every container's core limit in bytes, soft and hard (`--ulimit core=1:1`, RT-FS-27): a crash
+/// leaves no memory dump on the host. Not 0, which the kernel ignores when the host's
+/// `core_pattern` names a program to take the dump; 1 is the value for which it starts no such
+/// program, and it is too small for a file. No seccomp profile lets a process change it. `sallyd`
+/// itself has the same limit, since the podman it starts inherits it.
+pub const CORE_LIMIT: u64 = 1;
+
+/// The `--ulimit` value that sets [`CORE_LIMIT`] (`core=1:1`).
+#[must_use]
+pub fn core_ulimit() -> String {
+    format!("core={CORE_LIMIT}:{CORE_LIMIT}")
 }
 
 /// The id of one Sallyport installation (one state directory): a random UUID v4 in its

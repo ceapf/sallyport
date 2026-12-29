@@ -18,7 +18,7 @@ sallyport.installation=00000000-0000-4000-8000-000000000001
 --http-proxy=false
 --log-driver=none
 --ulimit
-core=0
+core=1:1
 --ulimit
 nofile=512:512
 --ulimit

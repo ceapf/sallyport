@@ -8,7 +8,7 @@
 
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
@@ -457,7 +457,8 @@ fn the_running_daemon_is_hardened() {
         .find(|l| l.starts_with("Max core file size"))
         .unwrap();
     let cols: Vec<&str> = core.split_whitespace().collect();
-    assert_eq!(cols.get(4..6), Some(&["0", "0"][..]), "{core}");
+    // Not 0: a host whose crashes go to a program ignores that, and podman inherits the limit.
+    assert_eq!(cols.get(4..6), Some(&["1", "1"][..]), "{core}");
     let me = rustix::process::getuid().as_raw();
     assert_eq!(std::fs::metadata(format!("/proc/{pid}")).unwrap().uid(), me);
     assert_eq!(
@@ -469,6 +470,33 @@ fn the_running_daemon_is_hardened() {
     let mode = |p: &Path| std::fs::symlink_metadata(p).unwrap().permissions().mode() & 0o7777;
     assert_eq!(mode(&env.state()), 0o700);
     assert_eq!(mode(&env.state().join("control.sock")), 0o600);
+    terminate(&mut child);
+    assert!(child.finish().status.success());
+}
+
+/// Started where no process may have a core limit above 0, `sallyd` cannot give podman the 1 that
+/// keeps a crash from leaving a dump (RT-FS-27). It refuses the start, says why and how to raise
+/// the limit, and makes nothing. The control: the same start under a hard limit of 1.
+#[test]
+fn a_hard_core_limit_of_zero_refuses_the_start() {
+    let under = |limit: &str| {
+        let env = Env::new();
+        let mut c = Command::new("prlimit");
+        c.arg(format!("--core={limit}"))
+            .arg(env!("CARGO_BIN_EXE_sallyd"));
+        let child = Guard::spawn(env.command(c));
+        let end = env.served_or_ended(child);
+        (env, end)
+    };
+    let (env, end) = under("0:0");
+    let (status, stderr) = end.err().expect("sallyd serves under a hard limit of 0");
+    assert_eq!(status.code(), Some(1), "{stderr}");
+    for part in ["hard limit", "core", "limits.conf", "LimitCORE"] {
+        assert!(stderr.contains(part), "no {part:?} in {stderr}");
+    }
+    assert!(!env.state().exists());
+    let (_env, end) = under("0:1");
+    let mut child = end.unwrap_or_else(|(status, err)| panic!("the control: {status}: {err}"));
     terminate(&mut child);
     assert!(child.finish().status.success());
 }
@@ -2280,6 +2308,74 @@ fn use_podman_wrapper(env: &Env, script: &str) {
 /// passes its environment on.
 #[test]
 fn no_podman_call_and_no_workspace_container_gets_the_allocator_settings() {
+    let s = with_podman_s_calls(
+        "tr '\\0' '\\n' <\"/proc/$$/environ\"",
+        &[
+            ("MALLOC_MMAP_THRESHOLD_", "131072"),
+            ("SALLYD_RESTARTED", "1"),
+        ],
+        "tr '\\0' '\\n' </proc/1/environ && echo between && env",
+    );
+    s.passed();
+    // Anywhere in the text: an argument that names one counts too.
+    let ours = |text: &str| {
+        let held = ALLOCATOR_NAMES.into_iter().filter(|n| text.contains(n));
+        held.collect::<Vec<_>>().join(" ")
+    };
+    let printed = &s.printed;
+    let (first, run) = printed.split_once("between\n").expect("both environments");
+    for text in [first, run] {
+        assert!(text.lines().any(|l| l.starts_with("PATH=")), "{printed}");
+        assert_eq!(ours(text), "", "in the container: {printed}");
+    }
+    for text in &s.calls {
+        assert!(text.lines().any(|l| l.starts_with("PATH=")), "{text}");
+        assert_eq!(ours(text), "", "in a podman call: {text}");
+    }
+    s.launched_and_ran();
+}
+
+/// One `sally sandbox run` through the real `sallyd`, whose podman is a wrapper that writes down
+/// each call ([`with_podman_s_calls`]).
+struct WithCalls {
+    /// Kept until the test has said what failed: its end looks for what a run left behind.
+    _env: Env,
+    /// The command's exit code, its stdout, and what `sally` said.
+    code: u8,
+    printed: String,
+    said: String,
+    /// How `sallyd` ended.
+    ended: Output,
+    /// One text for each podman call: its arguments, each on a line after `arg `, then what the
+    /// wrapper was told to write.
+    calls: Vec<String>,
+}
+
+impl WithCalls {
+    fn passed(&self) {
+        assert_eq!(self.code, 0, "{}", self.said);
+        assert!(
+            self.ended.status.success(),
+            "{}",
+            String::from_utf8_lossy(&self.ended.stderr)
+        );
+    }
+
+    /// The control: the calls that launch and run are among those written down.
+    fn launched_and_ran(&self) {
+        for call in ["arg create", "arg init", "arg start", "arg exec"] {
+            assert!(
+                self.calls.iter().any(|t| t.lines().any(|l| l == call)),
+                "control: no call has `{call}` among {}",
+                self.calls.len()
+            );
+        }
+    }
+}
+
+/// Runs `script` with `sh` in a workspace, through a `sallyd` started with `vars` and a podman
+/// that first writes down its arguments and what the shell command `also` prints.
+fn with_podman_s_calls(also: &str, vars: &[(&str, &str)], script: &str) -> WithCalls {
     let env = Env::new();
     let bus = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").unwrap()).join("bus");
     std::os::unix::fs::symlink(bus, env.root.join("run/bus")).unwrap();
@@ -2288,28 +2384,21 @@ fn no_podman_call_and_no_workspace_container_gets_the_allocator_settings() {
     std::fs::create_dir(&calls).unwrap();
     let (dir, real) = (calls.display().to_string(), trusted_podman());
     assert!(!dir.contains('\''), "single-quoted in the script");
-    // One file for each call, by its pid: the arguments, then the environment.
+    // One file for each call, by its pid.
     use_podman_wrapper(
         &env,
         &format!(
             "#!/bin/sh\n\
-             {{ printf 'arg %s\\n' \"$@\"; tr '\\0' '\\n' <\"/proc/$$/environ\"; }} \
-             >>'{dir}/'\"$$\" || exit 125\n\
+             {{ printf 'arg %s\\n' \"$@\"; {also}; }} >>'{dir}/'\"$$\" || exit 125\n\
              exec '{}' \"$@\"\n",
             real.display()
         ),
     );
     let mut c = env.sallyd();
-    c.env("MALLOC_MMAP_THRESHOLD_", "131072")
-        .env("SALLYD_RESTARTED", "1");
+    c.envs(vars.iter().copied());
     let mut d = env.serving(Guard::spawn(c));
     let mut client = sally_cli::client::Client::connect(&env.state().join("control.sock")).unwrap();
-    let argv = [
-        "sh",
-        "-c",
-        "tr '\\0' '\\n' </proc/1/environ && echo between && env",
-    ]
-    .map(str::to_owned);
+    let argv = ["sh", "-c", script].map(str::to_owned);
     let (mut out, mut err) = (Vec::new(), Vec::new());
     let code = sally_cli::run::sandbox_run(
         &mut client,
@@ -2322,41 +2411,45 @@ fn no_podman_call_and_no_workspace_container_gets_the_allocator_settings() {
             err: &mut err,
         },
     );
-    assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
     drop(client);
     terminate(&mut d);
-    let ended = d.finish();
-    assert!(
-        ended.status.success(),
-        "{}",
-        String::from_utf8_lossy(&ended.stderr)
-    );
-    // Anywhere in the text: an argument that names one counts too.
-    let ours = |text: &str| {
-        let held = ALLOCATOR_NAMES.into_iter().filter(|n| text.contains(n));
-        held.collect::<Vec<_>>().join(" ")
+    WithCalls {
+        code,
+        printed: String::from_utf8(out).unwrap(),
+        said: String::from_utf8_lossy(&err).into_owned(),
+        ended: d.finish(),
+        calls: std::fs::read_dir(&calls)
+            .unwrap()
+            .map(|e| std::fs::read_to_string(e.unwrap().path()).unwrap())
+            .collect(),
+        _env: env,
+    }
+}
+
+/// RT-FS-27: podman, which holds a harness's task and passes a container's output on, has the
+/// containers' core limit too, from `sallyd`: 1, soft and hard, in every call of a start and of a
+/// whole session. With 0 it could not give a container its 1, since nobody without rights raises a
+/// hard limit, and no session would start. Controls, in-test: the limit that `sallyd` was started
+/// with is another one, the calls that launch and run are among those read, and the command in the
+/// container has printed the same limit.
+#[test]
+fn rt_fs_27_podman_gets_the_same_limit() {
+    let read = |of: &str| format!("grep 'Max core file size' /proc/{of}/limits");
+    let limits = |text: &str| -> Vec<String> {
+        let line = text.lines().find(|l| l.starts_with("Max core file size"));
+        let line = line.unwrap_or_else(|| panic!("no limit in {text}"));
+        let values = line.split_whitespace().skip(4).take(2);
+        values.map(str::to_owned).collect()
     };
-    let printed = String::from_utf8(out).unwrap();
-    let (first, run) = printed.split_once("between\n").expect("both environments");
-    for text in [first, run] {
-        assert!(text.lines().any(|l| l.starts_with("PATH=")), "{printed}");
-        assert_eq!(ours(text), "", "in the container: {printed}");
+    let own = limits(&std::fs::read_to_string("/proc/self/limits").unwrap());
+    assert_ne!(own, ["1", "1"], "control: the test's own limit");
+    let s = with_podman_s_calls(&read("$$"), &[], &read("self"));
+    for text in &s.calls {
+        assert_eq!(limits(text), ["1", "1"], "a podman call: {text}");
     }
-    let saved: Vec<String> = std::fs::read_dir(&calls)
-        .unwrap()
-        .map(|e| std::fs::read_to_string(e.unwrap().path()).unwrap())
-        .collect();
-    for text in &saved {
-        assert!(text.lines().any(|l| l.starts_with("PATH=")), "{text}");
-        assert_eq!(ours(text), "", "in a podman call: {text}");
-    }
-    for call in ["arg create", "arg init", "arg start", "arg exec"] {
-        assert!(
-            saved.iter().any(|text| text.lines().any(|l| l == call)),
-            "control: no call has `{call}` among {}",
-            saved.len()
-        );
-    }
+    s.passed();
+    s.launched_and_ran();
+    assert_eq!(limits(&s.printed), ["1", "1"], "in the container");
 }
 
 /// How long a workspace's probe asks a close to linger, and how long `control.sock` may take

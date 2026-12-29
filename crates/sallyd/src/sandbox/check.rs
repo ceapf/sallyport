@@ -2,9 +2,9 @@
 //! per role: every podman option must be one that role's builder emits, with a value of the exact
 //! expected shape, at most once unless it is a mount or an environment variable
 //! (`--security-opt` and `--ulimit`: at most once per kind); every hardening option must be
-//! present, `--ulimit` as exactly `core=0`, the descriptor limit and the message-queue limit
-//! (RT-AG-09); every `-v` source must be a declared [`Source`] with a grant that covers the
-//! requested access; overlay scratch must lie
+//! present, `--ulimit` as exactly the core limit (RT-FS-27), the descriptor limit and the
+//! message-queue limit (RT-AG-09); every `-v` source must be a declared [`Source`] with a grant
+//! that covers the requested access; overlay scratch must lie
 //! in the session's scratch directory; the image must be digest-pinned; the command after the
 //! image must be the role's fixed command, the engine's included; every container carries exactly
 //! the conmon backstop `--timeout` its policy names (#92, RT-AG-16); an inference container
@@ -28,8 +28,8 @@ use super::engine::engine_command;
 use super::mount_probe::probe_prefix;
 use super::task::TASK_VAR;
 use super::types::{
-    ArgvError, INSTALLATION_LABEL, ImageRef, Installation, Role, UserIds, WORKDIR, msgqueue_ulimit,
-    nofile_ulimit,
+    ArgvError, INSTALLATION_LABEL, ImageRef, Installation, Role, UserIds, WORKDIR, core_ulimit,
+    msgqueue_ulimit, nofile_ulimit,
 };
 
 /// Options written `--flag value`, as two tokens; `--flag=value` is refused, so the argv has one
@@ -429,10 +429,10 @@ fn check_option(
         ("--log-driver" | "--network", _) => fixed("none"),
         ("--cap-drop", _) => fixed("ALL"),
         ("--userns", _) => fixed("keep-id"),
-        // No core files; the descriptor limit; no message queue (RT-AG-09). Each kind once, in
-        // `note`.
+        // No core dump (RT-FS-27); the descriptor limit; no message queue (RT-AG-09). Each kind
+        // once, in `note`.
         ("--ulimit", Some(v)) => {
-            ok(v == "core=0" || v == nofile_ulimit() || v == msgqueue_ulimit())
+            ok(v == core_ulimit() || v == nofile_ulimit() || v == msgqueue_ulimit())
         }
         ("--hostname", _) if a.role != Role::Inference => fixed("sandbox"),
         ("--user", _) => fixed(&format!("{}:{}", a.ids.uid, a.ids.gid)),

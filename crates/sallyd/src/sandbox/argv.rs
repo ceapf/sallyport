@@ -26,7 +26,7 @@ use super::scan::{GitScan, LaunchScan};
 use super::task::{TASK_VAR, Task};
 use super::types::{
     ArgvError, CommonArgs, INSTALLATION_LABEL, ImageRef, InferenceSpec, OverlayDirs, Role,
-    SessionPaths, WORKDIR, input, msgqueue_ulimit, nofile_ulimit,
+    SessionPaths, WORKDIR, core_ulimit, input, msgqueue_ulimit, nofile_ulimit,
 };
 use super::unload::END_WAIT;
 use super::watchdog::EVENTS_TIMEOUT;
@@ -256,16 +256,16 @@ impl Argv {
             &format!("{INSTALLATION_LABEL}={}", c.installation.as_str()),
         ]);
         // AMENDMENTS-01 §6.1: never contact a registry, never inherit host proxies, keep no logs,
-        // write no core files. The descriptor limit (`NOFILE_LIMIT`, RT-AG-09) caps each
-        // process's open files, soft and hard; it does not bound descriptors in flight (#271).
-        // No POSIX message queue (`MSGQUEUE_LIMIT`, RT-AG-09): its bytes are charged up to the
-        // host account's allowance.
+        // leave no core dump (`CORE_LIMIT`, RT-FS-27). The descriptor limit (`NOFILE_LIMIT`,
+        // RT-AG-09) caps each process's open files, soft and hard; it does not bound descriptors
+        // in flight (#271). No POSIX message queue (`MSGQUEUE_LIMIT`, RT-AG-09): its bytes are
+        // charged up to the host account's allowance.
         a.push([
             "--pull=never",
             "--http-proxy=false",
             "--log-driver=none",
             "--ulimit",
-            "core=0",
+            &core_ulimit(),
             "--ulimit",
             &nofile_ulimit(),
             "--ulimit",

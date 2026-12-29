@@ -554,7 +554,8 @@ fn every_role_starts_with_the_checked_runtime_and_has_the_section_6_1_flags() {
             );
         }
         let pair = |x: &str, y: &str| a.windows(2).filter(|w| w[0] == x && w[1] == y).count();
-        assert_eq!(pair("--ulimit", "core=0"), 1, "{a:?}");
+        // No core dump, whatever the host does with one (RT-FS-27).
+        assert_eq!(pair("--ulimit", "core=1:1"), 1, "{a:?}");
         // Every role's open files, soft and hard (RT-AG-09; it does not bound descriptors in
         // flight, #271), and no message queue, whose bytes count against the host account's
         // allowance under keep-id. The values are written out, not taken from the constants.
@@ -684,8 +685,8 @@ fn doc_value_stands_for(doc: &str, v: &str) -> bool {
 
 #[test]
 fn a_placeholder_stands_only_for_values_that_begin_as_it_does() {
-    assert!(doc_value_stands_for("core=0", "core=0"));
-    assert!(!doc_value_stands_for("core=0", "nofile=512:512"));
+    assert!(doc_value_stands_for("core=1:1", "core=1:1"));
+    assert!(!doc_value_stands_for("core=1:1", "nofile=512:512"));
     let seccomp = "seccomp=<data>/sessions/<id>/profiles/x.json";
     assert!(doc_value_stands_for(seccomp, "seccomp=/d/s/1/p/x.json"));
     assert!(!doc_value_stands_for(seccomp, "no-new-privileges"));
@@ -696,7 +697,7 @@ fn a_placeholder_stands_only_for_values_that_begin_as_it_does() {
     assert!(!doc_value_stands_for(label, "other=ab"));
 }
 
-/// Security review: the §3.2 block named `--ulimit core=0` but not `--ulimit nofile=512:512`,
+/// Security review: the §3.2 block once named the core limit but not `--ulimit nofile=512:512`,
 /// which every builder pushes; a flag check alone cannot see a missing value of a repeated
 /// option. Every two-token option (a `--` option without `=`, then a token that is not an option)
 /// whose value is the same in all three roles' argvs is in the §3.2 block as that pair, or in
@@ -724,7 +725,7 @@ fn every_option_value_all_roles_share_is_in_the_architecture_argv_blocks() {
         .reduce(|x, y| x.intersection(&y).cloned().collect())
         .expect("every_argv builds three roles");
     for (o, v) in [
-        ("--ulimit", "core=0"),
+        ("--ulimit", "core=1:1"),
         ("--ulimit", "nofile=512:512"),
         ("--ulimit", "msgqueue=0:0"),
         ("--security-opt", "no-new-privileges"),
@@ -2010,16 +2011,16 @@ fn without_pair(a: &[String], flag: &str, value: &str) -> Vec<String> {
     out
 }
 
-/// `--ulimit` is held per kind, like `--security-opt`: exactly `core=0`, `nofile=512:512` and
-/// `msgqueue=0:0`, each once, all required, nothing else (security review; RT-AG-09). Control:
-/// the builder's argv passes.
+/// `--ulimit` is held per kind, like `--security-opt`: exactly `core=1:1`, `nofile=512:512` and
+/// `msgqueue=0:0`, each once, all required, nothing else (security review; RT-AG-09, RT-FS-27).
+/// Control: the builder's argv passes.
 #[test]
-fn checker_holds_ulimit_to_core_zero_and_both_limits() {
+fn checker_holds_ulimit_to_core_one_and_both_limits() {
     let f = Fx::new();
     let (a, allowed) = base(&f);
     check_argv(&a, &allowed).unwrap();
     let no_nofile = without_pair(&a, "--ulimit", "nofile=512:512");
-    let no_core = without_pair(&a, "--ulimit", "core=0");
+    let no_core = without_pair(&a, "--ulimit", "core=1:1");
     let no_msgqueue = without_pair(&a, "--ulimit", "msgqueue=0:0");
     assert_forbidden(&no_nofile, &allowed, "nofile missing");
     assert_forbidden(&no_core, &allowed, "core missing");
@@ -2049,7 +2050,24 @@ fn checker_holds_ulimit_to_core_zero_and_both_limits() {
         &allowed,
         "nofile twice",
     );
-    assert_forbidden(&with(&a, &["--ulimit", "core=0"]), &allowed, "core twice");
+    assert_forbidden(&with(&a, &["--ulimit", "core=1:1"]), &allowed, "core twice");
+    // 0 is no safer: the kernel ignores it when the host names a program to take the dump.
+    for bad in [
+        "core=0",
+        "core=0:0",
+        "core=1",
+        "core=1:2",
+        "core=0:1",
+        "core=2:2",
+        "core=-1",
+        "core=unlimited",
+    ] {
+        assert_forbidden(
+            &with(&no_core, &["--ulimit", bad]),
+            &allowed,
+            &format!("--ulimit {bad}"),
+        );
+    }
     for bad in [
         "nofile=1024:1024",
         "nofile=512:1024",
