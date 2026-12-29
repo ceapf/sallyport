@@ -692,6 +692,31 @@ mod tests {
         assert!(from_value::<DecideParams>(client).is_err());
     }
 
+    /// Its three parts are all there is, each of them needed; its `Debug` has neither the key nor
+    /// its locked copy.
+    #[test]
+    fn a_recording_has_its_three_parts() {
+        let member = json!({"key": "0a", "locked": "0b", "public_key_sha256": "0c"});
+        let whole = json!({"manifest": "x", "recording": member});
+        let p: CreateParams = from_value(whole).unwrap();
+        let recording = p.recording.unwrap();
+        assert_eq!(to_value(&recording).unwrap(), member);
+        let shown = format!("{recording:?}");
+        assert!(shown.contains("0c"), "{shown}");
+        assert!(!shown.contains("0a") && !shown.contains("0b"), "{shown}");
+        for part in ["key", "locked", "public_key_sha256"] {
+            let mut short = member.clone();
+            short.as_object_mut().unwrap().remove(part);
+            assert!(from_value::<RecordingParams>(short).is_err(), "no {part}");
+        }
+        let mut more = member;
+        more["owner"] = json!("0d");
+        assert!(from_value::<RecordingParams>(more).is_err());
+        let without: CreateParams = from_value(json!({"manifest": "x"})).unwrap();
+        assert_eq!(without.recording, None);
+        assert_eq!(to_value(without).unwrap(), json!({"manifest": "x"}));
+    }
+
     #[test]
     fn decide_params_in_wire_form() {
         let p: DecideParams =

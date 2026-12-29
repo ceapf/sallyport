@@ -20,7 +20,7 @@ pub type FindProgram<'a> = &'a dyn Fn() -> Result<Program, ProgramError>;
 
 /// What locks the key of a session that is to be recorded.
 #[derive(Debug)]
-pub(crate) struct Locks {
+pub struct Locks {
     public: PublicKey,
     program: Program,
 }
@@ -30,7 +30,7 @@ pub(crate) struct Locks {
 ///
 /// # Errors
 /// There is no key, or no program that locks: the message for the user.
-pub(crate) fn locks_for(
+pub fn locks_for(
     manifest: &Manifest,
     config: &Path,
     find: FindProgram<'_>,
@@ -58,7 +58,7 @@ impl Locks {
     ///
     /// # Errors
     /// The system gave no key, or the program did not lock it: the message for the user.
-    pub(crate) fn member(&self) -> Result<RecordingParams, String> {
+    pub fn member(&self) -> Result<RecordingParams, String> {
         let key = SessionKey::generate()?;
         let locked = self
             .program

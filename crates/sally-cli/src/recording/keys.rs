@@ -67,7 +67,8 @@ impl SessionKey {
     }
 
     /// The key that `bytes` are.
-    pub(super) fn of(bytes: &[u8; SESSION_KEY_BYTES]) -> Self {
+    #[must_use]
+    pub fn of(bytes: &[u8; SESSION_KEY_BYTES]) -> Self {
         // From the slice straight into the box: no copy on the stack that nothing wipes.
         Self(Secret::new(Box::from(bytes.as_slice())))
     }

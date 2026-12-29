@@ -8,9 +8,11 @@ use std::path::{Path, PathBuf};
 use sally_cli::commands::Out;
 use sally_cli::recording::keys::{PublicKey, SessionKey};
 use sally_cli::recording::program::{MAX_FILE_BYTES, MAX_LOCKED_BYTES, Program, ProgramError};
+use sally_cli::recording::session::locks_for;
 use sally_cli::recording::{Setup, open_with, setup};
 use sally_cli::secrets::TTY_MAX_VALUE_BYTES;
 use sally_core::config::read_config;
+use sally_core::manifest::parse;
 
 const PASS: &str = "correct horse battery staple";
 
@@ -95,6 +97,35 @@ fn a_pair_that_setup_made_locks_and_opens() {
     }
     let file = std::fs::read(s.key()).unwrap();
     assert!(!file.windows(10).any(|w| w == b"SECRET-KEY"));
+}
+
+/// What a recorded run's create brings, made by `sally`'s own code with this program: the locked
+/// copy opens with the private half whose public half's fingerprint is beside it, and what opens
+/// is the key that was sent. Control: another pair's private half does not open it.
+#[test]
+fn what_a_create_brings_opens_with_the_key_that_it_names() {
+    let (s, other) = (Scratch::new("create"), Scratch::new("create-other"));
+    let ((public, _), (others, _)) = (s.pair(), other.pair());
+    let manifest = "apiVersion: sallyport/v1\nkind: Manifest\nname: t\nmodel:\n  ref: any\n\
+                    audit:\n  record: conversation\n";
+    let manifest = parse(manifest).unwrap();
+    let find = || Ok(program());
+    let locks = locks_for(&manifest, &s.config(), &find).unwrap().unwrap();
+    let member = locks.member().unwrap();
+    assert_eq!(member.public_key_sha256, public.fingerprint().as_hex());
+    assert_ne!(member.public_key_sha256, others.fingerprint().as_hex());
+
+    let bytes = |text: &str| -> Vec<u8> {
+        let (pairs, _) = text.as_bytes().as_chunks::<2>();
+        let pair = |p: &[u8; 2]| u8::from_str_radix(std::str::from_utf8(p).unwrap(), 16).unwrap();
+        pairs.iter().map(pair).collect()
+    };
+    let locked = bytes(&member.locked);
+    let sent = SessionKey::of(&bytes(&member.key).try_into().unwrap());
+    let opened = open_with(&program(), &s.key(), PASS, &locked).unwrap();
+    assert!(opened.is(&sent));
+    let e = open_with(&program(), &other.key(), PASS, &locked).unwrap_err();
+    assert!(e.starts_with("the locked key was cut or changed"), "{e}");
 }
 
 /// A key file that was cut or changed is refused by its name.

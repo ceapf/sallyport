@@ -359,6 +359,16 @@ fn note_of(len: usize) -> Frame {
     Ok((json!({"jsonrpc": "2.0", "method": "approval.closed"}), len))
 }
 
+/// Every text of a request's params is wiped, wherever it stands: a wiped text is empty. What is
+/// no text stays as it is.
+#[test]
+fn the_texts_of_a_request_are_wiped() {
+    let mut v = json!({"a": "x", "b": [1, "y", {"c": "z", "d": true}], "e": null});
+    wipe(&mut v);
+    let want = json!({"a": "", "b": [1, "", {"c": "", "d": true}], "e": null});
+    assert_eq!(v, want);
+}
+
 /// A request `sallyd` would refuse as too large is not sent: up to `MAX_FRAME` bytes (its
 /// newline not counted, as `sallyd` counts) it goes, one byte more and nothing is written.
 #[test]
