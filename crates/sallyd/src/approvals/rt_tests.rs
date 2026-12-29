@@ -315,8 +315,10 @@ async fn rt_ag_02_c_a_cancel_during_preparation_keeps_the_call_from_ever_being_s
 
 /// RT-AG-02: a cancel that comes after its call has ended is not kept (a harness cannot grow the
 /// map), sent on the socket or given to the gate itself, and a later call on the same connection
-/// is shown and, approved, runs once. Control: in-test, first, the cancel of a live call is kept
-/// until that call ends.
+/// is shown and, approved, runs once. What holds on the socket is that a late cancel finds no call
+/// in flight, so it goes no further and leaves no `rpc.cancel`. Controls: in-test, first, the
+/// cancel of a live call is kept until that call ends; last, one sent on the socket for a call
+/// that is still in flight leaves its one entry.
 #[tokio::test]
 async fn a_cancel_for_a_call_that_has_ended_leaves_nothing_behind() {
     let f = fx(Duration::from_secs(300), 5);
@@ -327,8 +329,9 @@ async fn a_cancel_for_a_call_that_has_ended_leaves_nothing_behind() {
     assert_eq!(f.gate.kept(), (0, 0), "control: its end");
     let mut c = open(&f);
     let cancel = |id| json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": id}});
-    // Each call's reply is read before its cancel is sent, so that call has ended. It also keeps one
-    // call in flight at a time: one past the session's limit is refused before it takes a number.
+    // Each call's reply is read before its cancel is sent, so that call has ended. It also keeps
+    // one call in flight at a time: one past the session's limit is refused before it takes a
+    // number.
     for id in 1..=20 {
         c.send(&call(id, "nope", json!({}))).await;
         let r = c.recv().await;
@@ -350,7 +353,27 @@ async fn a_cancel_for_a_call_that_has_ended_leaves_nothing_behind() {
     let reply = c.recv().await;
     assert_eq!((&reply["id"], text(&reply)), (&json!(100), "ran"));
     // The twenty cancels are read by now, and none of them found its call in flight.
-    assert!(!f.sink.events().iter().any(|e| e == "rpc.cancel"));
+    let cancels = || {
+        f.sink
+            .events()
+            .iter()
+            .filter(|e| *e == "rpc.cancel")
+            .count()
+    };
+    assert_eq!(cancels(), 0, "a cancel of an ended call was passed on");
+    // Control: the same cancel for a call that is held in its preparation leaves one entry.
+    let prepared = f.exec.prepared.load(Ordering::SeqCst);
+    let held = json!({"cmd": ["touch", "/workspace/x"], "hold": true});
+    c.send(&call(101, "shell", held)).await;
+    until("preparing", || {
+        f.exec.prepared.load(Ordering::SeqCst) == prepared + 1
+    })
+    .await;
+    c.send(&cancel(101)).await;
+    until("withdraw kept", || f.gate.kept() == (1, 1)).await;
+    assert_eq!(cancels(), 1, "control: a live call's cancel on the socket");
+    f.exec.release.notify_one();
+    until("call ended", || f.gate.kept() == (0, 0)).await;
     assert_eq!(ran(&f).len(), 1);
     assert_eq!(f.shown.prompts.lock().unwrap().len(), 1);
 }
