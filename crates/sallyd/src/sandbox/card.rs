@@ -31,8 +31,8 @@
 //! | one of the five files: missing, a link, no regular file, another owner, writable by others, unreadable, too large, of another length when read than when judged | `gpu-driver` |
 //!
 //! A file that is written with the same length while it is read is not noticed: its hash is of what
-//! was read, and a later comparison finds the difference. So is what is mounted or put over a path
-//! afterwards, which the identities are for.
+//! was read, and a later comparison finds the difference. Nor is what is mounted or put over a path
+//! afterwards; the identities are for that.
 #![deny(clippy::indexing_slicing)]
 
 use std::ffi::CStr;
@@ -375,6 +375,7 @@ fn with_first(drivers: &Step) -> Result<Vec<Found>, CardError> {
 /// What the entry `name` of `drivers` lacks of [`DRIVER_FILES`]; `None` if it is no folder, or a
 /// link, or lacks the first. The kind comes from the open, not from the listing. An error is a
 /// folder that cannot be looked into: one that was listed and is gone, or is another mount, too.
+/// One that goes after its open lacks the first: it was emptied before, so it is not a second one.
 fn lacks(drivers: &OwnedFd, name: &CStr) -> rustix::io::Result<Option<Vec<&'static str>>> {
     if matches!(name.to_bytes(), b"." | b"..") {
         return Ok(None);

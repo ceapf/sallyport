@@ -385,8 +385,8 @@ all three. The list was measured and is a constant. `find_card` finds and checks
 - The driver's folder changes its name with every driver. None, or two, that hold the three names is
   `gpu-driver`, and so is a folder that cannot be looked into (it could be the second), the one that
   holds them if its name is not 1 to 128 letters, digits, `.`, `_` and `-`, and more than 16,384
-  entries in all. The refusal says to
-  restart WSL after a driver update and names what was found, eight folders at most.
+  entries in all. The refusal says to restart WSL after a driver update and names what was found,
+  eight folders at most.
 - Every folder from `/` down and every file is root's and not writable by group or others, each
   opened beneath the one before with no link followed. A file is a regular one of at most 256 MiB,
   opened on its folder's mount and hashed. On the `9p` mount the owner and mode are no defence:

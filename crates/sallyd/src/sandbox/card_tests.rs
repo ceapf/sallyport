@@ -20,7 +20,7 @@ fn place(name: &str) -> (Scratch, PathBuf) {
 }
 
 /// Root owns what it makes and reads what nobody may: the cases about that say nothing then.
-fn root() -> bool {
+fn is_root() -> bool {
     rustix::process::geteuid().is_root()
 }
 
@@ -385,7 +385,7 @@ fn a_folder_that_cannot_be_looked_into_is_refused() {
     let (_s, root) = place("closed");
     let (_, drivers) = host(&root);
     let closed = folder(&drivers, "closed", &[]);
-    if !self::root() {
+    if !is_root() {
         chmod(&closed, 0o000);
         let said = driver_said(driver_at(&root, &us()));
         chmod(&closed, 0o755);
@@ -435,6 +435,21 @@ fn a_folder_with_too_many_entries_is_refused_and_not_cut() {
     std::fs::write(root.join("more"), "").unwrap();
     let said = driver_said(with_first(&drivers));
     assert!(said.ends_with(": more than 16384 entries"), "{said}");
+}
+
+/// The kernel answers `ENOENT` when a removed folder is listed. That is an error, not the end of the
+/// list: a cut list would hide a second whole folder.
+#[test]
+fn a_listing_that_ends_in_an_error_is_refused_and_not_taken_as_whole() {
+    let (_s, root) = place("removed");
+    let drivers = walk(&folder(&root, "drivers", &[])).unwrap().last;
+    assert_eq!(with_first(&drivers), Ok(vec![]));
+    std::fs::remove_dir(root.join("drivers")).unwrap();
+    let said = driver_said(with_first(&drivers));
+    assert!(
+        said.ends_with("/drivers: No such file or directory (os error 2)"),
+        "{said}"
+    );
 }
 
 #[test]
@@ -492,7 +507,7 @@ fn a_file_is_regular_readable_and_nobody_else_s_to_write() {
     assert!(driver_said(take(&here, "f", &[])).ends_with("/f: not owned by root"));
     chmod(&root.join("f"), 0o464);
     assert!(said("f").ends_with("/f: writable by group or others"));
-    if !self::root() {
+    if !is_root() {
         chmod(&root.join("f"), 0o000);
         assert!(said("f").contains("/f: Permission denied"));
     }
