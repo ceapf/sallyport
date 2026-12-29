@@ -1421,6 +1421,43 @@ Built at the same commit a49db739 with `LLAMA_OPENSSL=OFF` and run (2026-12-23).
 - It does not stop every one: `--docker-repo` does not look at it, and only the missing TLS stops
   that request (2026-12-24). A launch never passes that option, and its container has no network.
 
+## CUDA 12.9 beside glibc 2.41 (for the graphics card's engine)
+
+Tried in the pinned compiler image, with no network (2026-12-29): Debian 13, GCC 14.2.0, glibc
+2.41 (2.41-12+deb13u6), NVIDIA's compiler 12.9.86.
+- No CUDA file that includes `math.h` compiles. glibc 2.41 declares `sinpi`, `sinpif`, `cospi` and
+  `cospif`, which are new in C23, and CUDA's own header declares the same four in a way that does
+  not go with them. CMake's first look at the compiler fails on it already.
+- glibc shows the four only while `__GLIBC_USE_IEC_60559_FUNCS_EXT_C23` is on, and sets that switch
+  in `bits/libc-header-start.h`, again for each of its headers. A header of the same name in front
+  of it (`images/engine-gpu/libc-header-start.h`), for CUDA files alone, reads glibc's and turns the
+  switch off; then they compile.
+- 12.9 takes GCC up to 14 as its host compiler (`crt/host_config.h`).
+
+## The graphics driver's files under WSL
+
+By listing only; no program of the card was run (2026-12-29, WSL2, kernel 6.18).
+- Under `/usr/lib/wsl/drivers` three folders hold `nvcubins.bin`; one of them alone also holds
+  `libcuda.so.1.1`, `libcuda_loader.so` and `libnvdxgdmal.so.1`. A single name does not tell the
+  folder in use.
+- Every file is root's, mode 555, a regular file. `libcuda.so.1.1` 33,415,464 bytes,
+  `libcuda_loader.so` 188,048, `nvcubins.bin` 74,028,816, `libnvdxgdmal.so.1` 67,656;
+  `/usr/lib/wsl/lib/libdxcore.so` 942,048, `/usr/lib/wsl/lib/libcuda.so.1` 188,048 (no link).
+- What they need (`readelf -d`): all five libraries need `libc.so.6`, `libdl.so.2` and
+  `libpthread.so.0`; `libcuda.so.1.1` also `libm.so.6` and `librt.so.1`; `libnvdxgdmal.so.1` also
+  `librt.so.1`; `libdxcore.so` also `libm.so.6`. No RPATH, no RUNPATH. No file needs a C++ library
+  by this table. What they load by themselves while running is not in it.
+- `/usr/lib/wsl/drivers` is a 9p mount, `ro,nosuid,nodev`. `/usr/lib/wsl/lib` is an overlay,
+  `rw,nosuid,nodev`, with an upper folder of its own.
+- `/dev/dxg` is a character device, 10:258, root's, mode 666.
+- What answers a call to `/dev/dxg`, by reading the public source of the kernel
+  (microsoft/WSL2-Linux-Kernel, the tag of the kernel in use, `include/uapi/misc/d3dkmthk.h` and
+  `drivers/hv/dxgkrnl/`): the kernel's own driver reads the call and what its pointers name, then
+  passes requests to Windows. It knows 67 calls, all of type 0x47. Two of them (0x14, 0x3e) list and
+  open every adapter of the computer. Several carry a block of the graphics maker's own data, which
+  the kernel passes on. So the number of a call says neither which adapter it is for nor what it
+  carries.
+
 ## Hugging Face Hub API shapes (for the HF client)
 
 Read 2026-11-18 from the `huggingface_hub` Python client's source (client code only; nothing

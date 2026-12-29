@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
 # images/build.sh [all|fetch|build|gpu|gpu-build|install]: the image build behind `make images`
-# (all), `make images-gpu` (gpu) and `make images-install` (install). Run as a script, or sourced for its functions (the tests); every
-# seam is a function argument that main wires once, never a variable read from the environment
-# (env_state_dir, which main calls, is its one read of XDG_DATA_HOME and HOME). The tools the
-# script runs itself (sha256sum, tar, stat, cp, mv, the context check's find, ...) are found on
-# the invoking shell's PATH, as make finds cargo, and the record names sha256sum and tar by the
-# path this shell found; the walk's find and getcap and the sha256sum that reads the finished image
-# (inside `podman unshare`, under the helper's environment) and the base check's python3 (under
-# `env -i`) are absolute paths, since no shell PATH reaches them. The other tools of a script
-# inside `podman unshare` (stat, cp, mv, ...) are found on the helper's own PATH.
+# (all), `make images-gpu` (gpu) and `make images-install` (install). Run as a script, or sourced
+# for its functions (the tests); every seam is a function argument that main wires once, never a
+# variable read from the environment (env_state_dir, which main calls, is its one read of
+# XDG_DATA_HOME and HOME). The tools the script runs itself (sha256sum, tar, stat, cp, mv, the
+# context check's find, ...) are found on the invoking shell's PATH, as make finds cargo, and the
+# record names sha256sum and tar by the path this shell found; the walk's find and getcap and the
+# sha256sum that reads the finished image (inside `podman unshare`, under the helper's environment)
+# and the base check's python3 (under `env -i`) are absolute paths, since no shell PATH reaches
+# them. The other tools of a script inside `podman unshare` (stat, cp, mv, ...) are found on the
+# helper's own PATH.
 #
 # Every podman call runs through the build helper (crates/sallyd/examples/build_podman.rs):
 # sallyd's own hermetic podman setup, in a state directory of this checkout (never sallyd's),
@@ -59,20 +60,31 @@
 #          lock's lines, and each host tool by the path that ran and its version. A developer
 #          machine's record holds host paths (its home, its user name): never publish one
 #          unredacted. A CI runner's holds the runner's paths only.
+# gpu      fetch and build, and the engine image for the graphics card besides (images/card.sh);
+#          gpu-build is the same without the fetch. Refused at once where the disk has too little
+#          room. The card's own inputs are those of images/pins-gpu, compared with images/pins
+#          first. After the processor's engine the card's is compiled, into
+#          target/images/engine-gpu/ with a record of its own, and its tables are compared with the
+#          same snapshots. The card's image is built last, and its checks differ: the loader and
+#          the C libraries are compared by their bytes as the engine is, what each of those files
+#          would load is on the list images/inference-gpu/libs, a second variable names the folder
+#          of the driver, and a third label says what the image is for. One images.lock at the end
+#          names all the images; a failure anywhere leaves none.
 # install  Copies a checked images.lock into sallyd's state directory (separate from build). A
 #          lock that names the inference image without the engine's commit, or the commit alone,
-#          is refused.
+#          or the card's image without those two, is refused.
 #
 # Output: target/images/. Nothing is deleted there; fetch and the install unlink only their own
 # temporary file, and podman_tools removes the fresh HOME it made for one call (outside this
 # folder). A fetch or a build that starts first moves an earlier images.lock to
-# images.lock.previous and the records images.fetched and engine/record to their .previous names
-# (retire_lock: renames, never a delete), so a fetch or build that fails leaves no images.lock
-# for the install to copy and no record. A run stopped before either starts (a failed shim or
-# helper build in `make images`, no build helper) moves nothing: the earlier lock stays. Each
-# context goes into a directory named by its key and is reused only when identical; a differing
-# one is refused by name. The key covers the context's inputs (bytes and modes), the pins,
-# images/contract and build_context's own text, so a changed build flag never reuses an older tag.
+# images.lock.previous and the records images.fetched and engine/record (for the card's image
+# engine-gpu/record too) to their .previous names (retire_lock: renames, never a delete), so a
+# fetch or build that fails leaves no images.lock for the install to copy and no record. A run
+# stopped before either starts (a failed shim or helper build in `make images`, no build helper)
+# moves nothing: the earlier lock stays. Each context goes into a directory named by its key and is
+# reused only when identical; a differing one is refused by name. The key covers the context's
+# inputs (bytes and modes), the pins, images/contract and build_context's own text, so a changed
+# build flag never reuses an older tag.
 # It does not cover the helper's generated containers.conf, its environment allowlist, podman or
 # the runtime: a tag of the same key is reused whatever those were when it was built, and the record's tool
 # lines name this run's tools even for a reused tag (#437). Contexts and the helper's state
