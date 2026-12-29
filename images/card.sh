@@ -16,8 +16,9 @@ CARD_LIBS=(ld-linux-x86-64.so.2 libc.so.6 libm.so.6 libdl.so.2 libpthread.so.0 l
 # What the engine's help writes to stderr where there is no driver: compared with the committed
 # file images/engine-gpu/help-stderr, never passed over.
 CARD_NOTES=help-stderr
-# The most bytes one output of the card's compile image may hold.
-CARD_FILE_MAX_BYTES=536870912
+# The most bytes one output of the card's compile image may hold: the engine's 824,783,664, most of
+# them NVIDIA's matrix library, and a tenth more.
+CARD_FILE_MAX_BYTES=907262030
 # The label that the card's image carries besides the contract's and the engine's commit, and its
 # value: a LABEL line of images/inference-gpu/Containerfile. The processor's image must not have it.
 CARD_LABEL=sallyport.engine-kind
