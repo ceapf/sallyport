@@ -1,0 +1,28 @@
+# Every network input of the graphics card's engine image (images/build.sh gpu, `make images-gpu`),
+# in the form of images/pins and read by that command alone: `make images` neither fetches nor
+# reads any of it. images/card.sh refuses the two files when a name that stands in both differs in
+# its reference, address, hash or size.
+
+# The same as in images/pins, which says what vouches for them.
+base compiler docker.io/library/buildpack-deps@sha256:9ee2912b56201d736f585ef31f2ded84cd003b072c500d771d754d02c7f66dcc
+file engine-source https://codeload.github.com/ggml-org/llama.cpp/tar.gz/a49db739fba21964e5a05c4d8c35e352b293242e a1a495b5c1b963bbfb95d6ed83eac9fc37c41d4a2e49d63f9e7bcd9a522d9a61 39192834 engine-gpu
+file cmake https://cmake.org/files/v3.31/cmake-3.31.10-linux-x86_64.tar.gz 3cb3dd247b6a1de2d0f4b20c6fd4326c9024e894cebc9dc8699758887e566ca7 55010952 engine-gpu
+
+# NVIDIA's CUDA 12.9: what the engine needs of it to be compiled, 1,027,951,948 bytes in four
+# archives. No driver and no container toolkit is among them.
+# What vouches for them: NVIDIA's own list alone (redistrib_12.9.2.json, read on 29 Dec 2026).
+# nixpkgs has kept a copy of that list since 17 Sep 2026 (commit 719d0d9f76cb), read on 29 Dec 2026:
+# the same four hashes, so the list has not changed since. It is a copy, not a second author.
+# The licence of each (the file LICENSE in it) lets a user install and use the kit for systems with
+# NVIDIA's cards. The image is built by each user for themselves and is not passed on.
+#
+# The compiler and its headers, 12.9.86. For the build alone: no file of it is in the image.
+file cuda-nvcc https://developer.download.nvidia.com/compute/cuda/redist/cuda_nvcc/linux-x86_64/cuda_nvcc-linux-x86_64-12.9.86-archive.tar.xz 7a1a5b652e5ef85c82b721d10672fc9a2dbaab44e9bd3c65a69517bf53998c35 81100244 engine-gpu
+# The runtime and its headers, 12.9.79. Its static library goes inside the engine. Its stand-in for
+# the driver's library is linked against, and is not in the image.
+file cuda-cudart https://developer.download.nvidia.com/compute/cuda/redist/cuda_cudart/linux-x86_64/cuda_cudart-linux-x86_64-12.9.79-archive.tar.xz 1f6ad42d4f530b24bfa35894ccf6b7209d2354f59101fd62ec4a6192a184ce99 1514676 engine-gpu
+# Headers that the engine's source includes (cub), 12.9.27.
+file cuda-cccl https://developer.download.nvidia.com/compute/cuda/redist/cuda_cccl/linux-x86_64/cuda_cccl-linux-x86_64-12.9.27-archive.tar.xz 8b1a5095669e94f2f9afd7715533314d418179e9452be61e2fde4c82a3e542aa 997888 engine-gpu
+# The matrix library and its headers, 12.9.2 (its address has the whole number). What the linker
+# takes of its two static libraries goes inside the engine.
+file cuda-cublas https://developer.download.nvidia.com/compute/cuda/redist/libcublas/linux-x86_64/libcublas-linux-x86_64-12.9.2.10-archive.tar.xz c80a724aafa1ee49110b0d3385316ea54d418b03e796e91e8f0b47d52f8022fd 944339140 engine-gpu

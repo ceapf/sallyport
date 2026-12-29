@@ -251,8 +251,8 @@ while read -r name _ file; do
 done <<<"$sources"
 [ "$n" -ge 6 ] || bad "the build names $n files of the checkout, want 6 or more: $sources"
 # A path of the list that matches nothing is silent in git, so a file that was renamed shows here.
-for file in images/pins images/bases images/env images/contract images/build.sh images/engine.sh \
-  images/engine/flags images/card.sh images/engine-gpu/compile.sh images/inference-gpu/env \
+for file in images/pins images/pins-gpu images/bases images/env images/contract images/build.sh \
+  images/engine.sh images/engine/flags images/card.sh images/engine-gpu/compile.sh images/inference-gpu/env \
   Cargo.toml rust-toolchain.toml crates/sally-shim/Cargo.toml \
   crates/sallyd/examples/build_podman.rs crates/sallyd/src/daemon/helper.rs \
   crates/sallyd/src/sandbox/hermetic.rs; do

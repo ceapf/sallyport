@@ -87,6 +87,7 @@ test-scripts:
 	bash tests/scripts/image_build_test.sh
 	bash tests/scripts/image_engine_test.sh
 	bash tests/scripts/image_inference_test.sh
+	bash tests/scripts/image_card_pins_test.sh
 	bash tests/scripts/image_card_fetch_test.sh
 	bash tests/scripts/image_card_engine_test.sh
 	bash tests/scripts/image_card_image_test.sh
