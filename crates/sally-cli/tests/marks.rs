@@ -10,6 +10,7 @@ use std::process::Stdio;
 
 use common::terminal::{Home, OnTerminal, QUESTION};
 use common::{Fake, result, stderr, stdout};
+use sally_cli::approve::{Size, layout};
 use serde_json::{Value, json};
 
 const MANIFEST: &str = "apiVersion: sallyport/v1\nkind: Manifest\nname: t\nmodel:\n  ref: any\n";
@@ -318,6 +319,42 @@ fn rt_cli_01_a_third_partys_words_in_sallys_lines_are_marked_on_a_terminal() {
             );
         }
     }
+}
+
+/// A waiting prompt stands on a terminal of 40 columns as the approver lays it out for one: no row
+/// of the action or of the note is one that the terminal breaks, and none starts as a line of
+/// `sally`'s. Control, in-test: laid out for no terminal, the same prompt has rows that it breaks,
+/// and they start so.
+#[test]
+fn a_waiting_prompt_is_laid_out_for_the_terminal_it_is_printed_on() {
+    let before = "  | ".len();
+    let prompt = json!({"id": "p1", "session": "s-1", "call": 3, "digest": "d",
+                        "truncated": false, "action": pushed(before, FORGED),
+                        "note": pushed(before, FORGED)});
+    let laid_out = |size| layout(&serde_json::from_value(prompt.clone()).unwrap(), size).shown;
+    let forged = |text: &str| {
+        let rows = rows_of_forty(text);
+        rows.iter().filter(|r| r.starts_with("sally: ")).count()
+    };
+    assert_eq!(forged(&laid_out(None)), 2, "control");
+
+    let h = Home::new("marks-l");
+    let waiting = prompt.clone();
+    let f = Fake::new("marks-l", move |req| {
+        let all = json!({"prompts": [waiting], "complete": true, "total": 1});
+        result(req, all)
+    });
+    let t = OnTerminal::spawn_on_both(&f, &h, &["approvals".to_owned()], "", 40);
+    let (code, _, screen) = t.end_seen();
+    assert_eq!(code, Some(0), "{screen:?}");
+    let size = Size {
+        columns: 40,
+        rows: 24,
+    };
+    assert_eq!(screen.replace("\r\n", "\n"), laid_out(Some(size)));
+    let mut theirs = screen.lines().filter(|l| l.starts_with("  | "));
+    assert!(theirs.all(|l| l.len() < 40), "{screen:?}");
+    assert_eq!(forged(&screen), 0, "{screen:?}");
 }
 
 /// Off a terminal a refusal and a path are what they were, for a script that reads them.
