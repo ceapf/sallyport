@@ -91,6 +91,8 @@ test-scripts:
 	bash tests/scripts/image_card_engine_test.sh
 	bash tests/scripts/image_card_image_test.sh
 	bash tests/scripts/image_card_command_test.sh
+	bash tests/scripts/image_card_options_test.sh
+	bash tests/scripts/image_card_keys_test.sh
 	bash tests/scripts/image_job_rows_test.sh
 	bash tests/scripts/suite_names_test.sh
 
