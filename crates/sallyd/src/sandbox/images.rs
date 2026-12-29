@@ -313,7 +313,7 @@ mod tests {
     }
 
     /// The label is checked for an image taken as the bundled one, without a lock too, and for
-    /// one with any digest that the lock names in one of its three entries, whatever name and
+    /// one with any digest that the lock names in one of its four entries, whatever name and
     /// digest it was asked for by. Another digest under the lock's own name is not the lock's
     /// image.
     #[test]
@@ -328,6 +328,7 @@ mod tests {
             workspace: Some(of("localhost/sallyport-workspace", 'a')),
             harness: Some(of("localhost/sallyport-harness", 'b')),
             inference: Some(of("localhost/sallyport-inference", 'c')),
+            inference_gpu: Some(of("localhost/sallyport-inference-gpu", 'f')),
             engine_commit: None,
         };
         let none = Bundled::default();
@@ -340,7 +341,7 @@ mod tests {
             let (_, digest) = chosen.image().as_str().split_once('@').unwrap();
             chosen.found(digest, &serde_json::to_string(&refs).unwrap(), lock)
         };
-        for digit in ['a', 'b', 'c'] {
+        for digit in ['a', 'b', 'c', 'f'] {
             let own = digit.to_string();
             let elsewhere = Chosen::named(of("ghcr.io/x/tools", digit));
             assert_eq!(found(&elsewhere, &own, &lock), Some(true), "{digit}");

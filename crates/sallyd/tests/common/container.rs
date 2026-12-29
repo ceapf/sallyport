@@ -790,6 +790,7 @@ impl Knobs {
             workspace: None,
             harness: None,
             inference: None,
+            inference_gpu: None,
             engine_commit: None,
         },
         core_pattern: None,

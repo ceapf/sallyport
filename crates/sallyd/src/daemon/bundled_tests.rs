@@ -35,10 +35,34 @@ fn a_full_lock_names_every_default_and_the_engine_commit() {
             workspace: Some(ImageRef::parse(&img("workspace", 'a')).unwrap()),
             harness: Some(ImageRef::parse(&img("harness", 'b')).unwrap()),
             inference: Some(ImageRef::parse(&img("inference", 'c')).unwrap()),
+            inference_gpu: None,
             engine_commit: Some(EngineCommit(hex('d', 40))),
         }
     );
     assert_eq!(b.engine_commit.unwrap().as_str(), hex('d', 40));
+}
+
+/// The image for the graphics card has a line of its own, wherever it stands. The lock names its
+/// digest like the others', and it is no default of any role: the engine a launch gets is still
+/// the processor's, and without that one there is none.
+#[test]
+fn the_card_s_image_is_named_and_is_no_role_s_default() {
+    let card = format!("inference-gpu={}\n", img("inference-gpu", 'e'));
+    let digest = format!("sha256:{}", hex('e', 64));
+    let plain = parse_lock(full().as_bytes()).unwrap();
+    assert!(!plain.names(&digest));
+    for text in [full() + &card, card.clone() + &full()] {
+        let b = parse_lock(text.as_bytes()).unwrap();
+        assert!(b.names(&digest));
+        assert_eq!(b.engine(), plain.engine());
+        assert_eq!(
+            (&b.workspace, &b.harness),
+            (&plain.workspace, &plain.harness)
+        );
+    }
+    let alone = parse_lock(card.as_bytes()).unwrap();
+    assert!(alone.names(&digest));
+    assert_eq!(alone.engine(), None);
 }
 
 /// The inference image and its engine's commit are handed out together, as one lock names them:
@@ -125,11 +149,12 @@ fn the_text_s_shape_is_strict() {
 /// Each key once: a second line of any key refuses, naming the key and its line.
 #[test]
 fn every_key_is_given_at_most_once() {
-    for line in full().lines() {
-        let text = format!("{}{line}\n", full());
+    let whole = format!("{}inference-gpu={}\n", full(), img("inference-gpu", 'e'));
+    for line in whole.lines() {
+        let text = format!("{whole}{line}\n");
         let key = line.split_once('=').unwrap().0;
         match parse_lock(text.as_bytes()) {
-            Err(LockError::Twice(5, k)) => assert_eq!(k, key),
+            Err(LockError::Twice(6, k)) => assert_eq!(k, key),
             other => panic!("{key}: {other:?}"),
         }
     }
@@ -139,12 +164,12 @@ fn every_key_is_given_at_most_once() {
 /// else is a bad file, never another image.
 #[test]
 fn an_image_entry_is_exactly_its_role_s_local_reference() {
-    for key in ["workspace", "harness", "inference"] {
-        let other = if key == "harness" {
-            "workspace"
-        } else {
-            "harness"
-        };
+    for (key, other) in [
+        ("workspace", "harness"),
+        ("harness", "workspace"),
+        ("inference", "inference-gpu"),
+        ("inference-gpu", "inference"),
+    ] {
         let digest = hex('a', 64);
         for value in [
             img(other, 'a'),
