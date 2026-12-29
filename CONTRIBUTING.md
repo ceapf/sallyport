@@ -102,21 +102,22 @@ mutant that only they would catch is reported as missed. A new file that fits th
   `sandbox/oci/{mod,config,facts,intent,linux,mounts,process,seccomp}.rs`,
   `daemon/{mod,crash,startup,stale,install,bundled,library,unaudited}.rs`,
   `oplog.rs`, `hf/{mod,error,conn,wire,hub}.rs` (tests hermetic: a mock Hub behind the dialer seam),
-  `session/{cause,lookup,types,exit,secrets,accepted,rounds,byte_rate,taking,output,channel,run}.rs`,
+  `recording/{mod,chat,file}.rs`,
+  `session/{alone,cause,lookup,types,exit,secrets,accepted,rounds,byte_rate,taking,output,channel,run}.rs`,
   `egress/{addr,authority,head,policy,server,hostaddrs,tunnel,net,ca,roots,rewrite,intercept,
   intercept_parts,intercept_tls,intercept_report,meter,inject,redact,local,hello,splice,pair,
   carry,thread,line,shed,response_head}.rs` (net.rs tests stay hermetic: nothing leaves the machine),
   `rpc/{agent,chat,control,control_chat,control_methods,control_create,control_engine,control_line,
-  control_wire,control_models,control_pull,control_run,drive,attach,line,frame,json,listen,mcp,
+  control_wire,control_models,control_pull,control_recording,control_run,drive,attach,line,frame,json,listen,mcp,
   message,rate,record}.rs`,
-  `llm/{body,chat,engine,engine_events,engine_reply,engine_wire,head,host,io,reply,request,
+  `llm/{body,chat,engine,engine_events,engine_recorded,engine_reply,engine_wire,head,host,io,reply,request,
   schema,scripted,server}.rs`, `approvals/{action,glob,handler,hub,policy,queue,render}.rs`,
   `approvals/queue/{decide,fields,types}.rs`,
   `tools/{args,path,tag,fs,shell,procs,mod,dac,ops,fetch,fetch_url,fetch_client,pipe}.rs`; sally-shim
   `args.rs`, `end.rs`, `entry.rs`, `output.rs`, `relay.rs`; sally-cli `clean.rs`, `client.rs`, `commands.rs`, `approve.rs`,
   `secrets.rs`, `local.rs`, `doctor.rs`, `usage.rs`, `drive.rs`, `run.rs`, `consent.rs`, `models.rs`,
   `chat.rs`, `marked.rs`, `streams.rs`, `pick.rs`, `agent.rs`, `drill.rs`,
-  `drill/{acts,folder,judge}.rs`, `recording.rs`, `recording/{keys,program}.rs` (clap definitions
+  `drill/{acts,folder,judge}.rs`, `recording.rs`, `recording/{keys,program,session}.rs` (clap definitions
   and `main.rs` are out); sally-keys `keys.rs`, `lib.rs`, `wire.rs`.
 
 A local mutation run (through the `make mutants*` targets, never bare `cargo mutants`) holds

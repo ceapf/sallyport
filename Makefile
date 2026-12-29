@@ -236,8 +236,9 @@ MUTANTS_WIDE_SALLYD := $(addprefix crates/sallyd/src/sandbox/,argv.rs audit_log.
                        $(addprefix crates/sallyd/src/daemon/,mod.rs crash.rs startup.rs stale.rs install.rs bundled.rs \
                          library.rs unaudited.rs) \
                        crates/sallyd/src/oplog.rs \
+                       $(addprefix crates/sallyd/src/recording/,mod.rs chat.rs file.rs) \
                        $(addprefix crates/sallyd/src/hf/,mod.rs error.rs conn.rs wire.rs hub.rs) \
-                       $(addprefix crates/sallyd/src/session/,cause.rs lookup.rs types.rs exit.rs secrets.rs accepted.rs \
+                       $(addprefix crates/sallyd/src/session/,alone.rs cause.rs lookup.rs types.rs exit.rs secrets.rs accepted.rs \
                        rounds.rs byte_rate.rs taking.rs output.rs channel.rs run.rs) \
                        $(addprefix crates/sallyd/src/egress/,addr.rs authority.rs head.rs policy.rs server.rs \
                        hostaddrs.rs tunnel.rs net.rs ca.rs roots.rs rewrite.rs intercept.rs \
@@ -247,8 +248,8 @@ MUTANTS_WIDE_SALLYD := $(addprefix crates/sallyd/src/sandbox/,argv.rs audit_log.
                        json.rs listen.rs mcp.rs message.rs rate.rs record.rs drive.rs attach.rs \
                        line.rs control_line.rs control_wire.rs control_models.rs \
                        control_pull.rs control_create.rs control_engine.rs chat.rs control_chat.rs \
-                       control_run.rs) \
-                       $(addprefix crates/sallyd/src/llm/,body.rs chat.rs engine.rs engine_events.rs engine_reply.rs \
+                       control_recording.rs control_run.rs) \
+                       $(addprefix crates/sallyd/src/llm/,body.rs chat.rs engine.rs engine_events.rs engine_recorded.rs engine_reply.rs \
                        engine_wire.rs head.rs host.rs io.rs reply.rs request.rs schema.rs scripted.rs server.rs) \
                        $(addprefix crates/sallyd/src/approvals/,action.rs glob.rs handler.rs hub.rs \
                        policy.rs queue.rs queue/decide.rs queue/fields.rs queue/types.rs render.rs) \
@@ -261,7 +262,7 @@ MUTANTS_WIDE_SHIM := $(addprefix crates/sally-shim/src/,args.rs end.rs entry.rs 
 MUTANTS_WIDE_CLI := $(addprefix crates/sally-cli/src/,clean.rs client.rs commands.rs approve.rs \
                     secrets.rs local.rs doctor.rs usage.rs drive.rs run.rs consent.rs models.rs chat.rs marked.rs \
                     streams.rs pick.rs agent.rs drill.rs drill/acts.rs drill/folder.rs drill/judge.rs \
-                    recording.rs recording/keys.rs recording/program.rs)
+                    recording.rs recording/keys.rs recording/program.rs recording/session.rs)
 # The program that makes and opens the keys for recordings; its main.rs is out. tests/setup.rs, which
 # also runs it behind `sally`, is left out: what it adds is the two together.
 MUTANTS_WIDE_KEYS := $(addprefix crates/sally-keys/src/,keys.rs lib.rs wire.rs)
