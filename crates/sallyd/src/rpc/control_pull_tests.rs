@@ -1,6 +1,9 @@
 //! `models.pull` against a mock Hub: `model.pull` before the first lookup, `model.import` before
 //! the row, one `model.refuse` for every other end, one pull at a time, and the pull's end with
 //! its connection or with `sallyd`.
+//!
+//! Over the 800-line guideline on purpose: every end of a pull is looked at with the same mock Hubs
+//! and the same few looks at the library, kept in one place.
 
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering::SeqCst;
@@ -155,14 +158,49 @@ async fn a_pull_is_its_entry_before_the_hub_and_the_row() {
     assert!(hub.seen().iter().all(|s| s.auth.is_none()));
 }
 
+/// A pull that fails after its `model.import` is written, before the row, is a `model.refuse`
+/// naming the digest that entry names: here the blob directory takes no new file. No row and no
+/// blob are left. Control: the same pull is stored once the directory takes it.
+#[tokio::test]
+async fn rt_mdl_13_a_pull_that_fails_past_its_entry_is_refused_naming_its_digest() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let bytes = gguf("pull-late");
+    let hex = json!(sha(&bytes).as_hex());
+    let hub = serving(vec![("m.gguf", bytes)]);
+    let f = on("pull-late", &hub);
+    let root = rustix::process::geteuid().is_root();
+    assert!(!root, "the mode of a folder stops anyone but root");
+    let dir = f.scratch.0.join("state/library/blobs/sha256");
+    let mode = |m| std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(m)).unwrap();
+    mode(0o500);
+    let mut w = f.connect_storing();
+    let r = w.call("models.pull", ask("m.gguf")).await;
+    mode(0o700);
+    assert_eq!(reason(&r), "io_error", "{r}");
+    let events = ["rpc.request", "model.pull", "model.import", "model.refuse"];
+    assert_eq!(f.events(), events);
+    assert_eq!(f.sink.last("model.import")["digest"], hex);
+    let refuse = f.sink.last("model.refuse");
+    assert_eq!(refuse["digest"], hex);
+    assert_eq!(refuse["reason"], json!("io_error"));
+    assert!(blobs(&f).is_empty());
+    assert_eq!(listed(&f), 0);
+    assert!(names(&f, "downloads").is_empty());
+    let r = w.call("models.pull", ask("m.gguf")).await;
+    assert_eq!(r["result"]["digest"], hex, "control: {r}");
+}
+
 /// Without its `model.pull` a pull looks nothing up; without its `model.import` it stores
 /// nothing and keeps the partial. Either way: no reply, the connection closes, and no
-/// `model.refuse` (a failed entry is not a refusal).
+/// `model.refuse` (a failed entry is not a refusal). Control: the same pull with both entries
+/// written asks the Hub and is stored.
 #[tokio::test]
-async fn a_pull_whose_entry_fails_goes_no_further() {
+async fn rt_mdl_13_a_pull_whose_entry_fails_goes_no_further() {
     // The request's entry is the first append.
     for (failing, before) in [(2, 0), (3, 1)] {
-        let hub = serving(vec![("m.gguf", gguf("entry"))]);
+        let bytes = gguf("entry");
+        let hex = json!(sha(&bytes).as_hex());
+        let hub = serving(vec![("m.gguf", bytes)]);
         let f = on(&format!("pull-entry-{failing}"), &hub);
         f.sink.fail_at.store(failing, SeqCst);
         let mut w = f.connect_storing();
@@ -173,6 +211,9 @@ async fn a_pull_whose_entry_fails_goes_no_further() {
         assert!(blobs(&f).is_empty(), "{failing}");
         assert_eq!(listed(&f), 0, "{failing}");
         assert_eq!(names(&f, "downloads").len(), before, "{failing}");
+        let r = f.connect_storing().call("models.pull", ask("m.gguf")).await;
+        assert_eq!(r["result"]["digest"], hex, "control, {failing}: {r}");
+        assert_eq!((blobs(&f).len(), listed(&f)), (1, 1), "{failing}");
     }
 }
 

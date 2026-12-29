@@ -274,8 +274,7 @@ impl Library {
     /// Once every check has passed: [`LibraryError::NotRecorded`] when `gate` refuses, and for
     /// anything else [`LibraryError::NotStored`], which names the digest and holds the reason: a
     /// blob already stored under it that fails its checks ([`LibraryError::BlobMismatch`]), or an
-    /// I/O or index error. [`Library::promote`] answers those reasons as they are: its caller
-    /// knows the digest.
+    /// I/O or index error. [`Library::promote`] names the digest in the same way.
     ///
     /// A refusal leaves no blob, no row and no quarantine directory.
     ///
@@ -317,10 +316,11 @@ impl Library {
     /// when their blob is in place).
     ///
     /// # Errors
-    /// [`LibraryError::BlobChanged`] when the partial's name no longer names the verified file
-    /// (the name is left as found); [`LibraryError::NotRecorded`] when `gate` refuses (the
-    /// partial is kept as it was, for the next pull to verify again); otherwise the partial is
-    /// deleted and the error is [`LibraryError::BlobMismatch`] for a blob already stored under
+    /// [`LibraryError::NotRecorded`] when `gate` refuses (the partial is kept as it was, for the
+    /// next pull to verify again), and for anything else [`LibraryError::NotStored`], which names
+    /// the digest and holds the reason: [`LibraryError::BlobChanged`] when the partial's name no
+    /// longer names the verified file (the name is left as found); otherwise the partial is
+    /// deleted, and the reason is [`LibraryError::BlobMismatch`] for a blob already stored under
     /// the digest that fails its checks, or an I/O or index error. No refusal writes a row, and
     /// a blob the tail created is removed again; that removal is best effort, and a blob it
     /// leaves has no row, so nothing lists or resolves it.

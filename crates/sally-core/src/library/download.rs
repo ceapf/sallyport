@@ -42,7 +42,9 @@
 //! [`Library::promote`] is then only the tail shared with import: read-only, synced, linked
 //! under the digest, the row; then the partial's name is removed (the blob keeps the file). A
 //! tail refusal deletes the partial, except [`LibraryError::BlobChanged`] (the name no longer
-//! names the verified file), which leaves the name as found.
+//! names the verified file), which leaves the name as found, and [`LibraryError::NotRecorded`],
+//! which keeps the partial. Every refusal of the tail names the digest: `NotRecorded` itself, any
+//! other as the reason in a [`LibraryError::NotStored`].
 //!
 //! The file name the publisher lists passes the same allowlist and name check as an import
 //! before anything is created.
@@ -366,17 +368,25 @@ pub(super) fn promote(
             let _ = rustix::fs::unlinkat(&d.dir, d.name.as_str(), AtFlags::empty());
             Ok(entry)
         }
-        // The name is another file now: it is left as found. (If the new blob vanished instead,
-        // the name can still be this file, made 0444 by the tail: a later begin refuses it as
-        // not private until it is removed.)
-        // The start sweep removes such a 0444 partial too (any free partial).
-        Err(LibraryError::BlobChanged) => Err(LibraryError::BlobChanged),
         // Nothing was wrong with the bytes, only the entry could not be recorded: the partial is
         // kept as it was (the gate is asked before the tail makes it read-only), and the next
         // pull resumes it at its full length and verifies it again.
         Err(e @ LibraryError::NotRecorded(_)) => Err(e),
-        // TODO(#504): a refusal for a bad blob in place deletes good bytes too.
-        Err(e) => Err(v.download.refuse(e)),
+        // The digest goes with every other reason, as for an import: the change may have its entry
+        // already, and the refusal after it names the same model.
+        Err(e) => {
+            let digest = v.download.expected.clone();
+            let e = match e {
+                // The name is another file now: it is left as found. (If the new blob vanished
+                // instead, the name can still be this file, made 0444 by the tail: a later begin
+                // refuses it as not private until it is removed.)
+                // The start sweep removes such a 0444 partial too (any free partial).
+                LibraryError::BlobChanged => e,
+                // TODO(#504): a refusal for a bad blob in place deletes good bytes too.
+                e => v.download.refuse(e),
+            };
+            Err(LibraryError::NotStored(digest, Box::new(e)))
+        }
     }
 }
 
