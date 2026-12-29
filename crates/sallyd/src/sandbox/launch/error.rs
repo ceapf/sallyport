@@ -254,6 +254,7 @@ impl LaunchError {
             Self::Scan(_) | Self::Claims(_) => "mount-changed",
             Self::Overlap(ReserveError::FdBudget(_)) => "fd-budget",
             Self::Overlap(ReserveError::SessionLimit(_)) => "session-limit",
+            Self::Overlap(ReserveError::StuckThreads(_)) => "stuck-threads",
             Self::Overlap(_) => "overlap",
             Self::Dirs(_) => "session-dir",
             Self::Argv(_) => "argv",

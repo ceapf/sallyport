@@ -1,18 +1,21 @@
 //! The real network side of the egress proxy: the system resolver, the TCP dialer, the host's own
-//! addresses from `/proc`, the session's `net.sock` listener and its accept loop, and the starter
-//! the launcher holds. The decisions live in `server.rs`; this file only performs
-//! them, so its tests are the `rt_net_*` rows plus the unit tests below.
+//! addresses from `/proc`, the binding of the session's `net.sock` and its accept loop, and the
+//! starter the launcher holds. The decisions on a connection live in `server.rs`; this file
+//! performs them, and says who becomes one: the slot, the admission rate (`shed.rs`), the peer's
+//! uid and the latch, in this order. It never holds a client's stream: the session's own thread does
+//! (`thread.rs`). Its tests are the `rt_net_*` rows plus the unit tests below.
 
 use std::io::{self, Read};
 use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixListener as StdListener;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use rustix::fs::{Mode, OFlags};
 use sally_core::manifest::{AuditLevel, BuiltinTool, ValidatedManifest};
-use tokio::net::{TcpStream, UnixListener, UnixStream};
+use tokio::net::{TcpStream, UnixListener};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
@@ -25,10 +28,12 @@ use super::local::{ClientTls, Connector, LOCAL_QUEUE, Local, ORIGIN, Opened, Rea
 use super::policy::Policy;
 use super::roots::{BundleFiles, Roots, RootsError};
 use super::server::{Dialer, HostAddrs, Interception, Limits, Parts, Proxy, Resolver, until_true};
+use super::shed::{Shedding, write_shed};
+use super::thread::{self, Caller, Door, Kept};
 use crate::daemon::crash::{CrashReporter, Owned};
-use crate::rpc::rate::Rate;
-use crate::sandbox::AuditSink;
+use crate::oplog::Oplog;
 use crate::sandbox::audit_place::Place;
+use crate::sandbox::{AuditSink, Sessions};
 
 /// File name of the egress socket in the workspace socket directory (ARCHITECTURE §3.1).
 pub const NET_SOCK: &str = "net.sock";
@@ -44,6 +49,9 @@ pub const STOP_GRACE: Duration = Duration::from_secs(5);
 /// How long the stop waits, after [`STOP_GRACE`] or the connections' own end, for the entries that
 /// were asked for by then: they wait for their turn at the audit log (`sandbox::audit_place`).
 pub const ENTRY_GRACE: Duration = Duration::from_secs(5);
+/// How long the stop waits for the thread that has the clients (`thread.rs`), beside the wait of
+/// [`ENTRY_GRACE`]: so it adds nothing to the time a stop may take.
+pub const THREAD_GRACE: Duration = Duration::from_secs(1);
 
 /// `getaddrinfo` calls in flight at once, across every session. One session may
 /// hold at most a quarter of them (`session::lookup::SESSION_LOOKUPS`, through
@@ -206,14 +214,23 @@ fn read_bounded(path: &Path, table: Table) -> Result<String, HostAddrsError> {
     Ok(text)
 }
 
-/// Binds the session's `net.sock` at `path`, owner-only (the directory is 0700 already).
+/// Binds a session's socket at `path`, owner-only (the directory is 0700 already), for the runtime
+/// this is called in.
+///
+/// # Errors
+/// As [`bind_std`]; the registration's error.
+pub fn bind(path: &Path) -> io::Result<UnixListener> {
+    UnixListener::from_std(bind_std(path)?)
+}
+
+/// [`bind`] for no runtime yet: `net.sock`, whose thread has one of its own.
 ///
 /// The bind goes through `/proc/self/fd/<dir>/<name>` of the opened parent directory, so a deep
 /// runtime directory or a long session id can never exceed `sun_path` (107 bytes).
 ///
 /// # Errors
 /// `InvalidInput` for a path without a parent or file name; the open, bind or chmod error.
-pub fn bind(path: &Path) -> io::Result<UnixListener> {
+fn bind_std(path: &Path) -> io::Result<StdListener> {
     let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
         return Err(io::ErrorKind::InvalidInput.into());
     };
@@ -222,15 +239,24 @@ pub fn bind(path: &Path) -> io::Result<UnixListener> {
     let short = Path::new("/proc/self/fd")
         .join(std::os::fd::AsRawFd::as_raw_fd(&dir).to_string())
         .join(name);
-    let l = std::os::unix::net::UnixListener::bind(&short)?;
+    let l = StdListener::bind(&short)?;
     std::fs::set_permissions(&short, std::fs::Permissions::from_mode(0o600))?;
     l.set_nonblocking(true)?;
-    UnixListener::from_std(l)
+    Ok(l)
+}
+
+/// What a stopped listener left behind.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Left {
+    /// Entries that still wait for the audit log.
+    pub entries: usize,
+    /// Its thread had not ended in [`THREAD_GRACE`] (`thread.rs`).
+    pub thread: bool,
 }
 
 /// A running session listener. [`EgressHandle::shutdown`] stops it in order (no new connections,
-/// open tunnels end with `session-stopped` and are audited); dropping it ends the accept loop and
-/// aborts every connection task, with no wait.
+/// open tunnels end with `session-stopped` and are audited); dropping it ends the accept loop,
+/// aborts every connection task and lets go of the thread that has the clients, with no wait.
 #[derive(Debug)]
 pub struct EgressHandle {
     /// Ends the accept loop and the connections that are left: sent after [`STOP_GRACE`], and by
@@ -241,6 +267,8 @@ pub struct EgressHandle {
     connector: Option<Local>,
     /// The proxy's place, where its entries wait for the audit log.
     place: Place,
+    /// The thread that has `net.sock` and its clients.
+    door: Door,
 }
 
 impl EgressHandle {
@@ -256,13 +284,18 @@ impl EgressHandle {
 
     /// Stops accepting, ends every connection and waits up to [`STOP_GRACE`] for their
     /// `egress.close` entries; then aborts what is left, and waits up to [`ENTRY_GRACE`] until
-    /// that has ended and every entry asked for by then is written or refused. Returns how many
-    /// still wait after that, or are being written: they stay asked for, and are written later
-    /// if the log takes them before the daemon exits (#156). What an aborted connection had not
-    /// asked for yet, its `egress.close` for one, is lost and not counted. A panic of the loop, if
-    /// it ends in that time, is reported by then. Dropped while it waits, it aborts at once.
+    /// that has ended and every entry asked for by then is written or refused. Beside that wait,
+    /// the thread that has the clients gets up to [`THREAD_GRACE`] to give them what was left for
+    /// them and to end. Shortly before that is over it is told to close them ([`Door::gone`]), and
+    /// one that has not ended by then is left behind.
+    ///
+    /// Returns what is left. The entries that still wait, or are being written, stay asked for,
+    /// and are written later if the log takes them before the daemon exits (#156). What an aborted
+    /// connection had not asked for yet, its `egress.close` for one, is lost and not counted. A
+    /// panic of the loop, if it ends in that time, is reported by then. Dropped while it waits, it
+    /// aborts at once.
     #[must_use]
-    pub async fn shutdown(mut self) -> usize {
+    pub async fn shutdown(mut self) -> Left {
         self.stop.send_replace(true);
         let task = &mut self.task;
         let ended = tokio::time::timeout(STOP_GRACE, &mut *task).await.is_ok();
@@ -278,72 +311,129 @@ impl EgressHandle {
             last = 1;
             self.place.run(|| ()).await
         };
-        if tokio::time::timeout(ENTRY_GRACE, settled).await.is_ok() {
-            return 0;
+        let settled = tokio::time::timeout(ENTRY_GRACE, settled);
+        let (settled, ended) = tokio::join!(settled, self.door.gone(THREAD_GRACE));
+        let entries = if settled.is_ok() {
+            0
+        } else {
+            self.place.asked().saturating_sub(last)
+        };
+        Left {
+            entries,
+            thread: !ended,
         }
-        self.place.asked().saturating_sub(last)
     }
 }
 
-/// Runs the accept loop of `listener` for `proxy`: one task per connection, at most
-/// [`Limits::in_flight`](super::server::Limits::in_flight) at once; past that
-/// nothing more is accepted until a connection ends. An accepted connection over the session's
-/// admission rate ([`Limits::admission_rate`], [`Limits::admission_burst`]) is closed at once,
-/// unread and without an entry of its own; one `egress.shed` per [`SHED_INTERVAL`] says how many
-/// were, and a stop writes the count of an unfinished interval (an abort before that entry is
-/// asked for, past [`STOP_GRACE`] or on drop, loses it, as it does an `egress.close`). No
-/// broker-originated connections. A panic of the loop itself is reported to `crash`.
-pub fn serve<R, D, H>(
-    listener: UnixListener,
-    proxy: Arc<Proxy<R, D, H>>,
-    crash: &CrashReporter,
-) -> EgressHandle
-where
-    R: Resolver,
-    D: Dialer,
-    H: HostAddrs,
-{
-    serve_with(listener, proxy, None, crash)
+/// Who counts the thread of a session's `net.sock`, and whose clients it takes.
+#[derive(Clone)]
+pub struct Clients {
+    /// The daemon's sessions, which count the threads.
+    pub sessions: Arc<Sessions>,
+    /// The uid a client's process has to have: the user's, which a workspace runs with.
+    pub uid: u32,
+    /// Where the end of a thread that was left behind is told.
+    pub oplog: Oplog,
 }
 
-/// [`serve`], and with `reach` the broker-originated connections of a [`Local`] connector
-/// (`local.rs`): each waits for an in-flight slot like an accepted stream, is served in the same
-/// set (so a stop waits for its `egress.close` too), inside its origin's scope. They never cross
-/// `net.sock` and draw nothing from the admission rate: each is one `tools/call`, already held to
-/// `agent.sock`'s rate, and a shared bucket would let the workspace starve the harness's fetch.
-pub fn serve_with<R, D, H>(
-    listener: UnixListener,
+#[cfg(test)]
+impl Clients {
+    /// The test's own processes, counted by nobody else.
+    pub(crate) fn own() -> Self {
+        Self {
+            sessions: Arc::new(Sessions::new(u64::MAX, usize::MAX)),
+            uid: rustix::process::getuid().as_raw(),
+            oplog: Oplog::new(std::io::sink()),
+        }
+    }
+}
+
+/// The clients of `net.sock` as the accept loop gets them: accepted and unread.
+struct Accepting {
+    callers: mpsc::Receiver<Caller>,
+    /// The uid of a client that is admitted.
+    uid: u32,
+}
+
+/// Starts the thread that owns `listener` (`thread.rs`) and runs the accept loop for `proxy` over
+/// the clients it hands over: one task per connection, at most
+/// [`Limits::in_flight`](super::server::Limits::in_flight) at once; past that nothing more is
+/// taken until a connection ends, and one client at most waits accepted. A client over the
+/// session's admission rate ([`Limits::admission_rate`], [`Limits::admission_burst`]) is closed at
+/// once, unread and without an entry of its own; one `egress.shed` per [`SHED_INTERVAL`] says how
+/// many were, and a stop writes the count of an unfinished interval (an abort before that entry is
+/// asked for, past [`STOP_GRACE`] or on drop, loses it, as it does an `egress.close`). One within
+/// the rate whose process has another uid than `uid` is refused with an entry, and closed unread. A
+/// panic of the loop itself, or of the thread's, is reported; one in a single client's task is not
+/// (#49).
+///
+/// With `reach` also the broker-originated connections of a [`Local`] connector (`local.rs`): each
+/// waits for an in-flight slot like a client, is served in the same set (so a stop waits for its
+/// `egress.close` too), inside its origin's scope. They never cross `net.sock` or its thread, and
+/// draw nothing from the admission rate: each is one `tools/call`, already held to `agent.sock`'s
+/// rate, and a shared bucket would let the workspace starve the harness's fetch.
+///
+/// # Errors
+/// As [`thread::start`].
+fn serve_with<R, D, H>(
+    listener: StdListener,
     proxy: Arc<Proxy<R, D, H>>,
     reach: Option<Reach>,
-    crash: &CrashReporter,
-) -> EgressHandle
+    kept: Kept,
+    uid: u32,
+) -> io::Result<EgressHandle>
 where
     R: Resolver,
     D: Dialer,
     H: HostAddrs,
 {
+    let crash = kept.crash.clone();
+    let (callers, door) = thread::start(listener, proxy.limits().in_flight(), kept)?;
     let (stop, stopping) = watch::channel(false);
     let (cut, cutting) = watch::channel(false);
     let (tx, rx) = mpsc::channel::<Opened>(LOCAL_QUEUE);
     let connector = reach.map(|r| Local::new(tx, r));
     let place = proxy.place.clone();
-    EgressHandle {
+    let from = Accepting { callers, uid };
+    Ok(EgressHandle {
         stop,
         cut,
-        task: crash.owned(
-            NET_SOCK,
-            accept_task(listener, proxy, rx, stopping, cutting),
-        ),
+        task: crash.owned(NET_SOCK, accept_task(from, proxy, rx, stopping, cutting)),
         connector,
         place,
-    }
+        door,
+    })
+}
+
+/// [`serve_with`] for a test: no connector, the test's own uid, and a count of its own.
+#[cfg(test)]
+pub(crate) fn serve<R, D, H>(
+    listener: UnixListener,
+    proxy: Arc<Proxy<R, D, H>>,
+    crash: &CrashReporter,
+) -> EgressHandle
+where
+    R: Resolver,
+    D: Dialer,
+    H: HostAddrs,
+{
+    let clients = Clients::own();
+    let kept = Kept {
+        thread: clients.sessions.thread_of("s-1"),
+        crash: crash.clone(),
+        oplog: clients.oplog,
+        session: "s-1".to_owned(),
+    };
+    let listener = listener.into_std();
+    let handle = listener.and_then(|l| serve_with(l, proxy, None, kept, clients.uid));
+    handle.unwrap_or_else(|e| panic!("net.sock: {e}"))
 }
 
 /// The accept task of [`serve_with`]: [`accept_loop`] to its end, or until `cutting`, wherever it
 /// waits by then: sent, or its handle gone. The connections that are left are aborted, and have
 /// ended when it returns.
 async fn accept_task<R, D, H>(
-    listener: UnixListener,
+    from: Accepting,
     proxy: Arc<Proxy<R, D, H>>,
     rx: mpsc::Receiver<Opened>,
     stopping: watch::Receiver<bool>,
@@ -359,15 +449,15 @@ async fn accept_task<R, D, H>(
         // not stop in order and write what a drop loses.
         biased;
         () = until_true(cutting) => {}
-        () = accept_loop(listener, proxy, rx, stopping, &mut conns) => {}
+        () = accept_loop(from, proxy, rx, stopping, &mut conns) => {}
     }
     conns.shutdown().await;
 }
 
-/// Admits from `listener` and `rx` into `conns` until `stopping`, then stops the proxy, writes the
-/// count still owed and waits for every connection to end.
+/// Admits from `from` and `rx` into `conns` until `stopping`, then takes no more clients, stops the
+/// proxy, writes the count still owed and waits for every connection to end.
 async fn accept_loop<R, D, H>(
-    listener: UnixListener,
+    mut from: Accepting,
     proxy: Arc<Proxy<R, D, H>>,
     mut rx: mpsc::Receiver<Opened>,
     stopping: watch::Receiver<bool>,
@@ -380,7 +470,10 @@ async fn accept_loop<R, D, H>(
     let in_flight = Arc::new(Semaphore::new(proxy.limits().in_flight()));
     let stopped = until_true(stopping);
     tokio::pin!(stopped);
-    let mut local_open = true;
+    let mut open = Open {
+        clients: true,
+        local: true,
+    };
     let mut shedding = Shedding::of(proxy.limits());
     loop {
         let due = shedding.due();
@@ -394,31 +487,39 @@ async fn accept_loop<R, D, H>(
             () = tokio::time::sleep_until(at), if due.is_some() => {
                 write_shed(&proxy, &mut shedding).await;
             }
-            admitted = admit(&in_flight, &listener, &mut rx, local_open) => match admitted {
-                Ok(Admitted::Accepted(slot, stream)) => {
-                    if shedding.admit(Instant::now()) {
-                        let p = Arc::clone(&proxy);
-                        conns.spawn(async move {
-                            let _slot = slot;
-                            p.serve(stream).await;
-                        });
-                    } else {
-                        drop((slot, stream));
+            admitted = admit(&in_flight, &mut from.callers, &mut rx, &open) => match admitted {
+                Admitted::Caller(slot, caller) => {
+                    // The rate before the uid, so that refusals cannot grow the log faster than it.
+                    if !shedding.admit(Instant::now()) {
+                        drop((slot, caller));
+                        continue;
                     }
+                    let (p, uid) = (Arc::clone(&proxy), from.uid);
+                    conns.spawn(async move {
+                        let _slot = slot;
+                        if caller.uid() != Some(uid) {
+                            p.refuse_peer(caller.uid()).await;
+                        } else if !p.closed_by_the_latch().await {
+                            // Only now may the thread read it.
+                            p.serve(caller.admit()).await;
+                        }
+                    });
                 }
-                Ok(Admitted::Local(slot, (stream, origin))) => {
+                Admitted::Local(slot, (stream, origin)) => {
                     let p = Arc::clone(&proxy);
                     conns.spawn(ORIGIN.scope(origin, async move {
                         let _slot = slot;
                         p.serve(stream).await;
                     }));
                 }
-                Ok(Admitted::LocalGone) => local_open = false,
-                Err(_) => tokio::time::sleep(ACCEPT_BACKOFF).await,
+                Admitted::LocalGone => open.local = false,
+                // Its end is reported where it was a panic; a fetch is served on.
+                Admitted::ThreadGone => open.clients = false,
             },
         }
     }
-    drop(listener);
+    // The thread accepts no more, and closes the one that waited, unread.
+    drop(from);
     rx.close();
     proxy.stop();
     // No next try at the stop: a count whose entry fails here is lost, as a failed
@@ -427,121 +528,48 @@ async fn accept_loop<R, D, H>(
     while conns.join_next().await.is_some() {}
 }
 
-/// The admission rate of one session's `net.sock` and the connections it closed since the last
-/// `egress.shed`. Owned by the accept task.
-struct Shedding {
-    rate: Rate,
-    /// Connections closed over the rate and not yet in an entry.
-    closed: u64,
-    /// When the first of them was closed.
-    first: Option<Instant>,
-    /// When their entry is next due.
-    due: Option<Instant>,
-}
-
-impl Shedding {
-    /// Nothing closed yet, the burst whole.
-    fn of(limits: &Limits) -> Self {
-        Self {
-            rate: Rate::new(limits.admission_rate, limits.admission_burst),
-            closed: 0,
-            first: None,
-            due: None,
-        }
-    }
-
-    /// Whether a connection accepted at `now` is admitted; one that is not is counted, and the
-    /// first of an interval sets when its entry is due.
-    fn admit(&mut self, now: Instant) -> bool {
-        if self.rate.take().is_ok() {
-            return true;
-        }
-        self.closed = self.closed.saturating_add(1);
-        if self.first.is_none() {
-            self.first = Some(now);
-            self.due = Some(now + SHED_INTERVAL);
-        }
-        false
-    }
-
-    /// When an entry is due, while one is owed.
-    fn due(&self) -> Option<Instant> {
-        self.due
-    }
-
-    /// The owed entry's `(closed, window_ms)` at `now`: the count and the milliseconds since the
-    /// first close it counts.
-    fn report(&self, now: Instant) -> Option<(u64, u64)> {
-        let first = self.first?;
-        let ms = now.saturating_duration_since(first).as_millis();
-        Some((self.closed, u64::try_from(ms).unwrap_or(u64::MAX)))
-    }
-
-    /// The entry was written: the next close opens a new interval.
-    fn written(&mut self) {
-        self.closed = 0;
-        self.first = None;
-        self.due = None;
-    }
-
-    /// The entry was not written: the count and its window stay, and the next try is one
-    /// interval after `now`. Only at the stop, with no next try, does a failed entry lose its
-    /// count.
-    fn failed(&mut self, now: Instant) {
-        if self.first.is_some() {
-            self.due = Some(now + SHED_INTERVAL);
-        }
-    }
-}
-
-/// Writes the `egress.shed` owed, if any, and records whether it was written.
-async fn write_shed<R, D, H>(proxy: &Proxy<R, D, H>, shedding: &mut Shedding)
-where
-    R: Resolver,
-    D: Dialer,
-    H: HostAddrs,
-{
-    let now = Instant::now();
-    if let Some((closed, window_ms)) = shedding.report(now) {
-        if proxy.shed(closed, window_ms).await {
-            shedding.written();
-        } else {
-            shedding.failed(now);
-        }
-    }
-}
-
 /// What [`admit`] let in.
 enum Admitted {
-    /// A stream accepted on the listener.
-    Accepted(OwnedSemaphorePermit, UnixStream),
+    /// A client of `net.sock`.
+    Caller(OwnedSemaphorePermit, Caller),
     /// A broker-originated connection.
     Local(OwnedSemaphorePermit, Opened),
     /// Every connector is gone (no slot is held).
     LocalGone,
+    /// The thread is gone, and no client comes any more (no slot is held).
+    ThreadGone,
 }
 
-/// Waits for one in-flight slot, then for whichever comes first: an accepted stream or, while
-/// `local` holds, a broker-originated connection; the slot goes with it. One slot for both, so a
-/// queued fetch is never kept waiting by a slot held for `accept` (rust review M2, security
-/// review L2). Dropping it mid-way (stop won) releases the slot; `accept` and `recv` are
-/// cancel-safe.
+/// Which of the two sources may still bring a connection.
+struct Open {
+    clients: bool,
+    local: bool,
+}
+
+/// Waits for one in-flight slot, then for whichever comes first of the sources that are `open`: a
+/// client of `net.sock` or a broker-originated connection; the slot goes with it. One slot for
+/// both, so a queued fetch is never kept waiting by a slot held for a client. Never, with neither
+/// open. Dropping it mid-way (stop won) releases the slot; `recv` is cancel-safe.
 async fn admit(
     in_flight: &Arc<Semaphore>,
-    listener: &UnixListener,
+    callers: &mut mpsc::Receiver<Caller>,
     rx: &mut mpsc::Receiver<Opened>,
-    local: bool,
-) -> io::Result<Admitted> {
-    let slot = Arc::clone(in_flight)
-        .acquire_owned()
-        .await
-        .map_err(io::Error::other)?;
+    open: &Open,
+) -> Admitted {
+    let Ok(slot) = Arc::clone(in_flight).acquire_owned().await else {
+        // Nobody closes the slots.
+        return std::future::pending().await;
+    };
     tokio::select! {
-        accepted = listener.accept() => Ok(Admitted::Accepted(slot, accepted?.0)),
-        opened = rx.recv(), if local => Ok(match opened {
+        caller = callers.recv(), if open.clients => match caller {
+            Some(c) => Admitted::Caller(slot, c),
+            None => Admitted::ThreadGone,
+        },
+        opened = rx.recv(), if open.local => match opened {
             Some(o) => Admitted::Local(slot, o),
             None => Admitted::LocalGone,
-        }),
+        },
+        else => std::future::pending().await,
     }
 }
 
@@ -560,8 +588,10 @@ pub struct SessionEgress {
     pub level: AuditLevel,
     /// The audit log.
     pub audit: Arc<dyn AuditSink>,
-    /// Where a panic of the listener's accept loop is reported.
+    /// Where a panic of the listener's accept loop, or on its thread, is reported.
     pub crash: CrashReporter,
+    /// Who counts that thread, and whose clients it takes.
+    pub clients: Clients,
     /// Whether the session gets a session CA ([`ca::wanted`]).
     pub ca: bool,
     /// `runtime.timeout`: the CA is valid until this long plus [`ca::GRACE`] after the launch.
@@ -599,6 +629,7 @@ impl SessionEgress {
         session: &str,
         audit: Arc<dyn AuditSink>,
         crash: CrashReporter,
+        clients: Clients,
     ) -> Self {
         let m = v.manifest();
         Self {
@@ -612,6 +643,7 @@ impl SessionEgress {
             level: m.audit.level,
             audit,
             crash,
+            clients,
             ca: ca::wanted(m),
             timeout: Duration::from_secs(m.runtime.timeout.as_secs()),
             grants: Spec::from_manifest(v),
@@ -634,7 +666,7 @@ pub enum EgressError {
     /// `ca-bundle.pem` or `session-ca.pem` could not be written.
     #[error("CA files: {0}")]
     Files(#[source] io::Error),
-    /// `net.sock` could not be bound.
+    /// `net.sock` could not be bound, or its thread not started.
     #[error("net.sock: {0}")]
     Listener(#[source] io::Error),
     /// The secrets store could not be read (Task 9a-3).
@@ -662,10 +694,10 @@ pub trait EgressStarter: Send + Sync {
     /// [`EgressError::Ca`] or [`EgressError::Files`].
     fn prepare(&self, dir: &Path, s: SessionEgress) -> Result<SessionEgress, EgressError>;
 
-    /// Binds `sock` and serves it for the session.
+    /// Binds `sock` and serves it for the session, on a thread of its own.
     ///
     /// # Errors
-    /// The bind error.
+    /// The bind error, or that of the thread's start.
     fn start(&self, sock: &Path, s: SessionEgress) -> io::Result<EgressHandle>;
 }
 
@@ -722,7 +754,13 @@ impl<R: Resolver, D: Dialer, H: HostAddrs> EgressStarter for Egress<R, D, H> {
     }
 
     fn start(&self, sock: &Path, s: SessionEgress) -> io::Result<EgressHandle> {
-        let listener = bind(sock)?;
+        let listener = bind_std(sock)?;
+        let kept = Kept {
+            thread: s.clients.sessions.thread_of(&s.session),
+            crash: s.crash,
+            oplog: s.clients.oplog,
+            session: s.session.clone(),
+        };
         let reach = if s.fetch {
             ClientTls::of(s.interception.as_ref(), s.roots.as_ref())
                 .map_err(io::Error::other)?
@@ -744,7 +782,7 @@ impl<R: Resolver, D: Dialer, H: HostAddrs> EgressStarter for Egress<R, D, H> {
             limits: Limits::of_session(s.max_connections, s.body_caps),
             interception: s.interception,
         });
-        Ok(serve_with(listener, Arc::new(proxy), reach, &s.crash))
+        serve_with(listener, Arc::new(proxy), reach, kept, s.clients.uid)
     }
 }
 

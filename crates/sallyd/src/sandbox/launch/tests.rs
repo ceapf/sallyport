@@ -186,6 +186,16 @@ fn rt_ag_18_a_session_limit_refusal_has_its_own_reason() {
     );
 }
 
+/// A session refused for the threads that ended sessions left behind has a reason of its own.
+#[test]
+fn a_refusal_for_stuck_threads_has_its_own_reason() {
+    use crate::sandbox::overlap::ReserveError;
+    use crate::sandbox::threads::StuckThreads;
+    let e = LaunchError::from(ReserveError::StuckThreads(StuckThreads { left: 8 }));
+    assert_eq!(e.reason(), "stuck-threads");
+    assert_eq!(e.event(), "sandbox.refuse");
+}
+
 /// No manifest image and no bundled default.
 #[test]
 fn a_missing_default_image_has_its_own_reason() {

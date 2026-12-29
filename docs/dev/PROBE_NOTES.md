@@ -569,15 +569,16 @@ storage read first, state re-checked before and after each call), unless it says
   `socket.resetAndDestroy()` asks for `SO_LINGER`, and with that refused it emits an `ENOSYS`
   error and the socket stays open. (Kernel 6.18 WSL2, 26 Dec 2026)
 - The IP sockets ordinary programs make, from `strace` in a network namespace of their own, each
-  serving and being reached on loopback by IPv4, IPv6 and name: python (`http.server`, asyncio,
-  UDP), curl, `git daemon`, node (HTTP and UDP) and a Go 1.22 server ask for `SOCK_STREAM` with
-  protocol 0 or 6 and `SOCK_DGRAM` with protocol 0, with and without the close-on-exec and
-  non-blocking flags, and nothing else. All of these forms are on the workspace profile's list
-  (RT-NET-12 makes them with the probe). A Go server that asks for MPTCP first (`GODEBUG=multipathtcp=1` here; newer Go does
-  it by default) gets `ENOSYS` and goes on with TCP. Without the list, on this kernel, a sandbox's
-  user makes SCTP sockets (protocol 132, and `SOCK_SEQPACKET`'s default) and UDP-Lite ones; MPTCP,
-  SMC and L2TP are errno 93 and DCCP is 94, as this kernel has none of them. (Kernel 6.18 WSL2,
-  26 Dec 2026)
+  serving and being reached on loopback. HTTP from python (`http.server`, fetched by curl), node and
+  a Go 1.22 server: by IPv4, IPv6 and name. Python's asyncio: by name. `git daemon`: by IPv4 alone.
+  UDP: python by IPv4 and IPv6, node and Go by IPv4 alone. They ask for `SOCK_STREAM` with protocol
+  0 or 6 and `SOCK_DGRAM` with protocol 0, with and without the close-on-exec and non-blocking
+  flags, and nothing else. All of these forms are on the workspace profile's list. RT-NET-12 makes
+  them with the probe, but for protocol 6 with flags and the close-on-exec flag alone. A Go server
+  that asks for MPTCP first (`GODEBUG=multipathtcp=1` here; newer Go does it by default) gets
+  `ENOSYS` and goes on with TCP. Without the list, on this kernel, a sandbox's user makes SCTP
+  sockets (protocol 132, and `SOCK_SEQPACKET`'s default) and UDP-Lite ones; MPTCP, SMC and L2TP are
+  errno 93 and DCCP is 94, as this kernel has none of them. (Kernel 6.18 WSL2, 26 Dec 2026)
 - POSIX message queues in a launched workspace: without a `msgqueue` limit,
   `mq_open(O_CREAT)` from an exec'd process succeeds (the limit is podman's inherited
   `RLIMIT_MSGQUEUE`, and the bytes count against the host account's allowance under keep-id);
@@ -745,8 +746,11 @@ tests in `egress/intercept_tests.rs` where the behaviour matters to the proxy.
   `chunked` lines reach the service unchanged.
 - Absolute-form, `*`, `CONNECT` inside the connection, HTTP/1.0, no `Host` and two `Host` all
   reach the service. obs-fold is 400, 101 headers and a 9 KiB head are 431, all by hyper.
-- `header_read_timeout` needs `.timer(TokioTimer)`. It runs from when hyper starts waiting for
-  a head: before the first byte and during keep-alive idle too, not from the head's first byte.
+- `header_read_timeout` needs a `.timer(…)`. hyper looks at it only after a read that waits
+  (`poll_read_head`, `conn.rs`), and tokio's `Sleep` waits without a look at the clock when the
+  task's budget is used up. So the proxy's own timer polls its sleep `unconstrained`. The limit runs
+  from when hyper starts waiting for a head: before the first byte and during keep-alive idle too,
+  not from the head's first byte.
   Expiry is `Error::is_timeout()` with no reply. Consequence: an intercepted keep-alive tunnel
   idle for `limits.head` (10 s) between requests is closed; accepted for v1, revisit in #64.
 - A body that fails on its first poll while the response head still sits in hyper's write
@@ -879,6 +883,61 @@ that one end of a stream pair takes before a write would block, by the size of e
   left of a stream when its writer has ended is less than the 256 KiB that is read of it then.
 - A process can raise its own socket's buffer up to twice `net.core.wmem_max`, so a harness that
   means to can leave more; `harness.exit` then says `output_cut`. Not measured.
+
+## How long clients hold a runtime of one thread (`net.sock`)
+
+Read in tokio 1.55.0 and measured 2026-12-27 on the development host.
+- A task may make 128 ready reads or writes in one turn (`task/coop/mod.rs`). The runtime runs up to
+  61 turns before it looks at its timers and sockets again
+  (`runtime/scheduler/current_thread/mod.rs`). So the turns of all clients add up.
+- A task that another thread wakes stands in a queue of its own, and the runtime takes one from there
+  in 31 turns for as long as tasks are ready that its own thread woke. A task that wakes the next one
+  as it ends keeps it so, and the other queue moves at that pace. What wakes itself, or the future
+  that the runtime was started with, does not show it.
+- `yield_now` leaves its waker with the runtime, which wakes it once nothing is ready or 61 turns
+  are over, after a look at timers and sockets (`task/yield_now.rs`, `runtime/scheduler/defer.rs`).
+  `egress/line.rs` builds on it. That order is what this version does and no promise of tokio's:
+  read it again when tokio changes.
+- A budget that is used up ends a task's turn; a `Pending` that a stream makes up itself may not.
+- `Sleep` waits without a look at the clock when the budget is used up. `timeout` looks at its
+  timer without one when it is the work inside that used it up (`time/timeout.rs`).
+- With the session's one line, a release build, and all connections with bytes ready before the
+  start: the longest that a task woken from another thread waited, over six runs with clients and
+  six with upstreams that never stop, on a quiet machine.
+
+  | Connections | Clients | Upstreams | At the stop | The stop itself |
+  | --- | --- | --- | --- | --- |
+  | 32 | 2.1 ms | 1.1 ms | 2.5 ms | 3.8 ms |
+  | 256 | 7.9 ms | 2.3 ms | 3.3 ms | 25 ms |
+  | 1024 | 4.6 ms | 4.4 ms | 4.0 ms | 0.10 s |
+
+  Beside other work (load 40 on 32 threads) the longest was 31 ms, and 123 ms at a stop. Every
+  connection's `egress.close` was in the log once the stop had ended.
+
+## What a crossing between two threads costs (`egress/pair.rs`)
+
+Measured 2026-12-27 on the development host, beside other work: 1 GiB through one spliced tunnel of
+the real listener, release build, five runs of each in turns.
+
+- One crossing, a wake of the other thread and its turn, takes 27 to 29 µs whatever it carries. So
+  the bytes that cross at once decide the rate, and whether one side has more ready while the other
+  works.
+
+  | Form | Download, median (slowest) | Upload, median (slowest) |
+  | --- | --- | --- |
+  | One thread for all of it, no pair | 1.7 GiB/s (0.9) | 1.7 GiB/s (0.9) |
+  | 4 KiB each way in the pair, copied 2 KiB at a time | 92 MiB/s (87) | 110 MiB/s (104) |
+  | 8 KiB towards the client, 4 KiB from it, as it is now | 179 MiB/s (178) | 119 MiB/s (117) |
+
+- Two forms of the same size were no faster than the second row. Bytes that stay in the pair until
+  the client took them make the threads take turns: 94 to 101 MiB/s down. So does a read of the
+  client for no more than the pair has room for: 79 to 96 MiB/s up. Hence bytes leave the pair
+  before the write, and one piece is read ahead.
+- Larger buffers are faster: with 64 KiB in the pair a download made about 1.3 GiB/s. They cost that
+  memory for each of up to 1024 connections of a session.
+- What a test's process grew by with 1000 tunnels open (debug build, both ends of each in that
+  process too): 48 MiB at most when each carried 64 KiB both ways (RT-NET-09, bound 55 MiB), 54 MiB
+  when no client reads, 56 MiB when nobody reads on either side.
 
 ## A variable named alone in `podman create` (a harness's task)
 

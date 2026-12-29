@@ -1895,10 +1895,12 @@ of the session's proxy still outstanding at teardown (TODO(#156)): an append tha
 ran out (an oplog line says how many). `EgressHandle::shutdown` gives the connections 5 s to end by
 themselves, aborts what is left, then waits up to 5 s more until that has ended and what was asked
 for is written, a dropped body's `egress.response` included (#72); a log slowed by many tunnels at
-once can take longer. An egress handle that is only dropped waits for nothing. Such an entry holds
-the sandbox's own request text (host, target), redacted with the session's own forms whenever it
-lands (the session's egress sink attaches them to each entry and the writer masks with them;
-RT-SEC-07), plus counts and secret names. A panic reported after the seal is an oplog line only.
+once can take longer. Beside that second wait, the thread that has the clients of `net.sock` gets
+1 s to end (§7, "The thread of `net.sock`"). An egress handle that is only dropped waits for
+nothing. Such an entry holds the sandbox's own request text (host, target), redacted with the
+session's own forms whenever it lands (the session's egress sink attaches them to each entry and
+the writer masks with them; RT-SEC-07), plus counts and secret names. A panic reported after the
+seal is an oplog line only.
 
 **One writer for the entries a stop waits for** (`sandbox/ending.rs`). `session.timeout`,
 `session.crash`, `approval.withdraw`, `infer.unload`, `harness.exit`, `session.stop`,
@@ -2197,16 +2199,16 @@ sallyport/
   each session's `net.sock` admits at most 20 connections a second on average, 40 back to back
   (`ADMISSION_RATE`, `ADMISSION_BURST`: the same figures as `agent.sock`, by choice; 40 is at
   least the default `max_connections`). The rate is taken after the in-flight slot and before
-  anything else, the 429 included: an accepted connection over it is closed at once, unread, with
-  no reply and no entry of its own, and its slot is freed. An over-rate connection is closed
-  unread and has no effect; it is counted, not entered one by one: one `egress.shed` per second
-  (`SHED_INTERVAL`) while any were closed, and one at the stop for an unfinished second. A count
-  whose entry fails to append is kept and goes into the next one (that failure also closes the
-  session's egress, as any failed egress append does: see "Egress audit events"); at the stop
-  there is no next
-  one, so a failed final entry loses its count, and an abort of the accept task before that
-  entry is asked for (past the stop grace, or a dropped handle) loses it unwritten, as either
-  loses a connection's `egress.close` (RT-AUD-03's residual). Broker-originated connections
+  anything else, the check of the peer's uid and the 429 included: an accepted connection over it
+  is closed at once, unread, with no reply and no entry of its own, and its slot is freed. An
+  over-rate connection is closed unread and has no effect; it is counted, not entered one by one:
+  one `egress.shed` per second (`SHED_INTERVAL`) while any were closed, and one at the stop for an
+  unfinished second. A count whose entry fails to append is kept and goes into the next one (that
+  failure also closes the session's egress, as any failed egress append does: see "Egress audit
+  events"); at the stop there is no next one, so a failed final entry loses its count, and an
+  abort of the accept task before that entry is asked for (past the stop grace, or a dropped
+  handle) loses it unwritten, as either loses a connection's `egress.close` (RT-AUD-03's
+  residual). Broker-originated connections
   (the fetch connector) never cross `net.sock` and draw nothing from the rate. Descriptors are
   bounded across sessions (#48): `sallyd` raises its soft `NOFILE` to the hard
   limit (at most 2^20), and sessions together may reserve half of it. A session costs
@@ -2214,7 +2216,8 @@ sallyport/
   `agent.sock`/`llm.sock` connections and exec pipes); it is reserved with the overlap claims, in
   one step, and a session over the budget is refused `fd-budget` before anything is created.
   The same step first checks the live-session limit (64, `session-limit`; see the orphan sweep
-  in §3), which binds long before the descriptor budget does.
+  in §3), which binds long before the descriptor budget does, and then, for a session with
+  `network.mode: proxy`, the threads that ended sessions left behind (8, `stuck-threads`; below).
   After a refusal reply (every pre-tunnel refusal, the 429 included, and the 502s written
   before a `200`) the proxy closes its sending half and discards client input until its end,
   256 KiB or 1 s in total (`DRAIN_BYTES`, `DRAIN_TIMEOUT`), then closes (#71). The bytes are
@@ -2224,6 +2227,54 @@ sallyport/
   and discards what the client still sends (#76). Residual: a client still sending more than the
   shim's linger (30 s) after the proxy stopped reading is cut by the shim; its reply was relayed
   before that, and its entry is not lost.
+- **The thread of `net.sock`** (`egress/{thread,carry,pair}.rs`; RT-NET-15). What a workspace sends
+  can carry open files, and the kernel closes them where the stream is read or closed, for as long
+  as that takes. So each session's `net.sock` has a thread of its own, with its own runtime, which
+  alone accepts, reads, writes and closes these streams. It decides nothing. It hands each client
+  over unread, one at a time. The accept loop, on `sallyd`'s one scheduler thread as before, takes
+  the slot, then the rate, then checks the uid of the client's process (another than the user's:
+  one `egress.deny` `{reason: "peer-uid", uid}`, closed unread), and only then may the thread read.
+  The bytes cross in memory. The pair holds at most 4 KiB from the client and 8 KiB towards it, and
+  the thread has bytes of its own only while they cannot go on: at most 2 KiB that it read from the
+  client and the pair has no room for, and 4 KiB that it took out and the client did not take. So a
+  connection has 12 KiB here while both its sides take what they are offered, and at most 18 KiB
+  when neither does. The price is speed, since bytes that cross wait for two threads in turn: one
+  connection alone downloads at about 180 MiB/s and uploads at about 120 MiB/s, where one thread
+  that did it all made about 1.7 GiB/s (`docs/dev/PROBE_NOTES.md`).
+  Each read and write there draws on the budget that tokio gives a task for one turn, as those of
+  its own streams do: the thread can refill the pair as fast as the proxy empties it, so a client
+  that never stops sending would otherwise keep the proxy's task, and every session with it, for as
+  long as it likes. What draws on the same budget in that turn waits too. A time limit around such a
+  read is looked at without it: tokio's `timeout` is, and hyper is given a timer for a head that is
+  (`intercept_parts.rs`). The idle limits and the stop do draw on it, each beside the read in a
+  `select!`, and hold by its order: the stop is looked at before the bytes, or no order is fixed, so
+  that the bytes do not come first every time.
+  A proxy that leaves is told apart from one that ended its sending half, and a client's read that
+  failed reaches the proxy as an error, never as an end. The thread has `max_connections + 65`
+  places, each taken before an accept and given back once that stream is closed, so clients that
+  never read do not pile up; what is left for one once the proxy is done is given up when no byte
+  of it gets out for 5 minutes. Broker-originated connections do not cross the thread.
+  A stop gives the thread 1 s, beside its wait for the entries; for the last 100 ms of it the thread
+  is told to close whatever it has, so that one which only waits for a slow reader ends too. One
+  that has not ended by then cannot be ended: it is left behind (an oplog line, and another when it
+  ends) and keeps its session's descriptors reserved until then. With 8 left behind, a session with
+  `network.mode: proxy` is refused `stuck-threads`, right after the live-session limit is checked;
+  the live ones go on.
+- **The line** (`egress/line.rs`; RT-NET-15). `sallyd`'s one scheduler thread reads and parses what
+  clients and upstreams send, and a task that wants to run waits behind every task that is ready. A
+  bound for each connection would add up over the up to 1024 of a session. So all of a session's
+  connections, spliced, intercepted and those of `fetch`, stand in one line to read: one reads at
+  most 16 KiB, from its client and its upstream together, then the next in order. A turn is one
+  poll of the connection's task and ends with it, also when it read nothing, so one that is silent
+  holds nobody up; it gets in line again when it next wants to read. A connection that ends, is cut
+  or is stopped leaves the line, or gives back the turn it was called for. Writes do not wait for a
+  turn: what they carry was read in one. The next one is called only once the runtime has gone
+  round: once no task is ready or 61 have run, and past its timers. Called at once, each turn would
+  come ahead of nearly all that other threads have woken, and what the clients of every other
+  session's `net.sock` send comes from a thread of that session's own. So however many connections a
+  session has, another session's task waits for one turn of it and not for one of each. The price is
+  the session's own: while its connections flood, each of them waits for all the others, its
+  handshakes and heads included, whose time limits go on meanwhile.
 - **Egress audit events** (Task 8). Written at every `audit.level`, each before its effect;
   `egress.response` and `egress.close` are records of what happened, written as below:
   - `egress.resolve` (no decision), right before the one lookup: `{host, port}`; without it
@@ -2328,7 +2379,8 @@ sallyport/
     405 `plain-http-unsupported`; 413
     `request-too-large`; 405 `method-refused` (`TRACE` inside a tunnel); 421 `host-mismatch`;
     429 `too-many-connections`; 431 `head-too-large`;
-    `head-timeout` (no reply); 400 `malformed`; and, in a spliced tunnel after its `200`, with
+    `head-timeout` (no reply); `peer-uid` (`{reason, uid}`, no reply; the thread of `net.sock`,
+    above); 400 `malformed`; and, in a spliced tunnel after its `200`, with
     no reply: `not-tls`, `server-name-mismatch`, `hello-too-large`, `hello-timeout`. Replies
     never echo the target; in-tunnel replies carry `Connection: close` and end the tunnel.
 - **Broker-originated connections** (#75, `egress::local`). The
@@ -2447,8 +2499,9 @@ sallyport/
     every wait for a head, so an intercepted tunnel's keep-alive idle is 10 s (accepted for v1;
     revisit in #64): it ends `idle-timeout` with no entry when no plaintext byte arrived since
     the handshake or the last response, and `egress.limit head-timeout` (end `limit`) when a
-    head had started. The 300 s idle limit applies only within an exchange (request body,
-    response wait, response body).
+    head had started. That timer is looked at outside the budget of the task that reads, so a
+    client that never stops sending does not outlast it. The 300 s idle limit applies only within
+    an exchange (request body, response wait, response body).
 - **Session CA** (Task 9a-1, `egress::ca`). Made at launch for a session in proxy
   mode with at least one secret grant (`ca::wanted`, the same condition that sets the CA
   variables in the workspace argv). ECDSA P-256; `basicConstraints` CA:true, pathlen 0;
@@ -2943,7 +2996,10 @@ Each mutant builds with the `mutants` cargo profile (the test profile without de
 runs its tests under nextest's `mutants` profile (`.config/nextest.toml`, 4 test threads): a
 test past the 30 s per-test limit is terminated and its mutant counts as caught, and the gate
 lists it in the job summary. A test that runs past the 7.5 s slow period in the unmutated
-baseline fails the gate, which keeps the limit at least 4x the slowest test. Every test process
+baseline fails the gate, which keeps the limit at least 4x the slowest test that runs there. That
+profile leaves out four tests by name, RT-NET-15's with 1024 connections, which take a CI runner 12
+to 17 s; the `rust`, `redteam` and `coverage` jobs run them, and a mutant that only they would catch
+is reported as missed. Every test process
 runs under `prlimit --data` (2 GiB, so at most 8 GiB across the 4 threads), so a mutant that
 allocates without end fails its own test instead of exhausting the runner; the gate lists those
 too (#82). A run in which no mutant was caught, missed or timed out fails the gate (an unviable

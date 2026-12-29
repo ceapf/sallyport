@@ -39,6 +39,7 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 use super::super::authority::Authority;
 use super::super::head::MAX_HEAD;
 use super::super::inject::Credentials;
+use super::super::line::InLine;
 use super::super::meter::{BoxError, Capped, Counts, Meter};
 use super::super::policy::Reason;
 use super::super::redact::{self, Ending, OnRedacted, Redacted};
@@ -253,7 +254,7 @@ impl<R: Resolver, D: Dialer, H: HostAddrs> Proxy<R, D, H> {
         mut client: C,
         c: Cleared,
         host_tls: HostTls,
-        upstream: D::Stream,
+        upstream: InLine<D::Stream>,
         used: SocketAddr,
     ) where
         C: AsyncRead + AsyncWrite + Unpin + Send,

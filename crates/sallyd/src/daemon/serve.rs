@@ -621,6 +621,16 @@ async fn serve(
             &[("ids", &cleanups.join(","))],
         );
     }
+    // This process's exit ends those whose wait a signal can end. It is not over before the others
+    // have ended, and until then the state directory stays locked.
+    let threads = launcher.threads_left();
+    if threads > 0 {
+        log.warn(
+            LOG,
+            "threads of ended sessions wait for the kernel: the next start may be refused until they end",
+            &[("threads", &threads.to_string())],
+        );
+    }
     let unclean = super::not_stopped_cleanly(unconfirmed, cleanups);
     if !unclean.is_empty() {
         return Err(DaemonError::Unconfirmed(unclean));

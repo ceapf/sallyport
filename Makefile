@@ -199,7 +199,7 @@ MUTANTS_WIDE_SALLYD := $(addprefix crates/sallyd/src/sandbox/,argv.rs audit_log.
                        overlap.rs scan.rs images.rs changes.rs cgroup.rs dirs.rs podman.rs binaries.rs \
                        disk.rs stage.rs ending.rs engine.rs mount_probe.rs entries.rs storage.rs hermetic.rs \
                        launch/error.rs launch/parts.rs launch/unconfirmed.rs budget.rs orphans.rs unload.rs \
-                       harness_exit.rs harness_output.rs harness_report.rs task.rs \
+                       harness_exit.rs harness_output.rs harness_report.rs task.rs threads.rs \
                        patience.rs unwaited.rs limit.rs connect.rs infer_socket.rs oci/mod.rs oci/config.rs oci/facts.rs \
                        oci/intent.rs oci/linux.rs oci/mounts.rs oci/process.rs oci/seccomp.rs) \
                        $(addprefix crates/sallyd/src/daemon/,mod.rs crash.rs startup.rs stale.rs install.rs bundled.rs \
@@ -211,7 +211,7 @@ MUTANTS_WIDE_SALLYD := $(addprefix crates/sallyd/src/sandbox/,argv.rs audit_log.
                        $(addprefix crates/sallyd/src/egress/,addr.rs authority.rs head.rs policy.rs server.rs \
                        hostaddrs.rs tunnel.rs net.rs ca.rs roots.rs rewrite.rs intercept.rs \
                        intercept_parts.rs intercept_tls.rs intercept_report.rs meter.rs inject.rs redact.rs \
-                       local.rs hello.rs splice.rs) \
+                       local.rs hello.rs splice.rs pair.rs carry.rs thread.rs line.rs shed.rs) \
                        $(addprefix crates/sallyd/src/rpc/,agent.rs control.rs control_methods.rs frame.rs \
                        json.rs listen.rs mcp.rs message.rs rate.rs record.rs drive.rs attach.rs \
                        line.rs control_line.rs control_wire.rs control_models.rs \
@@ -235,6 +235,9 @@ MUTANTS_WIDE_PACKAGE_SALLYD := sallyd
 MUTANTS_WIDE_PACKAGE_SHIM := sally-shim
 MUTANTS_WIDE_PACKAGE_CLI := sally-cli
 MUTANTS_WIDE_TESTS_CORE :=
+# Four tests of sallyd's library are left out on purpose, by name in the mutation profile
+# (.config/nextest.toml): RT-NET-15's with 1024 connections, too slow on a CI runner for its slow
+# period. make nextest, make redteam and CI run them.
 MUTANTS_WIDE_TESTS_SALLYD := --lib --test=argv --test=scan
 # The shim's relay_stall binary is left out on purpose: its tests wait out the binary's fixed 5 s
 # connect and accept bounds (about 5 s to 8 s, around the mutation profile's 7.5 s slow period,
@@ -356,7 +359,7 @@ doctor:
 REDTEAM_FILTER := test(/(^|::)rt_/)
 REDTEAM_WSL_TEST := rt_fs_11_wsl_a_windows_executable_does_not_reach_windows
 REDTEAM_WSL_FILTER := test(=$(REDTEAM_WSL_TEST))
-REDTEAM_COUNT := 546
+REDTEAM_COUNT := 561
 REDTEAM_LISTS := target/redteam-lists
 redteam:
 	@v=$$(podman info --format '{{.Host.CgroupsVersion}}'); \

@@ -803,7 +803,9 @@ impl Registry {
 #[cfg(test)]
 mod tests {
     use super::{STOP_ATTEMPTS, STOP_RETRY};
-    use crate::egress::net::{ENTRY_GRACE as EGRESS_ENTRY_GRACE, STOP_GRACE as EGRESS_STOP_GRACE};
+    use crate::egress::net::{
+        ENTRY_GRACE as EGRESS_ENTRY_GRACE, STOP_GRACE as EGRESS_STOP_GRACE, THREAD_GRACE,
+    };
     use crate::rpc::listen::STOP_GRACE as LISTENER_STOP_GRACE;
     use crate::sandbox::{
         BACKSTOP_GRACE, END_WAIT, ENTRIES_WAIT, EVENTS_TIMEOUT, LONGEST_STOP, PODMAN_TIMEOUT,
@@ -836,7 +838,8 @@ mod tests {
     ///   ([`WALK_DEADLINE`]), and `remove_container`'s `RM_ATTEMPTS - 1` pauses of [`RM_RETRY`];
     /// - `STOP_ATTEMPTS - 1` pauses of [`STOP_RETRY`];
     /// - the egress server's stop grace, then its wait for the entries still asked for, both after
-    ///   the container is gone.
+    ///   the container is gone. The wait for the thread of `net.sock` ([`THREAD_GRACE`]) runs beside
+    ///   the second and adds no term while it is at most that, which the test asserts.
     ///
     /// A session with an inference instance reads its engine's counters twice before either
     /// removal begins: before the seal, and with the try at the instance's entries after it. One
@@ -864,6 +867,10 @@ mod tests {
         assert!(
             LISTENER_STOP_GRACE <= STOP_DRAIN,
             "{LISTENER_STOP_GRACE:?} > {STOP_DRAIN:?}"
+        );
+        assert!(
+            THREAD_GRACE <= EGRESS_ENTRY_GRACE,
+            "{THREAD_GRACE:?} > {EGRESS_ENTRY_GRACE:?}"
         );
         let reading = EVENTS_TIMEOUT * 3;
         // Before any removal begins.

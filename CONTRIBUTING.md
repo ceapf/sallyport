@@ -80,7 +80,10 @@ Orchestration that only container tests can prove (`sandbox/launch.rs`, `launch/
 `harness_observer.rs`, `commands.rs`, `inside.rs`, `tools/exec.rs`) stays with the `rt_` tests. Per mutant only
 container-free tests run: unit tests, all of sally-core's `tests/`, `sallyd` `argv` + `scan`,
 `sally-shim` `relay` + `relay_bin` + `relay_write_errors` + `relay_nothread` + `relay_panic`
-(`relay_stall`, which waits out the binary's real bounds, runs in `make test` and CI only). A new file that fits the rule joins its list in the same PR. Nightly, two jobs:
+(`relay_stall`, which waits out the binary's real bounds, runs in `make test` and CI only).
+RT-NET-15's four tests with 1024 connections are too slow for a run per mutant, so
+`.config/nextest.toml` leaves them out by name; `make test`, `make redteam` and CI run them, and a
+mutant that only they would catch is reported as missed. A new file that fits the rule joins its list in the same PR. Nightly, two jobs:
 - `make mutants` (deny paths): sally-core `manifest/validate/*.rs`, `manifest/paths.rs`,
   `manifest/links.rs`, `manifest/location.rs`, `manifest/host.rs`, `manifest/mountinfo.rs`,
   `config.rs`, `trusted.rs`.
@@ -93,15 +96,15 @@ container-free tests run: unit tests, all of sally-core's `tests/`, `sallyd` `ar
   `sandbox/{argv,audit_log,audit_place,check,types,profiles,overlap,scan,images,
   changes,cgroup,dirs,podman,binaries,disk,stage,ending,budget,orphans,mount_probe,entries,storage,
   hermetic,unload,harness_exit,harness_output,harness_report,patience,unwaited,limit,connect,
-  infer_socket,engine,task}.rs`,
+  infer_socket,engine,task,threads}.rs`,
   `sandbox/launch/{error,parts,unconfirmed}.rs`,
   `sandbox/oci/{mod,config,facts,intent,linux,mounts,process,seccomp}.rs`,
   `daemon/{mod,crash,startup,stale,install,bundled,library,unaudited}.rs`,
   `oplog.rs`, `hf/{mod,error,conn,wire,hub}.rs` (tests hermetic: a mock Hub behind the dialer seam),
   `session/{cause,lookup,types,exit,secrets,accepted,rounds,byte_rate,taking,output,channel,run}.rs`,
   `egress/{addr,authority,head,policy,server,hostaddrs,tunnel,net,ca,roots,rewrite,intercept,
-  intercept_parts,intercept_tls,intercept_report,meter,inject,redact,local,hello,splice}.rs`
-  (net.rs tests stay hermetic: nothing leaves the machine),
+  intercept_parts,intercept_tls,intercept_report,meter,inject,redact,local,hello,splice,pair,
+  carry,thread,line,shed}.rs` (net.rs tests stay hermetic: nothing leaves the machine),
   `rpc/{agent,chat,control,control_chat,control_methods,control_create,control_engine,control_line,
   control_wire,control_models,control_pull,control_run,drive,attach,line,frame,json,listen,mcp,
   message,rate,record}.rs`,

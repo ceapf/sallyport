@@ -20,6 +20,9 @@ mod inject;
 #[path = "intercept_fetch_tests.rs"]
 mod fetch;
 
+#[path = "intercept_flood_tests.rs"]
+mod flood;
+
 #[path = "intercept_target_tests.rs"]
 mod target;
 

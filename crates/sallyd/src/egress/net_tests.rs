@@ -2,6 +2,10 @@
 use super::*;
 use std::net::{IpAddr, Ipv4Addr};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::UnixStream;
+
+#[path = "net_linger_tests.rs"]
+mod linger;
 
 #[tokio::test]
 async fn the_hosts_own_addresses_include_loopback() {
@@ -211,6 +215,10 @@ impl Gate {
         *self.open.lock().unwrap() = true;
         self.cv.notify_all();
     }
+    /// Whoever comes from now on waits for the next release.
+    fn close(&self) {
+        *self.open.lock().unwrap() = false;
+    }
     /// A gate that opens when the returned guard drops, so a failing assertion releases the
     /// parked blocking threads instead of hanging the runtime's shutdown (Rust re-review M1).
     fn shut() -> (Arc<Self>, Opener) {
@@ -336,7 +344,7 @@ async fn audit_entries_are_written_while_every_lookup_slot_is_stuck() {
     for t in stuck {
         assert_eq!(t.await.unwrap().unwrap(), [public(443)]);
     }
-    assert_eq!(handle.shutdown().await, 0);
+    assert_eq!(handle.shutdown().await.entries, 0);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -370,7 +378,7 @@ async fn past_the_in_flight_bound_nothing_more_is_accepted_until_one_ends() {
             .iter()
             .all(|r| r == "egress.limit too-many-connections")
     );
-    assert_eq!(handle.shutdown().await, 0);
+    assert_eq!(handle.shutdown().await.entries, 0);
     drop(clients);
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -445,7 +453,57 @@ async fn rt_aud_02_a_connection_flood_on_net_sock_is_closed_and_counted() {
         "closing is not a latch: {out}"
     );
     frozen.thaw().await;
-    assert_eq!(handle.shutdown().await, 0);
+    assert_eq!(handle.shutdown().await.entries, 0);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// RT-AG-19, `net.sock` leg: a client whose process has not the uid that the session's clients have
+/// is closed before a byte of it is read, though it sent none, with one entry that names its uid.
+/// Past the admission rate it is closed and counted like any other, so refusals grow the log no
+/// faster. Control, in-test: the same settings with the test's own uid answer.
+#[tokio::test(start_paused = true)]
+async fn rt_ag_19_a_client_of_another_uid_is_refused_unread() {
+    use super::super::server::ADMISSION_BURST;
+    let dir = scratch("uid");
+    let own = Clients::own().uid;
+    let frozen = freeze();
+    for (name, uid) in [("own.sock", own), ("other.sock", own.wrapping_add(1))] {
+        let sock = dir.join(name);
+        let audit = Arc::new(Ends::default());
+        let crash = CrashReporter::channel().0;
+        let mut s = session(Arc::clone(&audit), 32, None, crash);
+        s.clients.uid = uid;
+        let handle = start_session(Arc::new(OnePublic), &sock, s);
+        if uid == own {
+            let out = bounded("the control", exchange(&sock, "evil.test:443")).await;
+            assert!(out.starts_with("HTTP/1.1 403 "), "control: {out}");
+            assert_eq!(audit.rows(), ["egress.deny host-not-allowed"], "control");
+        } else {
+            let mut silent = UnixStream::connect(&sock).await.unwrap();
+            let mut got = Vec::new();
+            bounded("the refusal", silent.read_to_end(&mut got))
+                .await
+                .unwrap();
+            assert!(got.is_empty(), "no reply: {got:?}");
+            let refused = format!("egress.deny peer-uid uid={own}");
+            assert_eq!(audit.rows(), std::slice::from_ref(&refused));
+            // One that had sent something is told that it was not read: the kernel ends its stream
+            // with an error for that, and not with an end. (Sent with no wait after the connect:
+            // the loop that refuses runs here.)
+            let mut early = std::os::unix::net::UnixStream::connect(&sock).unwrap();
+            std::io::Write::write_all(&mut early, b"GET / HTTP/1.1\r\n\r\n").unwrap();
+            early.set_nonblocking(true).unwrap();
+            let mut early = UnixStream::from_std(early).unwrap();
+            let end = bounded("its refusal", early.read(&mut [0u8; 4])).await;
+            assert_eq!(end.unwrap_err().kind(), io::ErrorKind::ConnectionReset);
+            let burst = ADMISSION_BURST as usize;
+            assert_eq!(flood(&sock, burst + 9).await, (0, burst + 9));
+            settle("the entries", || audit.rows().len() == burst).await;
+            assert!(audit.rows().iter().all(|r| *r == refused));
+        }
+        let _ = tokio::time::timeout(REAL_LIMIT, handle.shutdown()).await;
+    }
+    frozen.thaw().await;
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -462,7 +520,7 @@ async fn within_the_rate_nothing_is_counted() {
     assert_eq!(flood(&sock, burst).await, (burst, 0));
     tokio::time::advance(SHED_INTERVAL * 2).await;
     frozen.thaw().await;
-    assert_eq!(handle.shutdown().await, 0);
+    assert_eq!(handle.shutdown().await.entries, 0);
     let rows = audit.rows();
     assert_eq!(rows.len(), burst);
     assert!(
@@ -561,7 +619,53 @@ async fn a_failed_count_entry_carries_its_count_into_the_next() {
         Some("egress.shed rate closed=10 window_ms=2000")
     );
     frozen.thaw().await;
-    assert_eq!(handle.shutdown().await, 0);
+    assert_eq!(handle.shutdown().await.entries, 0);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// RT-AUD-04: after a failed append (here the count entry) a client is closed before a byte of it is
+/// read, however early it sent them and however long its own entry takes. The kernel ends its stream
+/// with an error for that, and not with an end.
+#[tokio::test(start_paused = true)]
+async fn a_client_after_the_latch_is_closed_unread() {
+    use super::super::server::ADMISSION_BURST;
+    use std::sync::atomic::Ordering::SeqCst;
+    let dir = scratch("latchunread");
+    let sock = dir.join("net.sock");
+    let (gate, _open) = Gate::shut();
+    gate.release();
+    let audit = Arc::new(Ends {
+        gate: Some(Arc::clone(&gate)),
+        fail_sheds: 1.into(),
+        ..Ends::default()
+    });
+    let frozen = freeze();
+    let handle = start(Arc::new(OnePublic), Arc::clone(&audit), 32, &sock);
+    let burst = ADMISSION_BURST as usize;
+    assert_eq!(flood(&sock, burst + 5).await, (burst, 5));
+    tokio::time::advance(SHED_INTERVAL).await;
+    settle("the failed count entry", || {
+        audit.shed_tries.load(SeqCst) == 1
+    })
+    .await;
+    gate.close();
+    let before = gate.entered();
+    let mut early = std::os::unix::net::UnixStream::connect(&sock).unwrap();
+    std::io::Write::write_all(&mut early, b"CONNECT a.mock.test:443 HTTP/1.1\r\n\r\n").unwrap();
+    early.set_nonblocking(true).unwrap();
+    let mut early = UnixStream::from_std(early).unwrap();
+    settle("its entry to be asked for", || gate.entered() > before).await;
+    // Time for the clients' thread to read it, if it may.
+    std::thread::sleep(Duration::from_millis(50));
+    gate.release();
+    let end = bounded("its close", early.read(&mut [0u8; 4])).await;
+    assert_eq!(end.unwrap_err().kind(), io::ErrorKind::ConnectionReset);
+    assert_eq!(
+        audit.rows().last().map(String::as_str),
+        Some("egress.deny audit-failed")
+    );
+    frozen.thaw().await;
+    assert_eq!(handle.shutdown().await.entries, 0);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -619,7 +723,7 @@ async fn a_connectors_connection_after_the_latch_gets_no_byte_and_a_tagged_deny(
         Some(&format!("egress.deny audit-failed{tag}"))
     );
     frozen.thaw().await;
-    assert_eq!(handle.shutdown().await, 0);
+    assert_eq!(handle.shutdown().await.entries, 0);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -679,7 +783,7 @@ async fn a_connectors_connections_are_served_and_uncounted_while_the_rate_is_spe
         Some("egress.shed rate closed=3 window_ms=1000")
     );
     frozen.thaw().await;
-    assert_eq!(handle.shutdown().await, 0);
+    assert_eq!(handle.shutdown().await.entries, 0);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -714,7 +818,7 @@ async fn the_count_is_written_before_waiting_connections_are_accepted() {
         "the interval's closes, before any waiting connection"
     );
     frozen.thaw().await;
-    assert_eq!(handle.shutdown().await, 0);
+    assert_eq!(handle.shutdown().await.entries, 0);
     drop(waiting);
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -758,87 +862,8 @@ async fn past_the_cap_the_rate_closes_before_the_429() {
     );
     frozen.thaw().await;
     drop(held);
-    assert_eq!(handle.shutdown().await, 0);
+    assert_eq!(handle.shutdown().await.entries, 0);
     std::fs::remove_dir_all(&dir).unwrap();
-}
-
-fn shedding(rate: u32, burst: u32) -> Shedding {
-    Shedding::of(&Limits {
-        admission_rate: rate,
-        admission_burst: burst,
-        ..Limits::new(4)
-    })
-}
-
-#[tokio::test(start_paused = true)]
-async fn shedding_admits_the_burst_then_counts_closes_from_the_first() {
-    let mut s = shedding(2, 3);
-    let t0 = tokio::time::Instant::now();
-    for _ in 0..3 {
-        assert!(s.admit(t0));
-    }
-    assert_eq!(
-        (s.due(), s.report(t0)),
-        (None, None),
-        "nothing closed, nothing owed"
-    );
-    assert!(!s.admit(t0));
-    tokio::time::advance(Duration::from_millis(100)).await;
-    let t1 = tokio::time::Instant::now();
-    assert!(!s.admit(t1));
-    assert_eq!(
-        s.due(),
-        Some(t0 + SHED_INTERVAL),
-        "due an interval after the first close"
-    );
-    assert_eq!(s.report(t1), Some((2, 100)));
-    // Half a second at 2/s gives one connection back.
-    tokio::time::advance(Duration::from_millis(400)).await;
-    let t2 = tokio::time::Instant::now();
-    assert!(s.admit(t2));
-    assert_eq!(s.report(t2), Some((2, 500)));
-    s.written();
-    assert_eq!(
-        (s.due(), s.report(t2)),
-        (None, None),
-        "written: nothing owed"
-    );
-    assert!(!s.admit(t2));
-    assert_eq!(
-        s.due(),
-        Some(t2 + SHED_INTERVAL),
-        "the next close opens a new window"
-    );
-    assert_eq!(s.report(t2), Some((1, 0)));
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_failed_shed_keeps_count_and_window_and_is_due_an_interval_later() {
-    let mut s = shedding(1, 1);
-    s.failed(tokio::time::Instant::now());
-    assert_eq!(s.due(), None, "nothing owed: a failure arms nothing");
-    let t0 = tokio::time::Instant::now();
-    assert!(s.admit(t0));
-    assert!(!s.admit(t0));
-    tokio::time::advance(SHED_INTERVAL).await;
-    let t1 = tokio::time::Instant::now();
-    s.failed(t1);
-    assert_eq!(s.due(), Some(t1 + SHED_INTERVAL));
-    assert!(s.admit(t1), "one second at 1/s gives one back");
-    assert!(!s.admit(t1));
-    assert_eq!(
-        s.due(),
-        Some(t1 + SHED_INTERVAL),
-        "a later close does not move it"
-    );
-    assert_eq!(
-        s.report(t1),
-        Some((2, 1000)),
-        "the window runs from the first close"
-    );
-    s.closed = u64::MAX;
-    assert!(!s.admit(t1));
-    assert_eq!(s.report(t1), Some((u64::MAX, 1000)), "the count saturates");
 }
 
 /// Holds a paused clock still while it lives: tokio does not auto-advance time while a
@@ -910,15 +935,16 @@ async fn flood_exchange(sock: &Path, target: &str) -> Option<String> {
     .await
 }
 
-/// Connects `n` clients no faster than the admission rate lets in: the burst at once, then one
-/// per `1 s / ADMISSION_RATE` with a margin, so none is closed over the rate (a test that needs
-/// more than a burst of admitted connections is paced; its assertions are unchanged).
+/// Connects `n` clients no faster than the admission rate lets in: half the burst at once, then
+/// one per `1 s / ADMISSION_RATE` with a margin, so none is closed over the rate (a test that needs
+/// more than a burst of admitted connections is paced; its assertions are unchanged). The burst is
+/// spent as the listener's thread takes the clients: the other half is for one that begins late.
 async fn connect_paced(sock: &Path, n: usize) -> Vec<UnixStream> {
     use super::super::server::{ADMISSION_BURST, ADMISSION_RATE};
     let step = Duration::from_secs(1) / ADMISSION_RATE + Duration::from_millis(10);
     let mut clients = Vec::new();
     for i in 0..n {
-        if i >= ADMISSION_BURST as usize {
+        if i >= ADMISSION_BURST as usize / 2 {
             tokio::time::sleep(step).await;
         }
         clients.push(UnixStream::connect(sock).await.unwrap());
@@ -1048,7 +1074,7 @@ async fn a_connectors_connections_are_served_tagged_and_stop_with_the_session() 
     open.read_exact(&mut ok).await.unwrap();
     // A tunnel waiting for its client hello (RT-NET-13) when the listener stops; the stop of a
     // tunnel whose hello passed is `server_tests::stopping_ends_checks_…`.
-    assert_eq!(handle.shutdown().await, 0);
+    assert_eq!(handle.shutdown().await.entries, 0);
     let tag = r#" origin={"call":1,"tool":"fetch"}"#;
     assert_eq!(
         audit.rows(),
@@ -1106,7 +1132,7 @@ async fn the_last_free_slot_serves_a_queued_connector_connection() {
     gate.release();
     until("every entry", || audit.rows().len() == bound).await;
     assert!(audit.rows().iter().any(|r| r.contains("origin=")));
-    assert_eq!(handle.shutdown().await, 0);
+    assert_eq!(handle.shutdown().await.entries, 0);
     drop((clients, local));
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -1194,7 +1220,7 @@ async fn stopped_with_entries_waiting(name: &str, n: usize) -> Stopped {
 struct Stopped {
     audit: Arc<Ends>,
     open: Opener,
-    stopping: tokio::task::JoinHandle<usize>,
+    stopping: tokio::task::JoinHandle<Left>,
     _clients: Vec<UnixStream>,
 }
 
@@ -1220,7 +1246,7 @@ async fn a_stop_waits_for_the_entries_that_wait_for_the_log() {
     assert_eq!(s.audit.rows().len(), 0);
     // The clock stands still while an entry is written, so the wait's last second is long enough.
     drop(s.open);
-    assert_eq!(s.stopping.await.unwrap(), 0);
+    assert_eq!(s.stopping.await.unwrap().entries, 0);
     assert_eq!(s.audit.rows().len(), 5);
 }
 
@@ -1230,8 +1256,14 @@ async fn a_stop_waits_for_the_entries_that_wait_for_the_log() {
 async fn a_stop_says_how_many_entries_still_wait() {
     let s = stopped_with_entries_waiting("stop-leaves", 5).await;
     pass(ENTRY_GRACE).await;
-    assert!(s.stopping.is_finished(), "the stop has no end");
-    assert_eq!(s.stopping.await.unwrap(), 5);
+    // The listener's thread ends in real time. The clock stands still meanwhile, since this task is
+    // always ready, so a limit that has not passed yet does not pass here either.
+    let real = std::time::Instant::now();
+    while !s.stopping.is_finished() {
+        assert!(real.elapsed().as_secs() < 10, "the stop has no end");
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(s.stopping.await.unwrap().entries, 5);
     assert_eq!(s.audit.rows().len(), 0);
     tokio::time::resume();
     drop(s.open);
@@ -1277,7 +1309,12 @@ fn start_reporting<R: Resolver>(
     roots: Option<super::super::roots::Roots>,
     crash: CrashReporter,
 ) -> EgressHandle {
-    use sally_core::manifest::parse_host_pattern;
+    let s = session(audit, max_connections, roots, crash);
+    start_session(resolver, sock, s)
+}
+
+/// Starts the listener of `s` at `sock`.
+fn start_session<R: Resolver>(resolver: Arc<R>, sock: &Path, s: SessionEgress) -> EgressHandle {
     let starter = Egress {
         resolver,
         dialer: Arc::new(Echo),
@@ -1285,30 +1322,36 @@ fn start_reporting<R: Resolver>(
         roots: BundleFiles::default(),
         secrets: Arc::new(crate::egress::inject::testing::Fixed::default()),
     };
+    starter.start(sock, s).unwrap()
+}
+
+/// The settings of a session that allows `a.mock.test:443` only.
+fn session(
+    audit: Arc<Ends>,
+    max_connections: usize,
+    roots: Option<super::super::roots::Roots>,
+    crash: CrashReporter,
+) -> SessionEgress {
     let rule = super::super::policy::Rule {
-        host: parse_host_pattern("a.mock.test").unwrap(),
+        host: sally_core::manifest::parse_host_pattern("a.mock.test").unwrap(),
         ports: vec![443],
     };
-    starter
-        .start(
-            sock,
-            SessionEgress {
-                policy: Policy::new(vec![rule], vec![]),
-                max_connections,
-                body_caps: (1 << 20, 1 << 20),
-                session: "s-1".into(),
-                level: AuditLevel::default(),
-                audit: audit as Arc<dyn AuditSink>,
-                crash,
-                ca: false,
-                timeout: Duration::from_secs(60),
-                grants: Vec::new(),
-                interception: None,
-                fetch: roots.is_some(),
-                roots,
-            },
-        )
-        .unwrap()
+    SessionEgress {
+        policy: Policy::new(vec![rule], vec![]),
+        max_connections,
+        body_caps: (1 << 20, 1 << 20),
+        session: "s-1".into(),
+        level: AuditLevel::default(),
+        audit: audit as Arc<dyn AuditSink>,
+        crash,
+        clients: Clients::own(),
+        ca: false,
+        timeout: Duration::from_secs(60),
+        grants: Vec::new(),
+        interception: None,
+        fetch: roots.is_some(),
+        roots,
+    }
 }
 
 /// Sends a CONNECT to `target` and reads the whole answer.
@@ -1396,7 +1439,7 @@ async fn a_panicking_accept_loop_is_reported_as_a_crash() {
         } else {
             start_reporting(Arc::new(OnePublic), Arc::default(), 4, &sock, None, crash)
         };
-        assert_eq!(handle.shutdown().await, 0, "no entry waits");
+        assert_eq!(handle.shutdown().await.entries, 0, "no entry waits");
         let told = crashes.try_recv().ok().map(|c| (c.task, c.payload));
         let wanted = panics.then(|| (NET_SOCK, "loop bug".to_owned()));
         assert_eq!(told, wanted);
@@ -1404,6 +1447,58 @@ async fn a_panicking_accept_loop_is_reported_as_a_crash() {
         assert_eq!(more.await.unwrap(), None, "one report, then no reporter");
     }
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// With the thread gone no client comes any more, and the session's fetches are still served. The
+/// loop learns it once and waits on: it does not ask the closed channel for as long as it lives.
+#[tokio::test]
+async fn a_fetch_is_served_after_the_thread_is_gone() {
+    let audit = Arc::new(Ends::default());
+    let s = session(Arc::clone(&audit), 4, None, CrashReporter::channel().0);
+    let proxy = Arc::new(Proxy::new(Parts {
+        policy: s.policy,
+        resolver: OnePublic,
+        dialer: Echo,
+        host: NoneOwned,
+        audit: s.audit,
+        session: s.session,
+        level: s.level,
+        limits: Limits::of_session(s.max_connections, s.body_caps),
+        interception: None,
+    }));
+    let from = Accepting {
+        callers: mpsc::channel(1).1,
+        uid: s.clients.uid,
+    };
+    let (tx, rx) = mpsc::channel::<Opened>(LOCAL_QUEUE);
+    let (_stop, stopping) = watch::channel(false);
+    let mut conns = JoinSet::new();
+    let served = accept_loop(from, proxy, rx, stopping, &mut conns);
+    tokio::pin!(served);
+    let mut polls = 0;
+    let served = std::future::poll_fn(|cx| {
+        polls += 1;
+        served.as_mut().poll(cx)
+    });
+    let fetched = async {
+        let (mut ours, theirs) = tokio::io::duplex(1024);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        tx.send((theirs, serde_json::json!({"call": 1})))
+            .await
+            .unwrap();
+        ours.write_all(b"CONNECT evil.test:443 HTTP/1.1\r\n\r\n")
+            .await
+            .unwrap();
+        let mut out = String::new();
+        ours.read_to_string(&mut out).await.unwrap();
+        assert!(out.starts_with("HTTP/1.1 403 "), "{out}");
+    };
+    tokio::select! {
+        () = served => panic!("the loop ended"),
+        fetched = tokio::time::timeout(REAL_LIMIT, fetched) => fetched.expect("not served"),
+    }
+    // One for each turn of the task that both run in, which wakes for a handful of things.
+    assert!(polls < 50, "{polls} turns");
 }
 
 struct OnePublic;
@@ -1482,10 +1577,13 @@ impl AuditSink for Ends {
         } else {
             String::new()
         };
+        let uid = a
+            .get("uid")
+            .map_or_else(String::new, |uid| format!(" uid={uid}"));
         self.rows
             .lock()
             .unwrap()
-            .push(format!("{} {why}{origin}{shed}", e.event()));
+            .push(format!("{} {why}{origin}{shed}{uid}", e.event()));
         Ok(())
     }
 }
@@ -1512,7 +1610,7 @@ async fn the_listener_serves_each_connection_and_stops_in_order() {
     open.read_exact(&mut ok).await.unwrap();
     // A tunnel waiting for its client hello (RT-NET-13) when the listener stops; the stop of a
     // tunnel whose hello passed is `server_tests::stopping_ends_checks_…`.
-    assert_eq!(handle.shutdown().await, 0);
+    assert_eq!(handle.shutdown().await.entries, 0);
     assert_eq!(
         audit.rows(),
         [
@@ -1529,9 +1627,6 @@ async fn the_listener_serves_each_connection_and_stops_in_order() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-fn scratch(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("sallyd-net-{tag}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+fn scratch(tag: &str) -> crate::egress::scratch::Scratch {
+    crate::egress::scratch::scratch_for_sockets("net", tag)
 }

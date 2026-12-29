@@ -42,16 +42,17 @@ use sally_core::text::Style;
 use serde_json::json;
 
 use crate::egress::local::Connector;
-use crate::egress::net::{EgressError, EgressHandle, EgressStarter, NET_SOCK, SessionEgress};
+use crate::egress::net::{
+    Clients, EgressError, EgressHandle, EgressStarter, Left, NET_SOCK, SessionEgress,
+};
 
 use super::argv::workspace_build;
-use super::budget::session_cost;
 use super::dirs::{DirError, MadeDirs, SessionDirs, staged_indices};
 use super::disk::DiskFloor;
 use super::ending::{Ending, Endings, Handing, Heard, Stand};
 use super::images::Chosen;
 use super::oci::intent::Built;
-use super::overlap::{RoleWork, Sessions, claims};
+use super::overlap::{Needs, RoleWork, Sessions, claims};
 use super::podman::Podman;
 use super::scan::{LaunchScan, ScanLimits, scan_mounts};
 use super::storage::StorageCheck;
@@ -539,6 +540,13 @@ impl Launcher {
         self.unfinished.ids()
     }
 
+    /// How many threads of ended sessions' `net.sock` wait for the kernel now (RT-NET-15).
+    /// Shutdown says it, and waits for none.
+    #[must_use]
+    pub fn threads_left(&self) -> usize {
+        self.sessions.threads_left()
+    }
+
     /// The launcher begins removing `role`'s container of `id` (a failed launch's cleanup, or
     /// the stop of one nobody holds): it may be left behind. Idempotent.
     fn cleanup_begins(&self, role: Role, id: &str) {
@@ -750,14 +758,21 @@ impl Launcher {
         not_written(&self.oplog, event, sid);
     }
 
-    /// The oplog line for the `left` entries of a session's proxy that still waited for the audit
-    /// log when its stop went on (#156): none for 0.
-    pub(super) fn entries_left(&self, sid: &str, left: usize) {
-        if left > 0 {
+    /// The oplog lines for what a session's proxy left behind when its stop went on: the entries
+    /// that still waited for the audit log (#156), and the thread of its `net.sock`.
+    pub(super) fn egress_left(&self, sid: &str, left: Left) {
+        if left.entries > 0 {
             self.oplog.error(
                 "sandbox",
                 "egress entries still wait for the audit log",
-                &[("session", sid), ("entries", &left.to_string())],
+                &[("session", sid), ("entries", &left.entries.to_string())],
+            );
+        }
+        if left.thread {
+            self.oplog.warn(
+                "sandbox",
+                "a stopped session's net.sock thread has not ended: it is left behind, and counted",
+                &[("session", sid)],
             );
         }
     }
@@ -910,9 +925,9 @@ impl Launcher {
     async fn admit_workspace(&self, req: &WorkspaceRequest) -> Result<Chosen, LaunchError> {
         let image = req.image()?;
         let v = Arc::clone(&req.manifest);
-        let fds = session_cost(req.manifest.manifest().network.max_connections);
+        let needs = Needs::of(&req.manifest.manifest().network);
         let c = blocking(move || claims(&v).map_err(LaunchError::Claims)).await?;
-        self.sessions.reserve(req.paths.id().as_str(), c, fds)?;
+        self.sessions.reserve(req.paths.id().as_str(), c, needs)?;
         Ok(image)
     }
 
@@ -998,7 +1013,7 @@ impl Launcher {
             recheck: Recheck::Scan(scan, Arc::clone(&req.manifest)),
         };
         let extra = Extra::Workspace {
-            egress,
+            egress: egress.map(Box::new),
             plan: Box::new(plan),
             paths: req.paths.clone(),
         };
@@ -1024,6 +1039,11 @@ impl Launcher {
             req.paths.id().as_str(),
             Arc::clone(&self.audit),
             req.crash.clone(),
+            Clients {
+                sessions: Arc::clone(&self.sessions),
+                uid: self.ids.uid,
+                oplog: self.oplog.clone(),
+            },
         );
         let egress = Arc::clone(&self.egress);
         let (redactors, id) = (
