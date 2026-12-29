@@ -68,7 +68,7 @@ impl<S> Meter<S> {
         }
     }
 
-    /// Hands at most `n` bytes (at least one) to each read. Defense in depth: hyper 1.12 checks
+    /// Hands at most `n` bytes (at least one) to each read. Defense in depth: hyper (1.13) checks
     /// its head-size limit on complete heads too, so this is not what bounds a head; should a
     /// hyper version check only partial heads, it bounds how far one read can carry a head past
     /// that limit (Task 9a-2 part 2). Replayed bytes ignore it: the proxy sets it

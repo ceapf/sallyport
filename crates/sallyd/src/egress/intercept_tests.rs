@@ -26,6 +26,9 @@ mod flood;
 #[path = "intercept_target_tests.rs"]
 mod target;
 
+#[path = "intercept_hyper_tests.rs"]
+mod hyper_itself;
+
 #[tokio::test]
 async fn a_grant_host_is_intercepted_rewritten_forwarded_and_audited_in_order() {
     let r = rig(Opts::default());
@@ -1006,6 +1009,20 @@ async fn a_garbled_head_after_the_upstream_hung_up_is_still_refused() {
         "{why}"
     );
     assert_eq!(r.sink.args("egress.close")["end"], json!("refused"));
+}
+
+/// A good request whose head was partly read when the upstream hung up: answered, not forwarded.
+#[tokio::test]
+async fn a_head_completed_after_the_upstream_hung_up_is_answered_502() {
+    let first = format!("GET /x HTTP/1.1\r\nHost: {HOST}\r\n");
+    let (r, out) = head_after_upstream_hangup(Duration::from_secs(30), &first, Some("\r\n")).await;
+    assert!(out.starts_with("HTTP/1.1 502 "), "{out}");
+    assert!(out.contains("upstream-closed"), "{out}");
+    let close = r.sink.args("egress.close");
+    assert_eq!(
+        (close["end"].clone(), close["requests"].clone()),
+        (json!("upstream-closed"), json!(0))
+    );
 }
 
 #[tokio::test]

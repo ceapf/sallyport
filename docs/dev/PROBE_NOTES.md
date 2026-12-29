@@ -610,7 +610,9 @@ storage read first, state re-checked before and after each call), unless it says
   never reaps), so skip `State: Z` when checking it is gone. Its port is free at once. (Task 8,
   RT-NET-10)
 
-## hyper (1.12, HTTP/1 server)
+## hyper (1.13, HTTP/1 server)
+
+Found on 1.12. What names a test holds on 1.13.1 too, where the test runs.
 
 - hyper answers a head it refuses with its own `400` (malformed head, differing duplicate
   `Content-Length`, a bad header line) or `431` (oversize head) and never calls the service: no
@@ -634,12 +636,12 @@ storage read first, state re-checked before and after each call), unless it says
 - With `half_close` off, a request whose EOF is already there is read whole and dropped in one
   poll: the service is called, but the future it returns is dropped before its first poll. What
   must happen for every request belongs in the call, not in the future. A body cut short is
-  another case: its reader gets an error, and the reply to that is still written. (hyper 1.12,
-  `a_chat_half_closed_from_the_start_is_recorded_and_not_answered`,
+  another case: its reader gets an error, and the reply to that is still written.
+  (`a_chat_half_closed_from_the_start_is_recorded_and_not_answered`,
   `a_half_closed_client_with_a_short_body_is_refused`)
 - hyper's HTTP/1 client refuses bytes that arrive before its request was sent; the error of the
   request then carries the reason as its source. `max_header_size` bounds a response head
-  exactly, also one that never ends. (hyper 1.12, `llm/engine_wire_tests.rs`)
+  exactly, also one that never ends. (`llm/engine_wire_tests.rs`)
 - hyper writes the interim `100 Continue` for `Expect: 100-continue` when the service first
   polls the body. On `llm.sock` that is before the request's entry, so the gate drops it: a
   client that waits for the 100 sends its body after its own timeout (curl: 1 s) instead.
@@ -737,10 +739,24 @@ storage read first, state re-checked before and after each call), unless it says
 - Searching a container for key material: libcrypto and OpenSSL's `loader_attic.so` contain the
   bare string `PRIVATE KEY`; match the armor `PRIVATE KEY-----` instead.
 
-## hyper 1.12 HTTP/1 (intercepted tunnels)
+## hyper 1.13 HTTP/1 (intercepted tunnels)
 
-Raw bytes into `server::conn::http1` over a duplex (Task 9a-2). Committed as
-tests in `egress/intercept_tests.rs` where the behaviour matters to the proxy.
+Raw bytes into `server::conn::http1` over a duplex (Task 9a-2), on 1.12. Committed as
+tests in `egress/intercept_tests.rs` where the behaviour matters to the proxy; those pass on 1.13.1
+too. What has no test was not asked again there, but for the points that name 1.13.
+- From 1.13 on, hyper's client drops the `Content-Length` of a response head that also has
+  `Transfer-Encoding`, before its caller sees the head. Whether a head names both has to be read
+  from its bytes: `egress::response_head`, with `httparse` as hyper uses it. The two end at the same
+  final head for 20 kinds of head, in reads of 7, 1000 and 4096 bytes
+  (`hypers_client_and_the_proxys_reader_end_at_the_same_head`). They differ for one more: a
+  `Transfer-Encoding` in an HTTP/1.0 response is an error in hyper's client where a body is read (not
+  for a `304`, say), and the reader has an answer there. (#508)
+- On 1.13 the first `SendRequest::ready()` succeeds before the connection future was ever polled. So
+  a first request that came together with the upstream's close was audited, counted and never sent
+  whenever the client's side was polled before the upstream's connection. The proxy polls that
+  connection first (`a_first_request_beside_the_upstreams_close_is_not_audited`). A close that the
+  proxy has not read yet, or that comes while the entry is written, still leaves a request audited,
+  counted and not sent: the entry comes before the effect. (#508)
 - `Transfer-Encoding: chunked` with `Content-Length`: the service sees only `transfer-encoding`;
   hyper drops `Content-Length` and reads the body chunked.
 - `Content-Length` twice with the same value: merged into one. Different values, `1, 1` and
@@ -772,8 +788,9 @@ tests in `egress/intercept_tests.rs` where the behaviour matters to the proxy.
   defense in depth.
 - The client accepts equal duplicate response `Content-Length`s, as two lines or one `6, 6`
   list, and keeps every line in the `HeaderMap`; differing ones fail its parse
-  (`content_length_parse_all`, `headers.rs`). With `Transfer-Encoding: chunked` it reads chunked
-  and keeps the `Content-Length` header too. `rewrite::response` refuses all of these. (9a-2)
+  (`content_length_parse_all`, `headers.rs`). With `Transfer-Encoding: chunked` it reads chunked;
+  up to 1.12 it keeps the `Content-Length` header too, from 1.13 on it drops it. The proxy refuses
+  all of these (`rewrite::response`). (9a-2, #508)
 - The server never writes `Content-Length` on a 204 or 304 (`can_have_content_length`); a HEAD
   answer keeps it. `Incoming::size_hint().exact()` on a client response is `Some(0)` for HEAD,
   204 and 304, whatever the header says. (9a-2)
@@ -785,7 +802,10 @@ tests in `egress/intercept_tests.rs` where the behaviour matters to the proxy.
 - A connection future that completed cleanly but is kept does **not** fail `ready()`: after a
   `Connection: close` response it stays pending, after keep-alive plus EOF it is `Ok` and
   `send_request` never completes (no `want::Taker` cancel on a clean shutdown). Drop the
-  connection future when it completes. (9a-2, a review's probe)
+  connection future when it completes. (9a-2, a review's probe, on 1.12. By its source, on 1.13 a
+  finished future that is kept does make `ready()` fail, but for one that ended with a `101`: it
+  cancels the channel and empties its queue before it completes. Not probed, and the proxy still
+  drops it.)
 - A response for which the server disabled keep-alive mid-exchange (`graceful_shutdown`) carries
   hyper's own `connection: close`, and a pipelined request behind it is never read. (9a-2 H1)
 - `graceful_shutdown` on the server keeps reading a head it holds part of only on the
@@ -793,8 +813,9 @@ tests in `egress/intercept_tests.rs` where the behaviour matters to the proxy.
   when the keep-alive state is `Idle` (a partial head after a finished exchange is dropped) or
   when nothing has reached hyper's read buffer yet (`dispatch.rs` `disable_keep_alive`, even if
   bytes wait in the transport). A test of a head refused after the upstream ended must let hyper
-  buffer part of the first head before the upstream hangs up; `select!`'s random branch order
-  otherwise makes it pass or fail by chance (10 of 30). (9a-2)
+  buffer part of the first head before the upstream hangs up. With `select!`'s random branch order it
+  passed or failed by chance otherwise (10 of 30); now that the upstream's side is polled first, the
+  tunnel would always close with the head unread. (9a-2, #508)
 
 ## Replies through sally-shim (#71)
 

@@ -60,7 +60,7 @@ pub const MAX_RESPONSE_HEAD: usize = 64 * 1024;
 /// Header lines a head may have, either way.
 const MAX_HEADERS: usize = 100;
 /// Most plaintext bytes hyper gets per read, client side and upstream side; hyper's head limit
-/// (`max_header_size`) is set this much below the bound. hyper 1.12 checks that limit on a
+/// (`max_header_size`) is set this much below the bound. hyper (1.13) checks that limit on a
 /// partial head and on a complete one, so the cut is exact: a request head passes iff it is at
 /// most `MAX_HEAD - REQUEST_READ` (7168) bytes, a response head iff at most
 /// `MAX_RESPONSE_HEAD - RESPONSE_READ` (61440). The read cap is defense in depth (Task
@@ -383,9 +383,8 @@ impl<R: Resolver, D: Dialer, H: HostAddrs> Proxy<R, D, H> {
         };
         // Driven here, not spawned: the upstream connection and its TLS stream are dropped with
         // this future, so the tunnel's end closes them by ownership (9a-2 part 2).
-        // Dropped as soon as it completes, too: only then does `ready()` fail for a request read
-        // afterwards (an ended but kept connection future leaves it ready or pending; rust
-        // re-review H1).
+        // Dropped as soon as it completes, too: then `ready()` fails for every request read
+        // afterwards, whatever a finished connection that is kept would say (PROBE_NOTES).
         let mut conn = Some(Box::pin(conn));
         let sender = tokio::sync::Mutex::new(sender);
         let svc = service_fn(|req| self.exchange(req, st, &sender));
@@ -394,12 +393,17 @@ impl<R: Resolver, D: Dialer, H: HostAddrs> Proxy<R, D, H> {
         let idle = idle_out(&st.act, self.limits.idle, st);
         tokio::pin!(idle);
         loop {
+            // The upstream first: hyper says it is ready for the first request before this
+            // connection was ever polled, so a request beside a close that can be read by now would
+            // be audited and counted, and never sent. (A close that comes later, while the entry is
+            // written, still leaves such an entry: it is written before the request is sent.)
             tokio::select! {
-                r = &mut served => return self.served(r, st).await,
+                biased;
                 _ = async { conn.as_mut()?.await.ok() }, if conn.is_some() => {
                     conn = None;
                     served.as_mut().graceful_shutdown();
                 }
+                r = &mut served => return self.served(r, st).await,
                 () = &mut idle => return End::IdleTimeout,
             }
         }

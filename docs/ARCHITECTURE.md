@@ -2450,9 +2450,12 @@ sallyport/
   per tunnel, used for one request at a time, never pooled or replayed; an upstream close between
   requests ends the tunnel (`closed`). When the upstream connection ends, a response in flight is
   still delivered whole, then the tunnel closes (`closed`) without waiting for the client; a
-  request that arrives after the upstream closed is not forwarded and not counted: `egress.close
-  upstream-closed`, then 502 (from the 9a-2 review). A head that hyper refuses after the upstream ended
-  (too large, garbled, or stalled once started) is still audited and ends the tunnel `limit` or
+  request that arrives after the upstream closed is not forwarded and not counted. If its head was
+  read by then, or a part of it and it is the tunnel's first, it gets `egress.close
+  upstream-closed`, then 502 (from the 9a-2 review); otherwise the tunnel closes with the request
+  unread and no reply. A request whose entry was being written when the upstream closed is audited
+  and counted, though not sent: the entry comes first. A head that hyper refuses after the upstream
+  ended (too large, garbled, or stalled once started) is still audited and ends the tunnel `limit` or
   `refused`, as it would with the upstream up (9a-2).
   - Request head rules, in order: (1) check as received — not `CONNECT`, HTTP/1.1, origin-form
     target only (absolute, authority and `*` forms are 400 `malformed`), exactly one `Host`,
@@ -2526,7 +2529,7 @@ sallyport/
     line included) passes iff it is at most 7168 bytes (7 KiB) and is refused from 7169 (431,
     `egress.limit head-too-large`); a response head passes iff at most 61440 bytes (60 KiB) and
     is refused from 61441 (502, `response-too-large`, `part: "head"`). The cut is hyper's
-    `max_header_size`, which hyper 1.12 checks on a partial head and on a complete one, so it
+    `max_header_size`, which hyper (1.13) checks on a partial head and on a complete one, so it
     holds wherever reads end. Its `max_buf_size` of 8 KiB / 64 KiB is the backstop: with the
     proxy handing hyper at most 1 KiB (client side) / 4 KiB (upstream side) per read, no head
     over 8 KiB / 64 KiB could pass even a hyper that checked only partial heads. So the in-tunnel
