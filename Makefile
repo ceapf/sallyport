@@ -253,7 +253,7 @@ MUTANTS_WIDE_TESTS_CORE :=
 # period. make nextest, make redteam and CI run them.
 MUTANTS_WIDE_TESTS_SALLYD := --lib --test=argv --test=scan
 # The shim's relay_stall binary is left out on purpose: its tests wait out the binary's fixed 5 s
-# connect and accept bounds (about 5 s to 8 s, around the mutation profile's 7.5 s slow period,
+# connect and accept bounds (about 5 s to 9 s, around the mutation profile's 7.5 s slow period,
 # not raised). make test and CI run it; the logic it exercises has fast library tests that run
 # per mutant.
 MUTANTS_WIDE_TESTS_SHIM := --lib --test=relay --test=relay_bin --test=relay_write_errors \

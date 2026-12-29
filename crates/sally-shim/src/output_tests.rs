@@ -23,6 +23,11 @@ impl Drop for Folder {
     }
 }
 
+/// A limiter for the connects alone: no watchdog, and nobody reads its lines.
+fn limiter() -> std::sync::Arc<Limiter> {
+    Limiter::new(1, std::sync::mpsc::sync_channel(0).0)
+}
+
 /// All of `stream`.
 fn all(mut stream: UnixStream) -> Vec<u8> {
     let mut got = Vec::new();
@@ -63,7 +68,7 @@ fn the_command_has_two_connections_and_the_report_is_the_third() {
     let dir = Folder::made("three");
     let path = dir.0.join("o");
     let listener = UnixListener::bind(&path).unwrap();
-    let (streams, reporter) = open(&path).unwrap();
+    let (streams, reporter) = open(&limiter(), &path).unwrap();
     let mut taken = (0..3).map(|_| listener.accept().unwrap().0);
     let (out, err) = streams.into_stdio();
     let script = "printf 'a\\377b'; printf 'c\\001' >&2; exit 3";
@@ -85,11 +90,11 @@ fn a_report_that_cannot_be_sent_is_left() {
     let dir = Folder::made("gone");
     let path = dir.0.join("o");
     let listener = UnixListener::bind(&path).unwrap();
-    let (_streams, unsent) = open(&path).unwrap();
+    let (_streams, unsent) = open(&limiter(), &path).unwrap();
     let [_, _, third] = [(); 3].map(|()| listener.accept().unwrap().0);
     drop(unsent);
     assert_eq!(all(third), b"r");
-    let (_streams, reporter) = open(&path).unwrap();
+    let (_streams, reporter) = open(&limiter(), &path).unwrap();
     drop(listener);
     reporter.send(Report::Relay);
 }
@@ -98,7 +103,7 @@ fn a_report_that_cannot_be_sent_is_left() {
 #[test]
 fn a_missing_socket_is_an_error_without_its_path() {
     let dir = Folder::made("none");
-    let e = open(&dir.0.join("o")).unwrap_err();
+    let e = open(&limiter(), &dir.0.join("o")).unwrap_err();
     assert_eq!(e.kind(), io::ErrorKind::NotFound);
     let said = e.to_string();
     assert!(

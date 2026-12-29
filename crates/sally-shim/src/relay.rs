@@ -8,7 +8,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::args::{ListenSpec, is_listen_ip};
@@ -169,7 +169,8 @@ impl Limiter {
     }
 
     /// A limiter with an explicit linger, clamped to [`MAX_LINGER`], and connect bound. The bound
-    /// covers every connect made through the limiter, the listen modes' and stdio mode's alike;
+    /// covers every connect made through the limiter, the listen modes', those of `run` to its
+    /// output socket and stdio mode's alike;
     /// the [`watchdog`] checks every fifth of it, at least every 1 ms (so a zero bound ends a
     /// stalled connect after about 6 ms).
     #[must_use]
@@ -396,10 +397,25 @@ pub fn serve(listener: TcpListener, socket: &Path, limiter: &Arc<Limiter>) -> io
         thread::Builder::new()
             .name("conn".into())
             .stack_size(THREAD_STACK_BYTES)
-            .spawn(move || after_relay(&lim, relay_connection(tcp, &path, &lim, &slot)))
+            .spawn(move || {
+                let end = relay_connection(tcp, &path, &lim, &slot, copy_thread);
+                after_relay(&lim, end);
+            })
             // The closure (the stream and the slot with it) is gone; the slot was released.
             .map_err(|_| no_thread())?;
     }
+}
+
+/// How a connection's copy toward the server gets its thread: [`copy_thread`], but for a test of
+/// one that cannot start.
+type StartCopy = fn(Box<dyn FnOnce() + Send>) -> io::Result<JoinHandle<()>>;
+
+/// Starts a connection's copy toward the server on a thread of its own.
+fn copy_thread(copy: Box<dyn FnOnce() + Send>) -> io::Result<JoinHandle<()>> {
+    thread::Builder::new()
+        .name("up".into())
+        .stack_size(THREAD_STACK_BYTES)
+        .spawn(copy)
 }
 
 /// What a connection's thread does with its relay's end: a copy thread that could not start
@@ -463,7 +479,8 @@ macro_rules! half {
 half!(TcpStream);
 half!(UnixStream);
 
-/// One TCP connection: connect to the Unix socket, then copy both ways until done.
+/// One TCP connection: connect to the Unix socket, then copy both ways until done, the copy
+/// toward the server on the thread that `start` starts ([`copy_thread`] in the binary).
 ///
 /// When the server-to-client direction ends (the server's EOF, a read error, or a failed write
 /// to the client), the client gets [`Limiter::linger`] to close its end; after that the
@@ -498,6 +515,7 @@ fn relay_connection(
     socket: &Path,
     limiter: &Arc<Limiter>,
     _slot: &Slot,
+    start: StartCopy,
 ) -> io::Result<()> {
     // Before the connect, so a connection that cannot be bounded never reaches the server.
     tcp.write_wait(limiter.linger)?;
@@ -513,20 +531,17 @@ fn relay_connection(
     let upstream = {
         let (from, to) = (Arc::clone(&tcp), Arc::clone(&uds));
         let (linger, cut) = (limiter.linger, Arc::clone(&cut));
-        thread::Builder::new()
-            .name("up".into())
-            .stack_size(THREAD_STACK_BYTES)
-            .spawn(move || {
-                let toward = Direction::ToServer {
-                    linger,
-                    cut: &cut,
-                    down_done: &down_done_rx,
-                };
-                copy_half(&*from, &*to, toward);
-                drop(done_tx);
-            })
-            // Fatal for the relay, told apart from the connect's errors by its type ([`serve`]).
-            .map_err(|_| no_thread())?
+        let copy = move || {
+            let toward = Direction::ToServer {
+                linger,
+                cut: &cut,
+                down_done: &down_done_rx,
+            };
+            copy_half(&*from, &*to, toward);
+            drop(done_tx);
+        };
+        // Fatal for the relay, told apart from the connect's errors by its type ([`serve`]).
+        start(Box::new(copy)).map_err(|_| no_thread())?
     };
     copy_half(&*uds, &*tcp, Direction::ToClient);
     // Wakes a discard waiting on a client that half-closed (see `discard`).

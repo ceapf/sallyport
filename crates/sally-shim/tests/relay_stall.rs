@@ -1,12 +1,15 @@
 //! The `sally-shim` binary's real-time bounds: a connect to the server's socket still pending
 //! past its bound ends the relay with the reserved status (#313), in each mode (in `run` mode
-//! the child first, in stdio mode too), also while its stderr is stalled; and accept failures
-//! past their bound in a row end it the same way.
+//! the child first, in stdio mode too), also while its stderr is stalled; a connect of `run`
+//! mode's to its output socket ends it the same way, before the command starts; and accept
+//! failures past their bound in a row end it the same way. A stop of the whole process longer
+//! than the bound ends nothing.
 //!
 //! These tests wait out the binary's real bounds, which nothing in the environment or the argv
 //! changes: 5 s, a stall ended at the sixth check after the one its connect began under (5 to
-//! 6 s), up to the last line's 1 s wait, with the queue and pipe filled first; 100 failed
-//! accepts 50 ms apart. They take about 5 s to 8 s, around the mutation profile's 7.5 s slow
+//! 6 s), up to the last line's 1 s wait, or the 2 s after which the process ends without its
+//! main thread, with the queue and pipe filled first; 100 failed accepts 50 ms apart; a stop of
+//! 7 s. They take about 5 s to 9 s, around the mutation profile's 7.5 s slow
 //! period (.config/nextest.toml), whose limit is not raised. So this binary is not run per
 //! mutant (Makefile `MUTANTS_WIDE_TESTS_SHIM`); `make test` and CI run it every time. The
 //! logic is under mutation through fast library tests with short bounds set through the
@@ -16,6 +19,8 @@
 mod common;
 
 use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
@@ -23,11 +28,13 @@ use std::time::{Duration, Instant};
 
 use common::{
     BinShim, LINE_WAIT, Reaper, Scratch, T, connect, echo, fill_pipe, full_backlog, listen_args,
-    out_server, private_loopback, read_exact_vec, shim_bin, uds_server, variant, variant_main,
+    out_server, private_loopback, read_exact_vec, shim_bin, somaxconn, uds_server, variant,
+    variant_main,
 };
+use sally_shim::END_WAIT;
 
 /// The binary with an output socket of the tests' ([`common::variant`]); otherwise nothing. Not a
-/// test of anything: `run` mode's test below runs it.
+/// test of anything: `run` mode's tests below run it.
 #[test]
 fn variant_entry() {
     variant_main(sally_shim::serve);
@@ -234,6 +241,174 @@ fn a_stalled_connect_in_run_mode_ends_the_child_first() {
     shim.expect_line_where("the line saying why", |l| {
         l.starts_with("sally-shim: ") && l.contains("still pending") && l.contains("command")
     });
+}
+
+/// `run` mode's connects to its output socket have the same bound: with a server whose queue is
+/// full, the relay ends with the reserved status before a listener is bound or the command starts.
+/// The main thread is the one that waits, so the process ends [`END_WAIT`] after the bound, with
+/// no line. Control: with room in the queue, the listener is bound and the command runs.
+#[test]
+fn a_stalled_connect_to_the_output_socket_ends_run_mode_with_no_command() {
+    let start = |s: &Scratch, addr| {
+        let (listen, mark) = (format!("{addr}=/none"), s.sock());
+        let command = ["--", "/bin/touch", mark.to_str().unwrap()];
+        let args = [&["run", "--listen", &listen], &command[..]].concat();
+        let mut cmd = variant(&args, &s.out());
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        Reaper(cmd.spawn().unwrap())
+    };
+    // The relay's own lines, once it has exited (the variant is a test binary, with its own).
+    let lines = |relay: &mut Reaper| {
+        let mut all = String::new();
+        let mut err = relay.0.stderr.take().unwrap();
+        err.read_to_string(&mut all).unwrap();
+        let own = all.lines().filter(|l| l.starts_with("sally-shim: "));
+        own.map(str::to_owned).collect::<Vec<_>>()
+    };
+    let (room, addr) = (Scratch::new("outctl"), private_loopback(15));
+    let streams = out_server(&room.out());
+    let mut ctl = start(&room, addr);
+    assert_eq!(ctl.0.wait().unwrap().code(), Some(0), "control");
+    assert!(room.sock().exists(), "control: the command ran");
+    let listening = format!("sally-shim: listening on {addr}");
+    assert_eq!(lines(&mut ctl), [listening], "control: the listener");
+    streams.join().unwrap();
+
+    let s = Scratch::new("outstall");
+    let (listener, filler) = full_backlog(&s.out());
+    let started = Instant::now();
+    let addr = private_loopback(16);
+    let mut relay = start(&s, addr);
+    let deadline = started + CONNECT_BOUND + CONNECT_BOUND / 5 + END_WAIT + T;
+    let mut bound = false;
+    let status = loop {
+        if let Some(status) = relay.0.try_wait().unwrap() {
+            break Some(status);
+        }
+        if Instant::now() >= deadline {
+            break None;
+        }
+        bound |= TcpStream::connect(addr).is_ok();
+        thread::sleep(Duration::from_millis(50));
+    };
+    let took = started.elapsed();
+    let ran = s.sock().exists();
+    drop(listener);
+    filler.join().unwrap();
+    let status = status.unwrap_or_else(|| panic!("the relay still waits for its output socket"));
+    assert!(took >= CONNECT_BOUND, "ended before the bound: {took:?}");
+    assert_eq!(status.code(), Some(RESERVED), "{status:?}");
+    assert!(!ran, "the command ran");
+    assert!(!bound, "a listener was bound");
+    assert_eq!(lines(&mut relay), [""; 0], "a line of the relay's");
+}
+
+/// Sends `signal` to `pid`.
+fn signal(pid: u32, signal: &str) {
+    let sent = Command::new("kill")
+        .args([signal, &pid.to_string()])
+        .status()
+        .unwrap();
+    assert!(sent.success(), "kill {signal}: {sent:?}");
+}
+
+/// Whether every thread of `pid` is stopped.
+fn stopped(pid: u32) -> bool {
+    std::fs::read_dir(format!("/proc/{pid}/task"))
+        .unwrap()
+        .all(|t| {
+            std::fs::read_to_string(t.unwrap().path().join("stat")).is_ok_and(|s| {
+                s.rsplit_once(") ")
+                    .is_some_and(|(_, rest)| rest.starts_with('T'))
+            })
+        })
+}
+
+/// Whether `pid` has a thread of this name that sleeps.
+fn sleeps(pid: u32, name: &str) -> bool {
+    std::fs::read_dir(format!("/proc/{pid}/task"))
+        .unwrap()
+        .any(|t| {
+            std::fs::read_to_string(t.unwrap().path().join("stat"))
+                .is_ok_and(|s| s.contains(&format!(" ({name}) S ")))
+        })
+}
+
+/// A stop of the whole process (a paused container, a machine that slept) is no stalled connect,
+/// however long it lasts: the bound counts the watchdog's checks, which stop too. A relay stopped
+/// past the bound with a connect pending carries that connection once the server takes it, and
+/// serves on. Controls: the queue is full before the relay connects, its connect waits before the
+/// stop, and the process was really stopped.
+#[test]
+fn a_relay_stopped_past_the_bound_with_a_connect_pending_serves_on() {
+    let s = Scratch::new("stopped");
+    let listener = UnixListener::bind(s.sock()).unwrap();
+    // Exactly what fills the queue, so that taking these leaves it empty (`full_backlog`'s filler
+    // would fill it again meanwhile).
+    let queued = somaxconn() + 1;
+    let held: Vec<_> = (0..queued)
+        .map(|_| UnixStream::connect(s.sock()).unwrap())
+        .collect();
+    // Before the relay's connect, so that it cannot be this one that took the last place.
+    let path = s.sock();
+    let probe = thread::spawn(move || UnixStream::connect(path));
+    thread::sleep(Duration::from_millis(300));
+    assert!(!probe.is_finished(), "control: the queue has room");
+    let addr = private_loopback(14);
+    let mut cmd = shim_bin();
+    listen_args(&mut cmd, addr, &s.sock());
+    let mut shim = BinShim::start(cmd, addr);
+    let pid = shim.child.0.id();
+    let mut client = connect(addr);
+    client.write_all(b"x").unwrap();
+    // The thread that took the client does nothing else before its connect that waits.
+    let deadline = Instant::now() + T;
+    while !sleeps(pid, "conn") {
+        assert!(
+            Instant::now() < deadline,
+            "control: the relay's connect never waited"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    signal(pid, "-STOP");
+    let deadline = Instant::now() + T;
+    while !stopped(pid) {
+        assert!(
+            Instant::now() < deadline,
+            "control: the relay never stopped"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    thread::sleep(CONNECT_BOUND + CONNECT_BOUND / 5 + Duration::from_secs(1));
+    assert!(stopped(pid), "control: the relay was stopped all along");
+    signal(pid, "-CONT");
+    // Long enough for the watchdog's first check after the stop to find the connect still pending,
+    // far shorter than the checks that end the relay.
+    thread::sleep(Duration::from_millis(500));
+
+    thread::spawn(move || {
+        for _ in 0..queued {
+            drop(listener.accept().unwrap());
+        }
+        for stream in listener.incoming() {
+            let stream = stream.unwrap();
+            thread::spawn(move || echo(stream));
+        }
+    });
+    let mut got = [0; 1];
+    let read = client.read_exact(&mut got);
+    let ended = shim.child.0.try_wait().unwrap();
+    assert!(ended.is_none(), "the stop ended the relay: {ended:?}");
+    read.unwrap();
+    assert_eq!(&got, b"x");
+    let mut second = connect(addr);
+    second.write_all(b"y").unwrap();
+    assert_eq!(read_exact_vec(&mut second, 1), b"y", "a second client");
+    assert!(shim.child.0.try_wait().unwrap().is_none());
+    drop((held, probe.join().unwrap().unwrap()));
 }
 
 /// Stdio mode's one connect has the same bound: into a queue that is full and never drained,

@@ -237,13 +237,47 @@ fn relay_connection_bounds_writes_to_the_client_by_the_limiter_s_linger() {
     drop(client);
     let limiter = Limiter::with_linger(1, linger, quiet());
     let slot = limiter.admit().unwrap();
-    let relayed = relay_connection(tcp, &sock, &limiter, &slot);
+    let relayed = relay_connection(tcp, &sock, &limiter, &slot, copy_thread);
     // Wakes the server's accept if the relay never connected, so the join below cannot hang;
     // harmless if it did (refused, or queued on a listener about to close).
     let _ = std::os::unix::net::UnixStream::connect(&sock);
     closing.join().unwrap();
     relayed.unwrap();
     assert_eq!(seen.write_timeout().unwrap(), Some(linger));
+}
+
+/// A copy thread that cannot start is told apart from every other failure of a connection where
+/// it happens, and ends the relay. Control: with one that starts, the same connection ends well.
+#[test]
+fn a_connection_whose_copy_thread_cannot_start_is_no_thread() {
+    let dir = ScratchDir::create("nocopy");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let limiter = Limiter::new(1, quiet());
+    // The server closes at once and the client is gone, so the relay ends promptly. Each call has
+    // a server of its own, so what one left in its queue is not the next one's.
+    let relayed = |name: &str, start: StartCopy| {
+        let sock = dir.0.join(name);
+        let server = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let closing = thread::spawn(move || drop(server.accept()));
+        drop(TcpStream::connect(listener.local_addr().unwrap()).unwrap());
+        let (tcp, _) = listener.accept().unwrap();
+        let slot = limiter.admit().unwrap();
+        let relayed = relay_connection(tcp, &sock, &limiter, &slot, start);
+        // As above: the join cannot hang if the relay never connected.
+        let _ = std::os::unix::net::UnixStream::connect(&sock);
+        closing.join().unwrap();
+        relayed
+    };
+    relayed("a", copy_thread).unwrap();
+    let failed = relayed("b", |_| Err(ErrorKind::WouldBlock.into()));
+    assert!(
+        failed.as_ref().is_err_and(is_no_thread),
+        "not told apart: {failed:?}"
+    );
+    let (ender, causes) = crate::end::ender(Duration::ZERO, Arc::new(|_| {}));
+    limiter.end_with(ender);
+    after_relay(&limiter, failed);
+    assert_eq!(causes.try_recv().unwrap(), crate::end::Cause::NoThread);
 }
 
 #[test]

@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::io;
+use std::io::{self, Read};
 use std::os::unix::process::ExitStatusExt;
 use std::process::ExitStatus;
 use std::sync::mpsc;
@@ -67,6 +67,72 @@ fn any_cause_ends_the_child_first() {
         // The child was killed and reaped before the return: a 30 s sleep returned at once.
         assert!(begun.elapsed() < Duration::from_secs(10), "{cause:?}");
     }
+}
+
+/// A connect to the output socket that waited past its bound has ended `run` also when it comes
+/// through, or fails, before the process exits: the relay's own status, and no command. That none
+/// was started is read from the report: one that was started and killed at once says so there, and
+/// may leave no other trace. Controls: without a cause the command runs and is reported, and a
+/// missing socket is the relay's error.
+#[test]
+fn a_cause_that_came_while_the_output_opened_starts_no_command() {
+    let dir = std::env::temp_dir().join(format!("shim-entry-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let there = dir.join("o");
+    let listener = std::os::unix::net::UnixListener::bind(&there).unwrap();
+    // The connections of a run that has ended wait in the queue: a missing one is an error here.
+    listener.set_nonblocking(true).unwrap();
+    // What the three connections of a run that has ended carried: output, error, report.
+    let carried = || {
+        [(); 3].map(|()| {
+            let (mut stream, _) = listener.accept().unwrap();
+            let bound = Some(Duration::from_secs(10));
+            stream.set_read_timeout(bound).unwrap();
+            let mut got = Vec::new();
+            stream.read_to_end(&mut got).unwrap();
+            got
+        })
+    };
+    // How `run` with this output socket and this cause ends, and whether its command ran.
+    let ends = |out: &Path, cause: Option<Cause>| {
+        let mark = dir.join("ran");
+        let (ender, causes) = end::ender(Duration::ZERO, Arc::new(|_| {}));
+        if let Some(cause) = cause {
+            ender.end(cause);
+        }
+        let wiring = Wiring {
+            serve: |_, _, _| Ok(()),
+            exit: Arc::new(|_| {}),
+            end_wait: Duration::ZERO,
+            last_line_wait: Duration::from_secs(5),
+            poll: POLL,
+            out: out.to_owned(),
+        };
+        let listeners = Listeners {
+            specs: Vec::new(),
+            max_connections: 1,
+        };
+        let command = cmd(&["/bin/touch", mark.to_str().unwrap()]);
+        let ended = run(listeners, &command, &ender, &causes, &wiring);
+        let ran = std::fs::remove_file(&mark).is_ok();
+        (ended.map_err(|e| e.kind()), ran)
+    };
+    let missing = dir.join("none");
+    let stalled = Some(Cause::StalledConnect(Duration::from_secs(5)));
+    let control = (ends(&there, None), carried());
+    let no_socket = ends(&missing, None);
+    let through = (ends(&there, stalled), carried());
+    let failed = ends(&missing, stalled);
+    let _ = std::fs::remove_dir_all(&dir);
+    let not_found = io::ErrorKind::NotFound;
+    let with_report = |report: &[u8]| [b"1".to_vec(), b"2".to_vec(), report.to_vec()];
+    let ran = ((Ok(0), true), with_report(b"re\0"));
+    assert_eq!(control, ran, "control: no cause");
+    assert_eq!(no_socket, (Err(not_found), false), "control: no socket");
+    let ended = ((Ok(RESERVED), false), with_report(b"r"));
+    assert_eq!(through, ended, "it came through");
+    assert_eq!(failed, (Ok(RESERVED), false), "it failed");
 }
 
 /// Set only by [`under_ignored_sigchld`], in the copy of this test binary it starts.
