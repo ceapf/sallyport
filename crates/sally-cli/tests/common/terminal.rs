@@ -2,7 +2,7 @@
 //! and its stdin, and when a test gives it a width, its stdout too.
 
 use std::io::{Read, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -64,7 +64,6 @@ impl Drop for Home {
 /// A pseudo-terminal: (controller, terminal).
 fn pty() -> (std::fs::File, std::fs::File) {
     use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
-    use std::os::unix::fs::OpenOptionsExt;
     // Closed in the run: a run that held it would keep its own terminal open once the test is gone.
     let flags = OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC;
     let controller = openpt(flags).unwrap();
@@ -101,6 +100,38 @@ impl Drop for Running {
             let _ = child.wait();
         }
     }
+}
+
+/// The rows that a terminal of `columns` shows once `written` was written on it: a carriage return
+/// goes back to the first column, what comes next stands over what was there, and a full row goes on
+/// in the next one.
+#[allow(dead_code)] // Not every test binary that includes this module looks at the rows.
+pub fn rows_shown(written: &str, columns: usize) -> Vec<String> {
+    let mut rows: Vec<Vec<char>> = vec![Vec::new()];
+    let mut column = 0;
+    for c in written.chars() {
+        if c == '\n' || (c != '\r' && column == columns) {
+            rows.push(Vec::new());
+            column = 0;
+        }
+        match c {
+            '\n' => {}
+            '\r' => column = 0,
+            c => {
+                let row = rows.last_mut().unwrap();
+                if column == row.len() {
+                    row.push(c);
+                } else {
+                    row[column] = c;
+                }
+                column += 1;
+            }
+        }
+    }
+    if rows.last().is_some_and(Vec::is_empty) {
+        rows.pop();
+    }
+    rows.iter().map(|row| row.iter().collect()).collect()
 }
 
 /// A run of the binary whose stdin is a terminal that is also its controlling terminal
@@ -167,6 +198,16 @@ impl OnTerminal {
         let bin = env!("CARGO_BIN_EXE_sally");
         let script = format!("exec 2>&1; {script}");
         Self::run(f, h, &["sh", "-c", &script, "sh", bin], args, "", Some(80))
+    }
+
+    /// The terminal itself, for what another program writes there.
+    #[allow(dead_code)] // Not every test binary that includes this module writes there itself.
+    pub fn terminal(&self) -> std::fs::File {
+        let name = rustix::pty::ptsname(&self.controller, Vec::new()).unwrap();
+        let mut open = std::fs::OpenOptions::new();
+        open.write(true)
+            .custom_flags(rustix::fs::OFlags::NOCTTY.bits().cast_signed());
+        open.open(name.to_str().unwrap()).unwrap()
     }
 
     /// `program`, whose last word is the binary, with `args`.

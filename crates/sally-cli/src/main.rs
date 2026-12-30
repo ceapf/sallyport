@@ -83,14 +83,14 @@ enum Cmd {
     /// Approvals are answered in another terminal, never here: start `sally approve` there first,
     /// since while none runs each request is denied at once. The harness's output is shown as it
     /// comes. On a terminal each row is printed with a mark before it, and sally's own lines begin
-    /// with none. A row can lack the mark where anything but sally moves the cursor (a key typed
-    /// here included), on a terminal made narrower, on one that tells a greater width than it has,
-    /// and on one that does not tell its width and has under 40 columns. Off a terminal nothing is
-    /// marked: trust the exit status and `sally session changes`, not the text. Nothing is started
-    /// when the output would go to a terminal that tells a width under 40 columns. The run ends with
-    /// how the harness ended and what it staged. Exit 0 means that the harness reported it finished,
-    /// not that the task was done well. Interrupting this command stops the session. A paused reader
-    /// of its output stops it too once the output has backed up for over 10 s.
+    /// with none. A row can lack the mark where something is typed or written there while the row
+    /// itself is being written, on a terminal made narrower, on one that tells a greater width than
+    /// it has, and on one that does not tell its width and has under 40 columns. Off a terminal
+    /// nothing is marked: trust the exit status and `sally session changes`, not the text. Nothing is
+    /// started when the output would go to a terminal that tells a width under 40 columns. The run
+    /// ends with how the harness ended and what it staged. Exit 0 means that the harness reported it
+    /// finished, not that the task was done well. Interrupting this command stops the session. A
+    /// paused reader of its output stops it too once the output has backed up for over 10 s.
     Run {
         /// The manifest.
         #[arg(long)]
@@ -118,11 +118,11 @@ enum Cmd {
     /// Ask a model of the library one prompt, in a session of its own with nothing in it: no
     /// folder, no network, no tool. It asks for consent on this terminal first. Every row of the
     /// reply is printed with a mark before it, and sally's own lines begin with none. A row can lack
-    /// the mark where anything but sally moves the cursor (a key typed here included), on a terminal
-    /// made narrower, on one that tells a greater width than it has, on one that does not tell its
-    /// width and has under 40 columns, and behind a pipe to a terminal, where sally breaks no long
-    /// line. Nothing is started when the reply would go to a terminal that tells a width under 40
-    /// columns. The session stops when the reply ends or this command is interrupted.
+    /// the mark where something is typed or written there while the row itself is being written, on a
+    /// terminal made narrower, on one that tells a greater width than it has, on one that does not
+    /// tell its width and has under 40 columns, and behind a pipe to a terminal, where sally breaks
+    /// no long line. Nothing is started when the reply would go to a terminal that tells a width
+    /// under 40 columns. The session stops when the reply ends or this command is interrupted.
     Chat {
         /// The model: its name as `sally models list` shows it, or its SHA-256.
         #[arg(long)]
@@ -297,13 +297,13 @@ enum SandboxCmd {
     /// session stops when the command ends or this command is interrupted. Exits with the
     /// command's code (137 if it was killed). Approvals are answered in another terminal
     /// (`sally approve`); anything prompt-like here is the command's output. On a terminal each
-    /// row of the output is printed with a mark before it. A row can lack the mark where anything
-    /// but sally moves the cursor (a key typed here included), on a terminal made narrower, on one
-    /// that tells a greater width than it has, and on one that does not tell its width and has
-    /// under 40 columns. Off a terminal nothing is marked: the exit status and `sally audit tail`
-    /// are what to trust. Nothing is started when the output would go to a terminal that tells a
-    /// width under 40 columns. A paused reader gets the command killed once its output has backed
-    /// up for over 10 s.
+    /// row of the output is printed with a mark before it. A row can lack the mark where something
+    /// is typed or written there while the row itself is being written, on a terminal made narrower,
+    /// on one that tells a greater width than it has, and on one that does not tell its width and has
+    /// under 40 columns. Off a terminal nothing is marked: the exit status and `sally audit tail` are
+    /// what to trust. Nothing is started when the output would go to a terminal that tells a width
+    /// under 40 columns. A paused reader gets the command killed once its output has backed up for
+    /// over 10 s.
     Run {
         /// The manifest.
         #[arg(long)]

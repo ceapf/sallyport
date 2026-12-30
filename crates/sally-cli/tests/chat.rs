@@ -6,7 +6,7 @@ mod common;
 
 use std::process::Stdio;
 
-use common::terminal::{Home, OnTerminal, QUESTION, rejoined};
+use common::terminal::{Home, OnTerminal, QUESTION, rejoined, rows_shown};
 use common::{Fake, result, stderr};
 use serde_json::json;
 
@@ -95,7 +95,7 @@ fn a_reply_on_a_terminal_is_marked_on_every_row() {
     let marked = before.lines().filter(|l| l.starts_with(MARK));
     assert_eq!(marked.collect::<Vec<_>>(), ["  | \"m.gguf\""]);
     // The echoed answer ends the question's row; the rest is the reply.
-    let rows: Vec<&str> = after.lines().skip(1).collect();
+    let rows: Vec<String> = rows_shown(after, 40).split_off(1);
     // One column stays free.
     let want = [
         "  | Start a session with this manifest?",

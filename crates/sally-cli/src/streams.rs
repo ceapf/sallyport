@@ -1,9 +1,10 @@
 //! What a sandbox prints on its two streams, drawn on `sally`'s own two. On a terminal each row of
-//! it is marked as it is printed ([`crate::marked`]). A row can lack the mark where anything but
-//! `sally` moves the cursor (a key typed there included, #581), on a terminal made narrower, on one
-//! that tells a greater width than it has, and on one that does not tell its width and has under 40
-//! columns (THREAT_MODEL §6). A stream that goes anywhere else is written as it came, with no mark,
-//! so a pipe that ends on a screen shows none.
+//! it is marked as it is printed ([`crate::marked`]), whatever was typed or written there in
+//! between. A row can lack the mark where something is typed or written there while the row itself
+//! is being written, on a terminal made narrower, on one that tells a greater width than it has, and
+//! on one that does not tell its width and has under 40 columns (THREAT_MODEL §6).
+//! A stream that goes anywhere else is written as it came, with no mark, so a pipe that ends on a
+//! screen shows none.
 //!
 //! The two may be one terminal. Then a row belongs to one stream: text of the other ends it first,
 //! and begins a marked row of its own.
@@ -213,9 +214,6 @@ impl<'w, 's> Streams<'w, 's> {
         }
         let (side, other) = self.sides(stream);
         match side {
-            // TODO(#581): anything but `sally` that moves the terminal's cursor (a key typed there,
-            // between two rows too; another program; Ctrl-Z and then `fg`) is not seen here, and
-            // what comes next can then stand on a row without the mark.
             Side::Marked(rows) => {
                 let ended = other.end_row_before(rows);
                 // A stream that failed is no reason to lose the other one's text.
@@ -257,7 +255,7 @@ mod tests {
     use super::*;
 
     use crate::approve::Size;
-    use crate::testkit::{FailsOnce, Full};
+    use crate::testkit::{FailsOnce, Full, on_screen};
 
     use Stream::{Stderr, Stdout};
 
@@ -268,8 +266,8 @@ mod tests {
         }
     }
 
-    /// What standard output and standard error hold after `pieces`, and whether a line was left
-    /// open; `out` and `err` say which of the two is a terminal, of 10 columns.
+    /// What standard output and standard error hold after `pieces`, a terminal as it shows it, and
+    /// whether a line was left open; `out` and `err` say which of the two is one, of 10 columns.
     fn drawn(out: bool, err: bool, pieces: &[(Stream, &str)]) -> (String, String, bool) {
         let ten = || Size {
             columns: 10,
@@ -289,8 +287,11 @@ mod tests {
             streams.text(*stream, text).unwrap();
         }
         let open = streams.end().open;
-        let text = |b| String::from_utf8(b).unwrap();
-        (text(to_out), text(to_err), open)
+        let text = |terminal, b: Vec<u8>| match terminal {
+            true => on_screen(&b),
+            false => String::from_utf8(b).unwrap(),
+        };
+        (text(out, to_out), text(err, to_err), open)
     }
 
     #[test]
@@ -369,7 +370,7 @@ mod tests {
         streams.text(Stdout, "e").unwrap();
         streams.line(Stderr, "f");
         assert!(!streams.end().open);
-        let shown = String::from_utf8(screen.take()).unwrap();
+        let shown = on_screen(&screen.take());
         assert_eq!(shown, "  | abc\n  | sally: \n  | d\n  | e\n  | f\n");
     }
 
@@ -406,7 +407,7 @@ mod tests {
         assert!(!streams.is_whole(), "the first failure is kept");
         let shown = streams.end();
         assert!(!shown.dirty && shown.unwritten.is_some());
-        assert_eq!(to_err, b"  | a\n  | c\n", "the other goes on");
+        assert_eq!(on_screen(&to_err), "  | a\n  | c\n", "the other goes on");
     }
 
     /// The end of an open row is written too: a terminal that takes no more is seen there, whether
@@ -414,7 +415,7 @@ mod tests {
     #[test]
     fn the_end_of_a_row_that_cannot_be_written_is_an_error() {
         for other in [None, Some("x")] {
-            let (mut full, mut to_err) = (Full("  | a".len()), Vec::new());
+            let (mut full, mut to_err) = (Full("\r  | a".len()), Vec::new());
             let mut o = Out {
                 out: &mut full,
                 err: &mut to_err,
@@ -432,14 +433,14 @@ mod tests {
                 continue;
             }
             streams.end();
-            assert_eq!(to_err, b"\n  | x\n");
+            assert_eq!(on_screen(&to_err), "\n  | x\n");
         }
     }
 
     /// The same, where the row ends for a line of the other stream, which is written all the same.
     #[test]
     fn a_row_that_cannot_be_ended_for_a_line_is_an_error() {
-        let (mut full, mut to_err) = (Full("  | a".len()), Vec::new());
+        let (mut full, mut to_err) = (Full("\r  | a".len()), Vec::new());
         let mut o = Out {
             out: &mut full,
             err: &mut to_err,
@@ -453,7 +454,7 @@ mod tests {
         streams.line(Stderr, "x");
         assert!(!streams.is_whole());
         streams.end();
-        assert_eq!(to_err, b"\n  | x\n");
+        assert_eq!(on_screen(&to_err), "\n  | x\n");
     }
 
     /// Two streams on one terminal that did not take the end of the one's row: the other's text and
@@ -463,7 +464,7 @@ mod tests {
     fn a_row_that_was_not_ended_is_not_gone_on_with_by_the_other_stream() {
         let ten = || FailsOnce::SIZE;
         for as_line in [false, true] {
-            let screen = FailsOnce::after("  | ab".len());
+            let screen = FailsOnce::after("\r  | ab".len());
             let (mut out, mut err) = (&screen, &screen);
             let mut o = Out {
                 out: &mut out,
@@ -488,12 +489,12 @@ mod tests {
     }
 
     /// The end that was not taken is written before the next piece, behind a row that the other
-    /// stream has open by then: that piece starts a row of its own, and not in the first column
-    /// with no mark. Control: in-test, the end is taken only then.
+    /// stream has open by then: that piece starts a row of its own, and the row above, which has
+    /// ended, is not drawn a second time before it. Control: in-test, the end is taken only then.
     #[test]
     fn a_row_end_that_comes_late_leaves_no_text_without_a_mark() {
         let ten = || FailsOnce::SIZE;
-        let screen = FailsOnce::after("  | ab".len());
+        let screen = FailsOnce::after("\r  | ab".len());
         let (mut out, mut err) = (&screen, &screen);
         let mut o = Out {
             out: &mut out,

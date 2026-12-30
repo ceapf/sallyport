@@ -9,7 +9,9 @@ use crate::approve::{GUTTER, Size, layout};
 use crate::consent::{QUESTION, digest};
 use crate::marked::{Sink, SizeOf};
 use crate::recording::tests::{Scratch, printed_by_setup};
-use crate::testkit::{FailsOnce, Fake, Full, STAND_IN_KEY, noting, rejoined, same_on_terminals};
+use crate::testkit::{
+    FailsOnce, Fake, Full, STAND_IN_KEY, noting, on_screen, rejoined, same_on_terminals,
+};
 
 type Reply = (Vec<Value>, Result<Value, Value>);
 
@@ -279,7 +281,7 @@ fn ran(tag: &str, replies: Vec<Reply>, on: &On<'_>) -> Ran {
         code,
         out,
         err,
-        screen: utf8(screen.take()),
+        screen: on_screen(&screen.take()),
         tty: utf8(tty),
         connected,
         requests: if connected {

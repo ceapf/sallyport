@@ -7,7 +7,7 @@ use sally_core::manifest::{HostEnv, load};
 
 use super::*;
 use crate::approve::Size;
-use crate::testkit::{Full, rejoined, same_on_terminals};
+use crate::testkit::{Full, on_screen, rejoined, same_on_terminals};
 
 /// A terminal that does not tell its size.
 fn no_size() -> Size {
@@ -511,7 +511,7 @@ fn launch_on_wide(
         };
         launch_text(path, g, &mut err)
     };
-    let [shown, err] = [output, err].map(|text| String::from_utf8(text).unwrap());
+    let (shown, err) = (on_screen(&output), String::from_utf8(err).unwrap());
     (r, shown, flushes.get(), err)
 }
 
@@ -551,7 +551,8 @@ fn a_question_needs_a_terminal_that_holds_the_rows_above_it() {
 #[test]
 fn a_launch_that_the_terminal_does_not_show_whole_is_refused() {
     let (path, text, _gone) = manifest_file("full", RISKY);
-    let whole = launch_on_wide(&path, None, b"no\n", 0).1.len();
+    // With the way back to the first column, which does not show.
+    let whole = "\r".len() + launch_on_wide(&path, None, b"no\n", 0).1.len();
     let block = whole - QUESTION.len();
     let taken = "sally: the terminal did not take what the launch grants: ";
     for (space, says) in [

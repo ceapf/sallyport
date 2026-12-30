@@ -8,7 +8,7 @@
 )]
 
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixListener;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::process::{Command, Output};
 use std::sync::{Arc, Mutex};
@@ -25,6 +25,13 @@ pub struct Fake {
 
 impl Fake {
     pub fn new(tag: &str, reply: impl Fn(&Value) -> String + Send + 'static) -> Self {
+        Self::writing(tag, move |req, w| {
+            let _ = w.write_all(reply(req).as_bytes());
+        })
+    }
+
+    /// A fake whose `answer` writes to the connection itself, in as many pieces as it likes.
+    pub fn writing(tag: &str, answer: impl Fn(&Value, &mut UnixStream) + Send + 'static) -> Self {
         // Short: the socket path below must fit SUN_LEN under a deep TMPDIR (the mutation runs'
         // target/mutants-tmp), so tags stay short too.
         let runtime = std::env::temp_dir().join(format!("sc-{tag}-{}", std::process::id()));
@@ -42,7 +49,7 @@ impl Fake {
                     let Ok(l) = l else { break };
                     let req: Value = serde_json::from_str(&l).unwrap();
                     reqs.lock().unwrap().push(req.clone());
-                    let _ = w.write_all(reply(&req).as_bytes());
+                    answer(&req, &mut w);
                 }
             }
         });

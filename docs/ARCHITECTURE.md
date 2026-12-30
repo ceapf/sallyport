@@ -1469,11 +1469,14 @@ request is `-32000` with `data`
     it, broken before the terminal would break it, on standard output and on standard error
     alike. A row belongs to one of the two: text of the other ends it first. When standard output
     or standard error is a terminal that tells a width under 40 columns, nothing is started: exit
-    1, before the manifest is read. One that does not tell its width counts as 40. A row can lack
-    the mark where anything but `sally` moves the cursor (a key typed there included, #581, the
-    ordinary case with `--stdin`), on a terminal made narrower, on one that tells a greater width
-    than it has, and on one that does not tell its width and has under 40 columns (THREAT_MODEL
-    §6). A stream that is no terminal is written as it came, with no mark.
+    1, before the manifest is read. One that does not tell its width counts as 40. Typing there (the
+    ordinary case with `--stdin`) or another program can move the cursor, so before each piece of
+    the output `sally` goes back to the first column and draws the open row again, over what was
+    typed on it; after a typed Enter a row can show twice. A row can lack the mark where
+    something is typed or written there while the row itself is being written, on a terminal made
+    narrower, on one that tells a greater width than it has, and on one that does not tell its width
+    and has under 40 columns (THREAT_MODEL §6). A stream that is no terminal is written as it came,
+    with no mark.
   - `sally run --manifest <file> [--model <name|sha256>] "<task>"` is the CLI's use of a session
     with a harness. `--task-file <file>` takes the task from a regular file instead, opened once
     with no link followed at its end and no wait, and read byte for byte through that descriptor.

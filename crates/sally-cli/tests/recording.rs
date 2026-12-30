@@ -7,7 +7,7 @@
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
 mod common;
-use common::terminal::{Home, OnTerminal, WAIT};
+use common::terminal::{Home, OnTerminal, WAIT, rows_shown};
 use common::{Fake, result, stderr};
 
 use std::io::{Read as _, Write as _};
@@ -485,7 +485,8 @@ fn rt_aud_08_a_recording_is_shown_escaped_and_only_without_a_session() {
         let (code, err, screen) = run.end_seen();
         assert_eq!((code, err.as_str()), (Some(0), ""), "{screen}");
         assert!(!screen.contains(PASS), "{screen}");
-        let shown = screen.replace("\r\n", "\n");
+        // A row is written again from its start before more of it, so what counts is what it shows.
+        let shown = rows_shown(&screen, usize::MAX).join("\n");
         let plain = |c: char| c == '\n' || c == ' ' || c.is_ascii_graphic();
         assert!(shown.chars().all(plain), "{shown:?}");
         assert!(

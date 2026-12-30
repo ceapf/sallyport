@@ -13,7 +13,7 @@ use super::super::tests::Scratch;
 use super::*;
 use crate::approve::{GUTTER, Size};
 use crate::secrets::ValueError;
-use crate::testkit::{Fake, Full, daemon};
+use crate::testkit::{Fake, Full, daemon, on_screen};
 
 const ID: &str = "sess-1";
 const OTHER: &str = "sess-2";
@@ -558,12 +558,12 @@ fn a_shown_text_keeps_its_mark_on_each_row() {
     let did = site.shown(source, &[&sallyd, &again], Ok(PASS), Some(&size));
     assert_eq!(did.code, EXIT_OK, "{}", did.err);
     let own = ["frame ", "session ", CLAIM];
-    let (ours, theirs): (Vec<_>, Vec<_>) = did
-        .out
+    let screen = on_screen(did.out.as_bytes());
+    let (ours, theirs): (Vec<_>, Vec<_>) = screen
         .lines()
         .partition(|l| own.iter().any(|o| l.starts_with(o)));
-    assert_eq!(ours.len(), 6, "{}", did.out);
-    assert!(theirs.len() > 4, "{}", did.out);
+    assert_eq!(ours.len(), 6, "{screen}");
+    assert!(theirs.len() > 4, "{screen}");
     for row in theirs {
         assert!(row.starts_with(GUTTER) && row.len() < 16, "{row}");
     }
@@ -613,7 +613,8 @@ fn a_long_text_is_shown_to_its_end() {
     for (size, most) in [(None, usize::MAX), (Some(&size as SizeOf<'_>), 59)] {
         let did = site.shown(Source::File(&file), &[], Ok(PASS), size);
         assert_eq!((did.code, did.err.as_str()), (EXIT_OK, ""));
-        let rows = did.out.lines().skip_while(|l| !l.starts_with("frame 1, "));
+        let screen = on_screen(did.out.as_bytes());
+        let rows = screen.lines().skip_while(|l| !l.starts_with("frame 1, "));
         let rows = rows.skip(1).take_while(|l| !l.starts_with("frame 2, "));
         let shown: String = rows
             .map(|row| {
