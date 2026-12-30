@@ -133,11 +133,12 @@ async fn reasoning_that_was_left_out_is_told() {
     }
 }
 
-/// The one user message goes through the body check: what the backend gets has the token limit
-/// that only the check sets. The three entries say the method, that the host drove it, and the
-/// client; the request's is the driver's; and none holds the prompt or a status.
+/// RT-INF-10: the one user message goes through the body check: what the backend gets has the token
+/// limit that only the check sets. Both entries say that the host drove it, and the client; the
+/// request's names the method and is the driver's; and none holds the prompt or a status. Control:
+/// in-test, the same search finds the prompt in what the backend got.
 #[tokio::test]
-async fn a_chat_is_checked_and_its_entries_are_marked() {
+async fn rt_inf_10_a_hosts_chat_is_checked_and_its_entries_are_marked() {
     let f = fx();
     let tx = f.streams();
     tx.send(event("hel", None)).await.unwrap();
@@ -167,13 +168,15 @@ async fn a_chat_is_checked_and_its_entries_are_marked() {
     assert_eq!(chat.body["messages"], message);
     assert_eq!(chat.body["stream_options"], json!({"include_usage": true}));
 
+    let held = |text: &str| text.contains("private question");
+    assert!(held(&format!("{:?}", chat.body)), "control: {chat:?}");
     assert_eq!(f.sink.events(), ["llm.request", "llm.response"]);
     let rows = f.sink.rows();
     for r in &rows {
         assert_eq!(r.args["driven"], json!(true), "{r:?}");
         assert_eq!(r.args["client"], json!({"uid": 1000, "pid": 7}), "{r:?}");
         assert!(r.args.get("status").is_none(), "{r:?}");
-        assert!(!r.debug.contains("private question"), "{r:?}");
+        assert!(!held(&r.debug), "{r:?}");
     }
     assert_eq!(rows[0].args["method"], json!("sessions.chat"));
     assert!(rows[0].args.get("path").is_none());
@@ -263,7 +266,8 @@ async fn the_text_before_a_cut_reaches_a_slow_reader() {
 }
 
 /// A chat whose `llm.response` cannot be written tells its host nothing: not that the reply was
-/// whole, and not why there is none. Control: `a_chat_is_checked_and_its_entries_are_marked` and
+/// whole, and not why there is none. Control:
+/// `rt_inf_10_a_hosts_chat_is_checked_and_its_entries_are_marked` and
 /// `a_chat_without_a_reply_says_why`, the same chats with that entry written.
 #[tokio::test]
 async fn an_end_that_is_not_recorded_is_not_told() {
@@ -418,28 +422,34 @@ async fn a_chat_held_at_its_entry_past_the_stop_is_not_asked() {
     }
 }
 
-/// A body the check refuses is an `llm.deny` with the marks, and is not asked. Control: a prompt
-/// it takes.
+/// RT-INF-10: a body the check refuses is one `llm.deny` with the marks, and is not asked; the next
+/// chat is served. Control: in-test, first, a prompt it takes is asked.
 #[tokio::test]
-async fn a_refused_body_is_denied_and_marked() {
+async fn rt_inf_10_a_hosts_refused_body_is_denied_and_marked() {
     let f = fx();
+    let served = async |asked: usize| {
+        let tx = f.streams();
+        tx.send(event("", Some("tool_calls"))).await.unwrap();
+        tx.send(StreamItem::End).await.unwrap();
+        assert_eq!(f.chat("hi").await.0, whole(Finish::ToolCalls), "{asked}");
+        assert_eq!(f.fake.seen.lock().unwrap().len(), asked);
+    };
+    served(1).await;
+
     let too_long = "x".repeat(body::MAX_BODY);
     let (end, _) = f.chat(&too_long).await;
     assert_eq!(end, HostEnd::Refused("body-too-large"));
-    assert_eq!(f.sink.events(), ["llm.deny"]);
+    assert_eq!(f.sink.events(), ["llm.request", "llm.response", "llm.deny"]);
     let entry = f.sink.last("llm.deny");
     assert_eq!(entry["reason"], json!("body-too-large"));
     assert_eq!(entry["driven"], json!(true));
     assert_eq!(entry["client"], json!({"uid": 1000, "pid": 7}));
-    assert!(f.fake.seen.lock().unwrap().is_empty());
-    let tx = f.streams();
-    tx.send(event("", Some("tool_calls"))).await.unwrap();
-    tx.send(StreamItem::End).await.unwrap();
-    assert_eq!(f.chat("hi").await.0, whole(Finish::ToolCalls));
+    assert_eq!(f.fake.seen.lock().unwrap().len(), 1);
+    served(2).await;
 }
 
 /// A refusal whose `llm.deny` cannot be written is not told. Control:
-/// `a_refused_body_is_denied_and_marked`, the same body with the entry written.
+/// `rt_inf_10_a_hosts_refused_body_is_denied_and_marked`, the same body with the entry written.
 #[tokio::test]
 async fn a_refusal_that_is_not_recorded_is_not_told() {
     let f = fx();

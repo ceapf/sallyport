@@ -1695,9 +1695,14 @@ nobody waits for any more closes its connection at once. What comes back is host
   written out (measured at most about 48 MiB, for a text that fills the cap, in a fresh process and
   in one that has held a buffer of that size before: `crates/sallyd/tests/llm_engine_peak.rs`). It
   is written into one buffer with room for the cap; no buffer is sized by the engine's
-  `Content-Length`. One reply is read at a time, but finished ones can wait for slow clients: up
-  to three more of 16 MiB for each session. A reply that fills the cap holds the daemon's one
-  thread for about 50 ms while it is checked, written out and hashed (measured, release build).
+  `Content-Length`. One reply is read at a time, but finished ones can wait, each
+  held once, for their log entry and then for slow clients: up to three more of 16 MiB for each
+  session, 7 × 16 MiB in all. A reply that fills the cap holds the daemon's one
+  thread while it is checked, written out and hashed: at most 74 ms, for a text of `\n` escapes only
+  (measured, release build; PROBE_NOTES, "How long the work on one whole reply holds sallyd's
+  thread"). With such replies one after the other for 30 s a task waited at most 128 ms, and another
+  session's stop, an approval's answer and a time limit each took effect within 0.35 s (the same
+  notes; the audit log was in memory).
 - Only named members are read and written on; `object` and `model` are the broker's own. The
   harness gets its 200 only with the first checked chunk of a stream, and `[DONE]` only after the
   engine's own, which must follow a finish reason. That is `stop`, `length` or `tool_calls`; any

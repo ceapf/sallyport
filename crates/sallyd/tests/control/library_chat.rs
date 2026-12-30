@@ -144,12 +144,12 @@ fn the_reasoning_left_out_of_a_chat_is_told_by_its_bytes() {
     });
 }
 
-/// The model of a session created with a harness is the harness's alone: a chat from the host is
-/// refused `has-harness`, once while the session starts and once while its harness runs, and
+/// RT-INF-10: the model of a session created with a harness is the harness's alone: a chat from the
+/// host is refused `has-harness`, once while the session starts and once while its harness runs, and
 /// nothing is asked of the engine. The request and `session.start` say that a harness was asked
 /// for, and it runs. Control: in-test, first, the same create without `harness` is chatted with.
 #[test]
-fn a_session_with_a_harness_is_refused_the_hosts_chat() {
+fn rt_inf_10_a_session_with_a_harness_is_refused_the_hosts_chat() {
     rt().block_on(async {
         let c = engines("valid");
         let mut w = c.connect();
@@ -285,15 +285,29 @@ fn a_stop_ends_a_hosts_chat() {
     });
 }
 
-/// A client that leaves during its chat frees the engine for the next chat of the same session.
+/// RT-INF-10: a client that leaves its chat while the engine is silent frees the engine for the next
+/// chat of the same session. It leaves once it has all that the engine says: with text still to
+/// come, the next piece that nobody takes would end the chat. Control: in-test, the chat runs until
+/// its client leaves, with no `llm.response`.
 #[test]
-fn a_client_that_leaves_its_chat_frees_the_engine() {
+fn rt_inf_10_a_client_that_leaves_its_chat_frees_the_engine() {
     rt().block_on(async {
         let c = engines("silent");
         let mut w = c.connect();
         let id = served(&c, &mut w, "host-left").await;
         let mut other = c.connect();
-        chat(&mut other, &id).await;
+        let mut frame = chat(&mut other, &id).await;
+        let mut text = String::new();
+        loop {
+            text.push_str(frame["params"]["text"].as_str().expect("control: text"));
+            if text.len() >= "hellohellohello".len() {
+                break;
+            }
+            frame = other.frame().await;
+        }
+        assert_eq!(text, "hellohellohello", "control");
+        let ends = all(&c, "llm.response");
+        assert_eq!(ends, Vec::<Value>::new(), "control: the chat runs");
         drop(other);
         let ended = || all(&c, "llm.response").len() == 1;
         until_done(&c.x, "the chat's end", ended).await;

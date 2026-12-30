@@ -482,6 +482,9 @@ impl<B: Backend> Llm<B> {
                         reply::error_body(BACKEND_ERROR, None),
                     ));
                 };
+                // Its entry can wait behind those of the session's other chats: the reply is held
+                // once meanwhile, as `out`, and never as `v` too.
+                drop(v);
                 let mut summary = json!({"bytes": out.len()});
                 door.record().name_content(&mut summary, CONTENT_MAC, &out);
                 self.append(door.response(Some(200), summary)).await?;

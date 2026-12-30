@@ -39,6 +39,11 @@ const MEMORY_BOMB: &str = r#"exec awk 'BEGIN { s = \"x\"; while (1) s = s s }'"#
 /// The same string in a child of the engine, which runs on after the child is killed.
 const CHILD_BOMB: &str = r#"awk 'BEGIN { s = \"x\"; while (1) s = s s }'; exec sleep 600"#;
 
+/// The same child, but the engine exits by itself several readings of its counters later (one a
+/// second).
+const CHILD_BOMB_THEN_EXIT: &str =
+    r#"awk 'BEGIN { s = \"x\"; while (1) s = s s }'; sleep 5; exit 0"#;
+
 /// The entries since `from` whose event is `event`.
 fn entries(x: &Lx, from: usize, event: &str) -> Vec<Value> {
     x.events
@@ -170,6 +175,44 @@ fn an_engine_killed_at_its_memory_limit_ends_once_oom_or_killed() {
         x.launcher.stop_role(i).await.unwrap();
         assert_eq!(entries(&x, from, UNLOAD_EVENT).len(), 1);
         assert_eq!(entries(&x, from, "sandbox.stop").len(), 1);
+    });
+}
+
+/// RT-INF-04: a memory kill that was read while the engine ran on is the reason of its own end,
+/// though it then exits by itself: `session.resource_limit` `oom-kill`, then one `infer.unload`
+/// `oom`. Unlike the leg above it no reading races the end here, so `killed` is no answer. Control:
+/// in-test, first, the same engine under the same limit without the kill is never `oom`.
+#[test]
+fn rt_inf_04_a_memory_kill_before_the_engines_end_is_its_reason() {
+    rt().block_on(async {
+        let x = Lx::new();
+        for (tag, then, killed) in [
+            ("i-no-kill", "sleep 5; exit 0", false),
+            ("i-kill", CHILD_BOMB_THEN_EXIT, true),
+        ] {
+            let mut req = request(&x, tag, engine_image(5, then));
+            req.memory = ByteSize::from_bytes(MEMORY);
+            let i = x.launcher.launch_inference(req).await.unwrap();
+            let id = i.id().to_owned();
+            let from = x.events.all().len();
+            let unload = written(&x, from, UNLOAD_EVENT, |_| true).await;
+            let reason = unload["reason"].as_str().unwrap();
+            assert_named(&x, from, &id);
+            let told: Vec<(String, Value)> = x.events.all().into_iter().skip(from).collect();
+            let of = |event: &str| told.iter().position(|(e, _)| e == event);
+            let kill = told
+                .iter()
+                .position(|(e, a)| e == "session.resource_limit" && a["reason"] == "oom-kill");
+            if killed {
+                assert_eq!(reason, "oom", "{told:?}");
+                assert!(kill.is_some() && kill < of(UNLOAD_EVENT), "{told:?}");
+            } else {
+                assert!(["exited", "killed"].contains(&reason), "control: {told:?}");
+                assert_eq!(kill, None, "control: {told:?}");
+            }
+            x.launcher.stop_role(i).await.unwrap();
+            assert_eq!(entries(&x, from, UNLOAD_EVENT).len(), 1);
+        }
     });
 }
 

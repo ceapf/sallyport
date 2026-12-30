@@ -1009,6 +1009,46 @@ timed.
 - No test makes such a file, because the time depends on the machine: RT-NET-15 uses a close that is
   told how long to wait.
 
+## How long the work on one whole reply holds sallyd's thread
+
+An engine's whole reply is checked, written out and hashed in one turn of the thread that serves
+every session. Measured 2026-12-29 on the development host (WSL2 kernel 6.18.58, 32 threads, load
+5.5 from other work), release build, by hand: one chat over the path of
+`crates/sallyd/src/llm/engine_path_tests.rs`, the harness and the stand-in engine on threads of their
+own, and the longest that a task woken from another thread waited meanwhile (the measure of
+RT-NET-15). Each reply is just under the cap of 16 MiB; three runs, the least and the most.
+
+| The reply | Longest wait |
+| --- | --- |
+| `ok`, for comparison | 0.16 to 0.19 ms |
+| plain text | 25 ms |
+| text of `\n` escapes only | 69 to 74 ms |
+| text of `\u0001` escapes only | 47 ms |
+| a skipped object with 65,504 keys of 251 bytes | 34 to 35 ms |
+
+- The third row has the most escapes that fit, each read and written anew: 8.4 million of two bytes.
+- The last one is only read: nothing of the object is passed on.
+
+What such replies do to other sessions was measured on the same day and host, release build, by
+hand (load 15.7 at the start, falling to 2.6). Four sessions ran in containers, over the registry and
+`control.sock`'s methods on one thread as the daemon has it, every client on a thread of its own. For
+30 s one session's harness asked over its four connections, each again once it had its answer, and
+its engine gave the third row's reply each time: 138, 148 and 144 replies in the three runs, close to
+the five a second that the rate allows. Meanwhile each of the three below was timed once, from its
+cause to its effect. Three runs with those replies and three without, the least and the most:
+
+| What | Without | With such replies |
+| --- | --- | --- |
+| Another session's stop, until it is answered with the session gone | 184 to 208 ms | 247 to 343 ms |
+| An approval's answer, until the command it allowed has run | 157 to 179 ms | 153 to 191 ms |
+| Another session's time limit, until that session is gone | 198 to 246 ms | 224 to 288 ms |
+| The longest that a woken task waited in the 30 s | 1.2 to 4.1 ms | 84 to 128 ms |
+
+- The last row is more than the 74 ms of one reply by itself: a woken task can wait for other work of
+  the thread too, and the machine was busier.
+- The audit log was the tests' own, in memory: its writer's time on a disk is not in these numbers.
+- No test asserts a time, because it depends on the build and the machine.
+
 ## A variable named alone in `podman create` (a harness's task)
 
 Probed 2026-12-25 on the development host (WSL2 kernel 6.18.58, Podman 4.9.3 rootless, crun), with a
