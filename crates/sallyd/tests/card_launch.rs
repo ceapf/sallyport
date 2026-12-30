@@ -4,12 +4,11 @@
 //! wrapper takes the device and the files out of every command.
 //!
 //! So every launch here ends at the latest when the device is looked at again on the host. What
-//! comes after that needs a card, and no test does it yet (TODO(#116)): the comparison in the
-//! container, whose decision `sandbox/launch/recheck.rs` and `sandbox/card.rs` have unit tests of,
-//! and its limit there (`sandbox/look.rs`), which its type demands; the config with the
-//! real device and the driver's files (`tests/oci.rs` has it with a file in the device's place); an
-//! engine that ends as soon as it is started; and one that never gets ready, whose session's answer
-//! names the card.
+//! comes after that needs a card: `tests/card_rows.rs`, by hand (`tests/oci.rs` has the config that
+//! podman writes, with a file in the device's place). No test does these yet (TODO(#116)): the limit
+//! of the look in the container (`sandbox/look.rs`), which its type demands; an engine that ends as
+//! soon as a launch has started it; and one that never gets ready, whose session's answer names the
+//! card.
 //!
 //! Two tests, of the filter and of `/dev/shm`, launch nothing: each starts a container from the
 //! argv of the builder, less the device and the files (`common::card::cardless_argv`).

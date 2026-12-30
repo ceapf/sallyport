@@ -1,0 +1,133 @@
+//! A bundled engine with a real model, for the tests that are run by hand: `tests/engine_rows.rs`
+//! and `tests/card_rows.rs`.
+//!
+//! The image is the one that `images.lock` of the user's own state directory names, by digest;
+//! the model is named by its SHA-256 in `MODEL`, as `sally models list` shows it. Its file is copied
+//! out of the user's library, which is only read, and goes through the import and the hand-off of a
+//! library of the test's own. Without `MODEL`, or without the image and its engine's commit in the
+//! lock and the same commit in the image's label `sallyport.engine-commit`, every test fails: none
+//! skips, and none falls back to the stand-in.
+
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use sally_core::library::{Entry, HandOff, Library};
+use sally_core::manifest::Cpus;
+use sally_core::paths::Paths;
+use sallyd::daemon::bundled::{EngineImage, read_lock};
+use sallyd::llm::engine::Limits;
+use sallyd::sandbox::card::{FindCard, find_card};
+use sallyd::sandbox::{EngineKind, VerifiedModel};
+use sallyd::session::{ModelStart, Registry, SessionInfo, StopOutcome, StopReason};
+
+use super::container::{HOST_MEMORY, Lx};
+use super::served::{Proof, SHORT, assert_answers_with, registry, start};
+
+/// How long the engine may work on one chat here.
+pub const TOTAL: Duration = Duration::from_secs(120);
+
+/// The kind of engine that `ENGINE` names: `processor`, also without it, or `card`. Any other word
+/// fails.
+pub fn kind() -> EngineKind {
+    match std::env::var("ENGINE").as_deref() {
+        Err(_) | Ok("" | "processor") => EngineKind::Processor,
+        Ok("card") => EngineKind::Card,
+        Ok(other) => panic!("ENGINE must be processor or card, and is {other:?}"),
+    }
+}
+
+/// The bundled engine image of `kind`, with the engine commit its lock names: the launch checks it.
+pub fn image(kind: EngineKind) -> EngineImage {
+    let state = Paths::from_env().unwrap().state();
+    let lock = read_lock(&state).unwrap_or_else(|e| panic!("images.lock: {e:?}"));
+    let image = match kind {
+        EngineKind::Processor => lock.engine(),
+        EngineKind::Card => lock.card_engine(),
+    };
+    image.unwrap_or_else(|| panic!("images.lock names no image for {kind:?}: build and install it"))
+}
+
+/// The digest in `MODEL`.
+fn named() -> String {
+    let digest = std::env::var("MODEL").unwrap_or_default();
+    let hex = |c: char| c.is_ascii_digit() || ('a'..='f').contains(&c);
+    assert!(
+        digest.len() == 64 && digest.chars().all(hex),
+        "MODEL must be a model's SHA-256, as `sally models list` shows it, and is {digest:?}"
+    );
+    digest
+}
+
+/// The model `MODEL` of the user's library, handed off by a library of the fixture `x`, which holds
+/// it from the first call on.
+pub fn model(x: &Lx) -> HandOff {
+    let digest = named();
+    let data = x.f.root.join("real-engine");
+    if data.exists() {
+        let mut lib = Library::open(&data, 0).unwrap();
+        let entry = lib.list().unwrap().remove(0);
+        return lib.hand_off(entry.digest(), None).unwrap();
+    }
+    let state = Paths::from_env().unwrap().state();
+    let blob = state.join("library/blobs/sha256").join(&digest);
+    std::fs::create_dir(&data).unwrap();
+    std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700)).unwrap();
+    // A copy, never a link: a second name for a stored blob would have the library refuse it.
+    let copy = data.join("model.gguf");
+    std::fs::copy(&blob, &copy).unwrap_or_else(|e| panic!("model {digest}: {e}"));
+    let mut lib = Library::open(&data, 0).unwrap();
+    let entry = lib.import_file(&copy, None, |_: &Entry| true).unwrap();
+    std::fs::remove_file(&copy).unwrap();
+    assert_eq!(entry.digest().as_hex(), digest);
+    lib.hand_off(entry.digest(), None).unwrap()
+}
+
+/// A fixture whose launcher finds the host's own card by `find`.
+pub fn with_the_card(find: FindCard) -> Lx {
+    Lx::with_podman_and_card(Path::to_path_buf, find)
+}
+
+/// The fixture for an engine of `kind`.
+pub fn fixture(kind: EngineKind) -> Lx {
+    match kind {
+        EngineKind::Processor => Lx::new(),
+        EngineKind::Card => with_the_card(find_card),
+    }
+}
+
+/// A session served the model by the bundled engine of `kind` with a context of `context` tokens,
+/// which was waited for while it loaded.
+pub async fn served(x: &Lx, kind: EngineKind, context: u32) -> (Arc<Registry>, SessionInfo) {
+    let model = model(x);
+    let bound = HOST_MEMORY.bytes() / 4 * 3;
+    let m = ModelStart {
+        image: image(kind),
+        kind,
+        // As the estimate says: these rows also show that it holds the engine.
+        size: model.needs().size(context, bound).unwrap(),
+        cpus: Cpus::from_millis(4000),
+        model: VerifiedModel::handed(model),
+        limits: Limits {
+            total: TOTAL,
+            ..Limits::default()
+        },
+        harness: None,
+        recording: None,
+    };
+    let reg = registry(x);
+    let s = start(x, &reg, m).await.unwrap();
+    (reg, s)
+}
+
+pub async fn stop(reg: &Arc<Registry>, s: &SessionInfo) {
+    let stopped = reg.stop(&s.id, StopReason::Request).await;
+    assert_eq!(stopped, Some(StopOutcome::Stopped));
+}
+
+/// A short chat is answered. The model may think before it answers, so its tokens are counted, not
+/// its text.
+pub async fn answers(x: &Lx, s: &SessionInfo) {
+    assert_answers_with(x, s, Proof::Tokens, SHORT).await;
+}

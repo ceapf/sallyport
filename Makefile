@@ -12,11 +12,12 @@ fmt:
 clippy:
 	$(CARGO) clippy -q --workspace --all-targets -- -D warnings
 
-# tests/engine_rows.rs is built with its feature only, so clippy above never sees it. The
-# feature is that test file's alone: were it named in src/, sallyd would have a path for tests.
+# tests/engine_rows.rs and tests/card_rows.rs are built with their feature only, so clippy above
+# never sees them. The feature is those files' alone: were it named in src/, sallyd would have a path
+# for tests.
 engine-rows-lint:
 	@! grep -rn 'engine-rows' crates/*/src || { echo "engine-rows-lint: the feature is named in src/"; exit 1; }
-	$(CARGO) clippy -q -p sallyd --test engine_rows --features engine-rows -- -D warnings
+	$(CARGO) clippy -q -p sallyd --test engine_rows --test card_rows --features engine-rows -- -D warnings
 
 # The fuzz crate is detached from the workspace, so clippy above never builds it; type-check its
 # targets on the pinned stable toolchain, so a `pub` item they use cannot vanish unnoticed until
@@ -507,6 +508,14 @@ loaded-repeat:
 	  LOADED_REPEAT_LIMIT=$(LOADED_REPEAT_LIMIT) \
 	  bash scripts/loaded-repeat.sh $(LOADED_REPEATS) target/loaded-repeat/$$(date -u +%Y%m%dT%H%M%SZ)
 
-# GPU targets arrive with M3; until then they fail loudly rather than pass vacuously.
-redteam-gpu e2e-gpu:
+# The red-team rows that need the graphics card (RT-GPU): tests/card_rows.rs, and tests/engine_rows.rs
+# with its engine on the card. By hand only, on a WSL host with the card, one test at a time. MODEL as
+# for engine-rows, of 2,140 MiB or more; `make images-gpu` and `make images-install` first. Without
+# the card, the model or the image every test fails: none is skipped. CI neither runs nor counts them.
+redteam-gpu:
+	MODEL='$(MODEL)' ENGINE=card $(TEST_RUN) $(CARGO) nextest run -p sallyd --features engine-rows \
+	  --test card_rows --test engine_rows -j 1 --no-fail-fast --no-tests=fail
+
+# Not built yet; it fails rather than pass vacuously.
+e2e-gpu:
 	@echo "$@: not implemented yet (M3)"; exit 1
