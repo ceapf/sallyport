@@ -18,15 +18,15 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use sally_core::manifest::{Cpus, NetworkMode};
+use sally_core::manifest::NetworkMode;
 
 use super::argv::{
-    BACKSTOP_GRACE, CA_BUNDLE, CA_BUNDLE_VARS, HARNESS_API_KEY, OPENAI_BASE_URL, PLACEHOLDER,
-    PROXY_URL, PROXY_VARS, SESSION_CA, SOCKETS_TMPFS, entry_command,
+    CA_BUNDLE, CA_BUNDLE_VARS, HARNESS_API_KEY, OPENAI_BASE_URL, PLACEHOLDER, PROXY_URL,
+    PROXY_VARS, SESSION_CA, SOCKETS_TMPFS, entry_command,
 };
-use super::budget::{HOST_SHARE_PERCENT, within_host_share};
+use super::backstop::BACKSTOP_GRACE;
 use super::check_card;
-use super::engine::{EngineKind, engine_command};
+use super::engine::{EngineKind, EnginePolicy, check_engine, engine_command};
 use super::mount_probe::probe_prefix;
 use super::task::TASK_VAR;
 use super::types::{
@@ -169,25 +169,6 @@ pub struct Allowed {
     pub probe: bool,
 }
 
-/// The limits of one inference launch. Its argv carries exactly these values, and its command is
-/// the engine's fixed one for this context and this CPU limit.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EnginePolicy {
-    /// What the engine computes on: its seccomp profile and its command follow from it, and the
-    /// card's has the device and the driver's files.
-    pub kind: EngineKind,
-    /// `--memory`, in bytes: at most three quarters of `host_memory`.
-    pub memory: u64,
-    /// The host's total memory, in bytes.
-    pub host_memory: u64,
-    /// `--pids-limit`.
-    pub pids: u32,
-    /// `--cpus`; the engine's threads follow from it.
-    pub cpus: Cpus,
-    /// The context `memory` was computed for, at least 1.
-    pub context: u32,
-}
-
 impl Allowed {
     /// The policy of this argv's mount-link probe: the same, with no source, no scratch and the
     /// probe's name rule. The probe's command is the real container's (`probe_argv` keeps the
@@ -257,32 +238,6 @@ fn check_globals(args: &[String], a: &Allowed) -> Result<(), ArgvError> {
              --default-mounts-file <sallyport mounts file> create",
         ),
     }
-}
-
-/// The limits an inference policy may name at all.
-fn check_engine(e: &EnginePolicy) -> Result<(), ArgvError> {
-    for (flag, none) in [
-        ("--memory", e.memory == 0),
-        ("--pids-limit", e.pids == 0),
-        ("--cpus", e.cpus.millis() == 0),
-    ] {
-        if none {
-            return forbid(format!(
-                "an engine's {flag} must be above 0 (podman reads 0 as no limit)"
-            ));
-        }
-    }
-    if !within_host_share(e.memory.into(), e.host_memory) {
-        return forbid(format!(
-            "--memory {}b is more than {HOST_SHARE_PERCENT}% of the host's {} bytes",
-            e.memory, e.host_memory
-        ));
-    }
-    // The engine reads 0 as the model's own context, whatever its size.
-    if e.context == 0 {
-        return forbid("an engine's context must be at least 1");
-    }
-    Ok(())
 }
 
 fn check_allowed(a: &Allowed) -> Result<(), ArgvError> {

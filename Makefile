@@ -230,7 +230,7 @@ MUTANTS_WIDE_CORE := $(addprefix crates/sally-core/src/,manifest/image.rs manife
                      library/quarantine.rs library/import.rs library/blob.rs library/name.rs \
                      library/download.rs library/templates.rs library/sweep.rs library/handoff.rs \
                      hf/mod.rs hf/error.rs hf/names.rs hf/list.rs hf/plan.rs hf/head.rs)
-MUTANTS_WIDE_SALLYD := $(addprefix crates/sallyd/src/sandbox/,argv.rs audit_log.rs audit_place.rs check.rs types.rs profiles.rs \
+MUTANTS_WIDE_SALLYD := $(addprefix crates/sallyd/src/sandbox/,argv.rs audit_log.rs audit_place.rs backstop.rs check.rs types.rs profiles.rs \
                        overlap.rs scan.rs images.rs changes.rs cgroup.rs dirs.rs podman.rs binaries.rs \
                        disk.rs stage.rs ending.rs engine.rs mount_probe.rs entries.rs storage.rs hermetic.rs \
                        launch/error.rs launch/parts.rs launch/recheck.rs launch/unconfirmed.rs budget.rs orphans.rs unload.rs \

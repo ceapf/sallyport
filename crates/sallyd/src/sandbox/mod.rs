@@ -9,6 +9,7 @@
 mod argv;
 mod audit_log;
 pub(crate) mod audit_place;
+mod backstop;
 mod binaries;
 pub mod budget;
 pub mod card;
@@ -65,13 +66,13 @@ pub use binaries::{
     probe_version, resolve_podman, version_error,
 };
 pub use changes::{Change, ChangeKind, ChangesError, session_changes};
-pub use check::{Allowed, EnginePolicy, Grant, Source, check_argv};
+pub use check::{Allowed, Grant, Source, check_argv};
 pub use commands::read_storage;
 pub use connect::ConnectError;
 pub use dirs::{DirError, MadeDirs, SessionDirs, check_runtime_dir, open_sessions, staged_indices};
 pub use disk::DiskFloor;
 pub(crate) use ending::{Ending, Heard, Stand};
-pub use engine::EngineKind;
+pub use engine::{EngineKind, EnginePolicy};
 pub use harness_exit::{HARNESS_EXIT_EVENT, HarnessEnd, HarnessExit};
 pub(crate) use infer_socket::InstanceSocket;
 pub use inside::Mismatch;
@@ -107,7 +108,7 @@ pub use unload::{UNLOAD_EVENT, UnloadReason};
 /// For the backstop relation test in `session/supervise.rs` (#92).
 #[cfg(test)]
 pub(crate) use {
-    argv::{BACKSTOP_GRACE, LONGEST_STOP},
+    backstop::{BACKSTOP_GRACE, LONGEST_STOP},
     commands::{PODMAN_TIMEOUT, RM_ATTEMPTS, RM_RETRY},
     floor_threads::READER_GRACE,
     launch::START_GRACE,

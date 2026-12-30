@@ -7,7 +7,9 @@
 use sally_core::manifest::Cpus;
 
 use super::argv::{INFER_SOCKET, MODEL_GUEST};
-use super::types::Role;
+use super::budget::{HOST_SHARE_PERCENT, within_host_share};
+use super::check::forbid;
+use super::types::{ArgvError, Role};
 
 /// What an engine computes on. What differs between the two in an inference container goes by this
 /// one type.
@@ -30,6 +32,51 @@ impl EngineKind {
             Self::Card => Some("card"),
         }
     }
+}
+
+/// The limits of one inference launch. Its argv carries exactly these values, and its command is
+/// the engine's fixed one for this context and this CPU limit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnginePolicy {
+    /// What the engine computes on: its seccomp profile and its command follow from it, and the
+    /// card's has the device and the driver's files.
+    pub kind: EngineKind,
+    /// `--memory`, in bytes: at most three quarters of `host_memory`.
+    pub memory: u64,
+    /// The host's total memory, in bytes.
+    pub host_memory: u64,
+    /// `--pids-limit`.
+    pub pids: u32,
+    /// `--cpus`; the engine's threads follow from it.
+    pub cpus: Cpus,
+    /// The context `memory` was computed for, at least 1.
+    pub context: u32,
+}
+
+/// The limits an inference policy may name at all.
+pub(super) fn check_engine(e: &EnginePolicy) -> Result<(), ArgvError> {
+    for (flag, none) in [
+        ("--memory", e.memory == 0),
+        ("--pids-limit", e.pids == 0),
+        ("--cpus", e.cpus.millis() == 0),
+    ] {
+        if none {
+            return forbid(format!(
+                "an engine's {flag} must be above 0 (podman reads 0 as no limit)"
+            ));
+        }
+    }
+    if !within_host_share(e.memory.into(), e.host_memory) {
+        return forbid(format!(
+            "--memory {}b is more than {HOST_SHARE_PERCENT}% of the host's {} bytes",
+            e.memory, e.host_memory
+        ));
+    }
+    // The engine reads 0 as the model's own context, whatever its size.
+    if e.context == 0 {
+        return forbid("an engine's context must be at least 1");
+    }
+    Ok(())
 }
 
 /// The engine's threads and processes. It makes `-t` + `--threads-http` + 3 of them, so

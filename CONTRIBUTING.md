@@ -95,7 +95,7 @@ mutant that only they would catch is reported as missed. A new file that fits th
   `text.rs`, `paths.rs`, `image_contract.rs`, `recording/{mod,seal,open}.rs`, `model/{mod,detect,fit,hash}.rs`, `model/gguf/{mod,error,read,types,meta,tensors,keys}.rs`,
   `library/{mod,error,dirs,index,quarantine,import,blob,name,download,templates,sweep,handoff}.rs`,
   `hf/{mod,error,names,list,plan,head}.rs`; sallyd
-  `sandbox/{argv,audit_log,audit_place,check,check_card,types,profiles,overlap,scan,images,
+  `sandbox/{argv,audit_log,audit_place,backstop,check,check_card,types,profiles,overlap,scan,images,
   changes,cgroup,dirs,podman,binaries,disk,stage,ending,budget,orphans,mount_probe,entries,storage,
   hermetic,unload,harness_exit,harness_output,harness_report,patience,unwaited,limit,connect,
   infer_socket,infer_thread,engine,task,threads,floor,floor_threads,freezer,gauge,card}.rs`,
