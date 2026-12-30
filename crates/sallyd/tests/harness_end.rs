@@ -328,6 +328,52 @@ fn rt_aud_03_a_harness_exit_refused_before_the_seal_is_written_before_session_cl
     });
 }
 
+/// RT-AUD-03: a `session.stop` that the log refused at the seal holds no container back. It is
+/// tried once more when they are gone, with the same arguments, and stands before `session.closed`,
+/// which is still the last entry. Control, in-test: the operations log names the refused entry, the
+/// log takes entries again only once the containers' own are being written, and the second try is
+/// seen waiting with both containers gone and the stop not answered.
+#[test]
+fn rt_aud_03_a_session_stop_refused_at_the_seal_is_written_before_session_closed() {
+    rt().block_on(async {
+        let x = Lx::new();
+        let reg = registry(&x);
+        let (s, harness) = with_harness(&x, &reg, "").await;
+        let from = x.events.all().len();
+        x.events.fail(&["session.stop"]);
+        let held = x.events.held(&["sandbox.stop"]);
+        let stopping = {
+            let (reg, id) = (Arc::clone(&reg), s.id.clone());
+            tokio::spawn(async move { reg.stop(&id, StopReason::Request).await })
+        };
+        x.events.until_parked("sandbox.stop", 1).await;
+        let log = x.oplog_text();
+        assert!(log.contains("\"session.stop\""), "control: refused: {log}");
+        x.events.fail(&[]);
+        // In place of the hold on `sandbox.stop`; `held` lifts it too.
+        x.events.hold(&["session.stop"]);
+        x.events.until_parked("session.stop", 1).await;
+        assert!(!exists(&harness) && !exists(&s.container), "both are gone");
+        assert!(!stopping.is_finished(), "answered before the last entry");
+        drop(held);
+        assert_eq!(stopping.await.unwrap(), Some(StopOutcome::Stopped));
+        let all = closed(&x, from).await;
+        let stops = entries(&x, from, "session.stop");
+        assert_eq!(stops, [json!({"reason": "request", "in_flight": 0})]);
+        assert_eq!(
+            ends(&all),
+            [
+                HARNESS_EXIT_EVENT,
+                "sandbox.stop harness",
+                "sandbox.stop workspace",
+                "session.stop",
+                "session.closed",
+            ],
+            "{all:#?}"
+        );
+    });
+}
+
 /// RT-AUD-03: a log that hangs at `harness.exit`, the first entry that the stop of a session with
 /// a harness asks for, keeps neither container: the stop waits one second for its entries and goes
 /// on, and both are gone within 30 s. It is answered only once the log has everything, in the

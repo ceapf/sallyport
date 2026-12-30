@@ -56,10 +56,10 @@ pub struct Sealed {
 
 /// A session's audit handle state: `closing` refuses new
 /// writes and `writing` counts those in flight; `order` is held across each write to the sink,
-/// and is `true` once the last entry has been written.
+/// and says where the last entry is.
 struct Seal {
     state: watch::Sender<Count>,
-    order: Mutex<bool>,
+    order: Mutex<Last>,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -83,7 +83,7 @@ impl Seal {
     fn new() -> Self {
         Self {
             state: watch::Sender::new(Count::default()),
-            order: Mutex::new(false),
+            order: Mutex::default(),
         }
     }
 
@@ -109,11 +109,11 @@ impl Seal {
         level: AuditLevel,
         refused: impl FnOnce(&str, &str),
     ) -> Wrote {
-        let Ok(sealed) = self.order.lock() else {
+        let Ok(order) = self.order.lock() else {
             refused(entry.event(), "entry refused: audit order lock poisoned");
             return Wrote::Poisoned;
         };
-        if *sealed {
+        if !matches!(*order, Last::Open) {
             refused(entry.event(), "entry refused after session.stop");
             Wrote::Sealed
         } else if in_the_log(&sink.append(entry, level)) {
@@ -123,15 +123,49 @@ impl Seal {
         }
     }
 
-    /// Writes `last` under `order` and seals, unless already sealed (then nothing is written).
+    /// Writes `last` under `order` and seals, unless already sealed (then nothing is written). One
+    /// that the log refuses is kept for [`Self::again`], with its `Wait`, so that a second try
+    /// says too that the entry is late.
     fn last(&self, sink: &dyn AuditSink, last: NewEntry, level: AuditLevel) -> bool {
-        let mut sealed = self.order.lock().unwrap_or_else(PoisonError::into_inner);
-        if *sealed {
+        let mut order = self.order.lock().unwrap_or_else(PoisonError::into_inner);
+        if !matches!(*order, Last::Open) {
             return false;
         }
-        *sealed = true;
-        in_the_log(&sink.append(last, level))
+        // Before the append: of one that panics nobody knows whether the log has it. (One that is
+        // in the log file and not in its head is an error too; the writer is unusable after that,
+        // so a second try adds nothing.)
+        *order = Last::Sealed;
+        let written = in_the_log(&sink.append(last.clone(), level));
+        if !written {
+            *order = Last::Refused(Box::new(last));
+        }
+        written
     }
+
+    /// One more try at a last entry that the log refused, and no other after it.
+    fn again(&self, sink: &dyn AuditSink, level: AuditLevel) {
+        let mut order = self.order.lock().unwrap_or_else(PoisonError::into_inner);
+        let Last::Refused(last) = &*order else {
+            return;
+        };
+        let last = NewEntry::clone(last);
+        *order = Last::Sealed;
+        // A second refusal adds no line: the operational log named the entry at the first.
+        let _ = sink.append(last, level);
+    }
+}
+
+/// Where a session's last entry is.
+#[derive(Default)]
+enum Last {
+    /// Its turn has not come: the session's other entries are written.
+    #[default]
+    Open,
+    /// Asked for, and not to be tried again: it is in the log or may be there, or was refused
+    /// twice. No other entry is written.
+    Sealed,
+    /// Refused by the log once. No other entry is written either.
+    Refused(Box<NewEntry>),
 }
 
 /// How one write ended.
@@ -401,6 +435,19 @@ impl Recorder {
             Heard::Left(_) => true,
         };
         Sealed { written, late }
+    }
+
+    /// One more try at a last entry that the log refused ([`seal`](Self::seal)), with the same
+    /// arguments; for a stop whose containers are gone, before `session.closed`. It goes through
+    /// the session's writer as the first one did, so it learns first what became of that one: one
+    /// in the log, or that may be there, is not written again. There is no third try. Returns once
+    /// the log has answered, however long that takes, as `session.closed` waits too.
+    pub async fn last_again(&self) {
+        let (seal, sink, level) = (Arc::clone(&self.seal), Arc::clone(&self.audit), self.level);
+        let again = self.ending.hand(move || seal.again(sink.as_ref(), level));
+        if again.await.is_err() {
+            self.refused("", "audit write panicked");
+        }
     }
 }
 
@@ -710,13 +757,22 @@ mod tests {
         sink.set_failing(true);
         assert_eq!(w(e()), Wrote::Failed);
         sink.set_failing(false);
-        *seal.order.lock().unwrap() = true;
+        // The log refuses the last entry: nothing is written after it all the same, before its
+        // second try and after that.
+        sink.set_failing(true);
+        let last = NewEntry::new(Actor::Sallyd, "session.stop");
+        assert!(!seal.last(sink.as_ref(), last, AuditLevel::Full));
+        sink.set_failing(false);
+        assert!(matches!(*seal.order.lock().unwrap(), Last::Refused(_)));
         assert_eq!(w(e()), Wrote::Sealed);
         assert_eq!(sink.events(), ["tool.result"]);
+        seal.again(sink.as_ref(), AuditLevel::Full);
+        assert_eq!(w(e()), Wrote::Sealed);
+        assert_eq!(sink.events(), ["tool.result", "session.stop"]);
         assert_eq!(
             *notes.lock().unwrap(),
-            ["tool.result: entry refused after session.stop"],
-            "only the refusal is noted"
+            ["tool.result: entry refused after session.stop"; 2],
+            "only the refusals are noted"
         );
         drop(rec);
     }

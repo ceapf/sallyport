@@ -30,8 +30,9 @@
 //!    then all removals run side by side, the workspace's once no operation past the drain does
 //!    more than wait for an entry of its own;
 //! 8. once they succeeded, the session's end (`Launcher::confirm`, in rounds too: nothing of an
-//!    instance or a harness left, the socket directory removed; its `Confirmed` token): `session.closed
-//!    {reason}`, the session's last entry, then its secrets leave the logs' redactors
+//!    instance or a harness left, the socket directory removed; its `Confirmed` token): one more
+//!    try at a `session.stop` that the log refused in step 6, `session.closed {reason}`, the
+//!    session's last entry, then its secrets leave the logs' redactors
 //!    (`Launcher::close`, #94); only then is it removed from the live set and are the stops
 //!    answered.
 //!
@@ -42,7 +43,8 @@
 //! So after `session.stop` no tool, approval or rpc entry of the session is written, whatever
 //! its `in_flight`: a write in flight at the deadline lands before it or fails, and a failed
 //! write means no effect. Teardown entries (`sandbox.*`, the watchdog's, an `infer.refuse` that
-//! was being written, egress closes) follow it, and `session.closed` follows them, except entries
+//! was being written, egress closes) follow it, or stand before one written at its second try
+//! (step 8), and `session.closed` follows them, except entries
 //! of the session's proxy still outstanding at teardown (TODO(#156)): an append that still waited
 //! or ran when the egress stop's second bound ran out (`egress::net::ENTRY_GRACE`; an oplog line
 //! says how many), a dropped body's `egress.response` included (#72). Such an entry holds the
@@ -150,6 +152,9 @@ pub(super) struct Stopping {
     pub(super) replies: Vec<Reply>,
     pub(super) requests: mpsc::Receiver<Message>,
     pub(super) reason: StopReason,
+    /// The sealed audit handle of a supervised session, whose `session.stop` gets one more try if
+    /// the log refused it. None for a failed start, whose best-effort one is not tried again.
+    pub(super) record: Option<Recorder>,
     /// A supervised session's crash reports, logged before its secrets are released.
     pub(super) crashes: Option<CrashReceiver>,
 }
@@ -422,6 +427,7 @@ impl Registry {
             replies,
             requests,
             reason,
+            record: Some(record),
             crashes: Some(crashes),
         })
         .await;
@@ -562,6 +568,7 @@ impl Registry {
             mut replies,
             mut requests,
             reason,
+            record,
             mut crashes,
         } = stopping;
         let end = match left {
@@ -610,6 +617,10 @@ impl Registry {
             // Before the release, so a payload is still redacted (see
             // tests/redactors.rs `a_crash_reported_during_a_stop_is_logged_redacted`).
             self.late_crashes(c, true);
+        }
+        if let Some(record) = record {
+            // Only now, so that a log that hangs at it keeps no container.
+            record.last_again().await;
         }
         // After `session.stop` (or a failed start's last entry), the teardown and the late
         // crashes' lines: `session.closed`, then the session's secrets leave the logs'
