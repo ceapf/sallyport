@@ -1,6 +1,6 @@
 //! What an engine on the graphics card is given of the host, found and checked: the one device and
 //! five files of the driver, as WSL mounts them. The launch of such an engine finds them, names them
-//! in its `infer.load` entry and compares them again (`launch/inference.rs`, `launch/start.rs`).
+//! in its `infer.load` entry and compares them again (`launch/inference.rs`, `launch/recheck.rs`).
 //!
 //! - **The list is a constant** (`LIB_FILES`, `DRIVER_FILES`): measured, all of it required. Each
 //!   file is handed over by itself, never a folder.

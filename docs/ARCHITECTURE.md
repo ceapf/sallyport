@@ -415,8 +415,9 @@ all three. The list was measured and is a constant. `find_card` finds and checks
   before anything runs: the device on the host, after `podman create`, then the device and every
   file in the container's own root, after `podman init`. Each must be the object that was checked
   (the device by its number too), and each file is hashed again. Another device is
-  `gpu-unsupported`; another file, or other content in the same one, is `gpu-driver`. When the container has ended meanwhile, or its root
-  cannot be opened, it is `mount-mismatch` instead. A change during the session is not seen.
+  `gpu-unsupported`; another file, or other content in the same one, is `gpu-driver`. When the
+  container has ended meanwhile, or its root cannot be opened, it is `mount-mismatch` instead. A
+  change during the session is not seen.
 - The card's engine image may hold nothing at eight paths, where the engine, the loader or the
   driver's libraries would read it: the processor's two config files (below),
   `/etc/ld.so.preload`, `/etc/ld.so.cache`, `/.nv`, `/etc/nvidia`, `/usr/share/nvidia` and

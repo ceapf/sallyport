@@ -253,13 +253,7 @@ fn a_device_that_is_another_one_is_refused_before_the_containers_init() {
         assert_eq!(inits.len(), 1, "the probe's alone: {calls:?}");
         assert!(inits[0].contains("sp-probe-infer-"), "{inits:?}");
         x.assert_instance_gone("card-device");
-        let mut next = x.inference(x.model(), "card-device");
-        next.image = as_engine(absent_image());
-        let e = x.launcher.launch_inference(next).await.unwrap_err();
-        assert!(
-            !matches!(e, LaunchError::Instance(InstanceClaimError::Busy(_))),
-            "the slot is free again: {e:?}"
-        );
+        slot_is_free(&x, "card-device").await;
     });
 }
 
@@ -293,7 +287,20 @@ fn rt_fs_26_a_swapped_model_blob_is_refused_for_an_engine_on_the_card() {
         assert_eq!(begun.len(), 1, "the probe's init alone: {calls:?}");
         assert!(begun[0].contains("sp-probe-infer-"), "{begun:?}");
         x.assert_instance_gone("card-blob");
+        slot_is_free(&x, "card-blob").await;
     });
+}
+
+/// The last launch of session `sid` left the model slot free: the next one gets past it, and is
+/// refused for an image that is not there.
+async fn slot_is_free(x: &Lx, sid: &str) {
+    let mut next = x.inference(x.model(), sid);
+    next.image = as_engine(absent_image());
+    let e = x.launcher.launch_inference(next).await.unwrap_err();
+    assert!(
+        !matches!(e, LaunchError::Instance(InstanceClaimError::Busy(_))),
+        "the slot is not free: {e:?}"
+    );
 }
 
 /// A digest-pinned image that is not in local storage.

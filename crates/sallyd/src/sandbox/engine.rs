@@ -1,4 +1,6 @@
-//! The engine in an inference container: its one fixed command, and what its image may not bring.
+//! The engine in an inference container: its one fixed command, what its image may not bring, and
+//! the limits its argv is held to ([`EnginePolicy`]).
+//!
 //! The engine takes settings from its command line, its environment and its config files, so all
 //! three are held: [`check_argv`](super::check_argv) compares the command with
 //! [`engine_command`], the config verifier refuses an image whose variables are not exactly
