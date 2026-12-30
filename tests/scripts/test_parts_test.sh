@@ -159,13 +159,16 @@ job() { awk -v j="  $1:" '/^  [a-z]/ { on = ($0 == j) } on' "$ci"; }
 has() {
   job "$1" | sed 's/^ *\(- \)\{0,1\}//' | grep -qxF -- "$2" || bad "ci.yml, job $1: no line '$2'"
 }
-# The job's own lines: on a step, `always()` would leave the job skipped after a failed part.
-for line in "    if: always()" "    needs: redteam-part"; do
-  job redteam | grep -qxF -- "$line" || bad "ci.yml, job redteam: no line '$line' of the job's own"
-done
+# The job's own lines: on a step, `always()` would leave the job skipped after a failed part. What
+# stands beside `always()` is true on every pull request (tested_tree_test.sh has it for each job).
 # The expressions are GitHub's, not the shell's.
 # shellcheck disable=SC2016
 {
+  whole="(github.event_name != 'push' || needs.merged.outputs.same != 'yes')"
+  for line in '    if: ${{ always() && '"$whole"' }}' "    needs: [merged, redteam-part]"; do
+    job redteam | grep -qxF -- "$line" || bad "ci.yml, job redteam: no line '$line' of the job's own"
+  done
+  has redteam-part 'if: ${{ !cancelled() && '"$whole"' }}'
   has redteam 'RESULT: ${{ needs.redteam-part.result }}'
   has redteam 'RAN_1: ${{ needs.redteam-part.outputs.ran_1 }}'
   has redteam 'RAN_2: ${{ needs.redteam-part.outputs.ran_2 }}'
@@ -175,10 +178,10 @@ done
 has redteam "run: make redteam-both"
 has redteam-part "part: [1, 2]"
 has redteam-part "fail-fast: false"
-[ "$(job redteam-part | grep -c '^ *\(- \)\{0,1\}if:')" -eq 0 ] || bad "ci.yml: a part, or a step of it, has an if"
+[ "$(job redteam-part | grep -c '^ *\(- \)\{0,1\}if:')" -eq 1 ] || bad "ci.yml: a part has another if, or a step of it has one"
 [ "$(job redteam | grep -c '^ *\(- \)\{0,1\}if:')" -eq 1 ] || bad "ci.yml: the last job has another if"
 ! grep -qE 'continue-on-error|exclude:' "$ci" || bad "ci.yml: a job may fail or be left out unseen"
-[ "$(job rust | sed 's/^ *\(- \)\{0,1\}//' | grep '^if:\|^run: make nextest')" = "$(
+[ "$(job rust | sed -n 's/^      *\(- \)\{0,1\}//p' | grep '^if:\|^run: make nextest')" = "$(
   cat <<'EOF'
 if: github.event_name == 'pull_request'
 run: make nextest-rest shim-check

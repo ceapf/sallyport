@@ -21,11 +21,40 @@ env:
   ZIZMOR_VERSION: "1.32.0"
   FUZZ_NIGHTLY: "nightly-2026-11-01"
 jobs:
+  # A merge that left exactly the tree its pull request was tested on, whole and with success, is not
+  # tested again (scripts/tested-tree.sh). On a push to main this job asks; after a "yes" every other
+  # job is skipped. After any other answer, and when this job fails or gives none, each runs. On a
+  # pull request it is skipped and nothing reads it: each `if` below is true there whatever it says,
+  # because a skipped required check would count as passed.
+  merged:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    # The second is to read the pull request's run and its jobs.
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      same: ${{ steps.tree.outputs.same }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # The merge's parents, and that one holds the other.
+          fetch-depth: 0
+      - name: was this tree tested by its pull request
+        id: tree
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: bash scripts/tested-tree.sh "$GITHUB_SHA" ci.yml >>"$GITHUB_OUTPUT"
   # On a push to main every test; on a pull request every test but the red team's, which
   # `redteam-part` runs beside it. The limit leaves room for a slow runner: the whole run's tests take
   # 22 to 28 minutes, and what comes before them about 5 to 7, more with a slow package mirror. How
   # the job should scale is open in #498.
   rust:
+    if: ${{ !cancelled() && (github.event_name != 'push' || needs.merged.outputs.same != 'yes') }}
+    needs: merged
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -81,6 +110,8 @@ jobs:
   # joins them. All the red team's tests in one run took 20 to 25 minutes. The limit leaves room for a
   # slow package mirror: the prerequisites step alone once took 25.
   redteam-part:
+    if: ${{ !cancelled() && (github.event_name != 'push' || needs.merged.outputs.same != 'yes') }}
+    needs: merged
     strategy:
       # A part goes on when the other has failed, so one run names every test that fails.
       fail-fast: false
@@ -137,12 +168,13 @@ jobs:
             cat target/redteam-lists/ran
             echo END
           } >>"$GITHUB_OUTPUT"
-  # The required check. It always runs: a skipped required check would count as passed. It is green
-  # only if both parts ended with success and together ran each red-team test once, REDTEAM_COUNT in
-  # all (scripts/test-parts.sh). A part that failed, was cancelled or was skipped makes it red.
+  # The required check. On a pull request it always runs: a skipped required check would count as
+  # passed. It is green only if both parts ended with success and together ran each red-team test
+  # once, REDTEAM_COUNT in all (scripts/test-parts.sh). A part that failed, was cancelled or was
+  # skipped makes it red.
   redteam:
-    if: always()
-    needs: redteam-part
+    if: ${{ always() && (github.event_name != 'push' || needs.merged.outputs.same != 'yes') }}
+    needs: [merged, redteam-part]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -156,6 +188,8 @@ jobs:
           RAN_2: ${{ needs.redteam-part.outputs.ran_2 }}
         run: make redteam-both
   coverage:
+    if: ${{ !cancelled() && (github.event_name != 'push' || needs.merged.outputs.same != 'yes') }}
+    needs: merged
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -168,6 +202,8 @@ jobs:
         run: cargo llvm-cov --version | grep -Fw "$CARGO_LLVM_COV_VERSION"
       - run: make coverage
   zizmor:
+    if: ${{ !cancelled() && (github.event_name != 'push' || needs.merged.outputs.same != 'yes') }}
+    needs: merged
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -180,6 +216,8 @@ jobs:
       # Offline: no GitHub API token is given to the analyzer.
       - run: make zizmor
   deny:
+    if: ${{ !cancelled() && (github.event_name != 'push' || needs.merged.outputs.same != 'yes') }}
+    needs: merged
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -197,6 +235,8 @@ jobs:
   # install and build (13 targets: about 20 min of 30). A part grows a minute with every second
   # target, and nothing reads its time against the limit (#408).
   fuzz-part:
+    if: ${{ !cancelled() && (github.event_name != 'push' || needs.merged.outputs.same != 'yes') }}
+    needs: merged
     strategy:
       # A part goes on when the other has failed, so one run finds a crash in each.
       fail-fast: false
@@ -237,12 +277,12 @@ jobs:
           name: fuzz-artifacts-${{ matrix.part }}
           path: fuzz/artifacts/
           if-no-files-found: ignore
-  # The required check. It always runs: a skipped required check would count as passed. It is green
-  # only if both parts ended with success and together ran each target of fuzz/ once
-  # (scripts/fuzz-parts.sh). A part that failed, was cancelled or was skipped makes it red.
+  # The required check. On a pull request it always runs: a skipped required check would count as
+  # passed. It is green only if both parts ended with success and together ran each target of fuzz/
+  # once (scripts/fuzz-parts.sh). A part that failed, was cancelled or was skipped makes it red.
   fuzz:
-    if: always()
-    needs: fuzz-part
+    if: ${{ always() && (github.event_name != 'push' || needs.merged.outputs.same != 'yes') }}
+    needs: [merged, fuzz-part]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -256,6 +296,8 @@ jobs:
           RAN_2: ${{ needs.fuzz-part.outputs.ran_2 }}
         run: make fuzz-both
   doctor-syntax:
+    if: ${{ !cancelled() && (github.event_name != 'push' || needs.merged.outputs.same != 'yes') }}
+    needs: merged
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     # The second is for the step that reads the pull request's description. No other step that runs a

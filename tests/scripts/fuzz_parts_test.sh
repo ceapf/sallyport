@@ -165,13 +165,16 @@ job() { awk -v j="  $1:" '/^  [a-z]/ { on = ($0 == j) } on' "$ci"; }
 has() {
   job "$1" | sed 's/^ *\(- \)\{0,1\}//' | grep -qxF -- "$2" || bad "ci.yml, job $1: no line '$2'"
 }
-# The job's own lines: on a step, `always()` would leave the job skipped after a failed part.
-for line in "    if: always()" "    needs: fuzz-part"; do
-  job fuzz | grep -qxF -- "$line" || bad "ci.yml, job fuzz: no line '$line' of the job's own"
-done
+# The job's own lines: on a step, `always()` would leave the job skipped after a failed part. What
+# stands beside `always()` is true on every pull request (tested_tree_test.sh has it for each job).
 # The expressions are GitHub's, not the shell's.
 # shellcheck disable=SC2016
 {
+  whole="(github.event_name != 'push' || needs.merged.outputs.same != 'yes')"
+  for line in '    if: ${{ always() && '"$whole"' }}' "    needs: [merged, fuzz-part]"; do
+    job fuzz | grep -qxF -- "$line" || bad "ci.yml, job fuzz: no line '$line' of the job's own"
+  done
+  ifs='if: ${{ !cancelled() && '"$whole"' }}'$'\n''if: failure()'
   has fuzz 'RESULT: ${{ needs.fuzz-part.result }}'
   has fuzz 'RAN_1: ${{ needs.fuzz-part.outputs.ran_1 }}'
   has fuzz 'RAN_2: ${{ needs.fuzz-part.outputs.ran_2 }}'
@@ -182,8 +185,8 @@ done
 has fuzz "run: make fuzz-both"
 has fuzz-part "part: [1, 2]"
 has fuzz-part "fail-fast: false"
-[ "$(job fuzz-part | sed 's/^ *\(- \)\{0,1\}//' | grep '^if:')" = "if: failure()" ] ||
-  bad "ci.yml: a fuzz part, or a step of it but the upload, has an if"
+[ "$(job fuzz-part | sed 's/^ *\(- \)\{0,1\}//' | grep '^if:')" = "$ifs" ] ||
+  bad "ci.yml: a fuzz part has another if, or a step of it but the upload has one"
 [ "$(job fuzz | grep -c '^ *\(- \)\{0,1\}if:')" -eq 1 ] || bad "ci.yml: the last fuzz job has another if"
 ! grep -qE 'FUZZ_SECS|FUZZ_DIR|FUZZ_RAN' "$ci" || bad "ci.yml: sets what a target's time or list is"
 
