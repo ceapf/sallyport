@@ -57,6 +57,8 @@ TESTS = re.compile(r"^(MUTANTS_WIDE_TESTS_[A-Z0-9_]+) :?= ?(.*)$", re.MULTILINE)
 TARGET = re.compile(r"^(mutants(?:-wide-[a-z0-9-]+)?):", re.MULTILINE)
 # What decides how a mutant is made and which tests run on it, beside the lists.
 SETTINGS = (".cargo/mutants.toml", ".config/nextest.toml")
+# Said of a file whose change alone runs, though its tests changed.
+TESTS_TOO = "its tests changed too, the rest of the file does not run"
 # The files whose modules stand beside them.
 ROOTS = ("mod.rs", "lib.rs", "main.rs")
 MODULE = re.compile(r"(\s*)(?:pub(?:\([a-z ]+\))? )?mod ([a-z0-9_]+);")
@@ -314,8 +316,7 @@ def plan(base: str, diff: Path) -> list[Step]:
         elif code and (count := mutants(listed.package, file, diff)):
             why = "the change"
             if touched:
-                rest = "its tests changed too, the rest of the file does not run"
-                why = f"{why}; {rest}: {', '.join(touched)}"
+                why = f"{why}; {TESTS_TOO}: {', '.join(touched)}"
             steps.append(Step(file, listed, False, count, why))
             continue
         elif touched:
@@ -330,10 +331,17 @@ def plan(base: str, diff: Path) -> list[Step]:
     name_by_tests(steps, held, changed, without)
     name_the_rest(now, before, changed - set(now.files).union(*held.values()))
     # The gate takes no run in which nothing was tested.
+    empty = {step.file for step in steps if not step.mutants and reached(step)}
     for step in steps:
-        if not step.mutants:
+        if step.file in empty:
             print(f"{step.file}: holds no mutant: no run ({step.why})")
-    return [step for step in steps if step.mutants]
+    return [step for step in steps if step.file not in empty]
+
+
+def reached(step: Step) -> bool:
+    """Whether cargo-mutants reaches the file; the target of one that it does not reach is red."""
+    chosen = ["--package", step.listed.package, "--file", step.file]
+    return step.file in output("cargo", "mutants", "--list-files", *chosen).splitlines()
 
 
 def name_by_tests(
@@ -344,11 +352,11 @@ def name_by_tests(
     beside = {PurePosixPath(file).parent for file in tests & changed}
     modules = {folder_of(file) for file, own in held.items() if own & changed}
     planned = {step.file: step for step in steps}
-    for file, own in held.items():
+    for file in held:
         path = PurePosixPath(file)
         step = planned.get(file)
         # What runs whole needs no word, and a change that runs beside the file's tests has its own.
-        if step and (step.whole or own & changed):
+        if step and (step.whole or TESTS_TOO in step.why):
             continue
         ends = "only its change runs" if step else "no run"
         if modules & set(path.parents):
