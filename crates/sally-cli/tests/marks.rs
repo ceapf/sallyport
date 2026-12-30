@@ -1,5 +1,6 @@
 //! `sally run` and `sally sandbox run` through the binary, against a fake `sallyd`, on a recorded
-//! terminal: what a sandbox prints is marked row by row, and nothing typed there is sent. Off a terminal the output is written as it came.
+//! terminal: what a sandbox prints is marked row by row, and nothing typed there is sent. Off a
+//! terminal the output is written as it came.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
 mod common;

@@ -207,7 +207,8 @@ exit: 0
 ```
 
 On a terminal each row of the command's output has the mark `  | ` before it, and none of `sally`'s
-own lines has.
+own lines has. Nothing is started when the output would go to a terminal that tells a width under 40
+columns.
 
 With `--stdin`, stdin reaches the command as UTF-8 text; without it the command's stdin is empty.
 Its exit code is yours. Piped input is not a

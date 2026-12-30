@@ -20,9 +20,9 @@
 //!
 //! `sally run` ([`agent`]) is [`EXIT_OK`] only when the harness reported that it finished and all
 //! of it was shown: that is the harness's word, not that the task was done well. A run that ended
-//! in any other way is [`EXIT_REFUSED`], as is one that was refused or whose output was not clean. A failed call, a
-//! frame out of turn, output that could not be written and a connection that ended before the run
-//! are [`EXIT_FAILED`].
+//! in any other way is [`EXIT_REFUSED`], as is one that was refused or whose output was not clean.
+//! A failed call, a frame out of turn, output that could not be written and a connection that ended
+//! before the run are [`EXIT_FAILED`].
 //!
 //! `sally drill` ([`drill`]) both talks to `control.sock` and reads the audit log itself. It is
 //! [`EXIT_REFUSED`] when an act got through or was not tried, `sallyd` refused a call, its folder's
