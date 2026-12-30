@@ -2075,8 +2075,11 @@ drops the entries still in it.
 **A log that hangs** (`sandbox/limit.rs`) keeps no container. Everything a stop waits for before it
 tells a container to end, or tries again, draws on one second for each session, which the
 watchdog's kill and the supervisor's stop share and which is never filled up again: the entries
-above, the locks held across them and the seal's wait for writes in flight. Beside it, the one wait
-of a stop that such a log can lengthen is the drain of step 5, at most 5 s. An audit entry of anything else, a tool
+above, the locks held across them and the seal's wait for writes in flight. Beside it, such a log can
+lengthen one more wait of a stop before a container is told to end, the drain of step 5, at most 5 s;
+and, once the workspace's container is gone, the two waits for the session's proxy, at most 5 s each
+(above), and then, with no bound, the wait for a call that still waits for its own entry, before the
+session's folders are released. An audit entry of anything else, a tool
 call, a connection, an approval, a launch, still holds its effect back for as long as it takes. So does
 `session.closed`, which waits for every late entry, and with it the release of the secrets and the
 answer to the stop. After 900 ms the stop goes on. The oplog has one line for it, and the last
