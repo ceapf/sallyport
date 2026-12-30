@@ -5,8 +5,9 @@
 //!
 //! So a line of `sally`'s own that quotes a manifest ([`own`]) begins with words of `sally`'s, and
 //! no text of the manifest begins a row that has no mark. A row is broken here before a terminal
-//! that tells its width would break it, so a long line puts no row without a mark on its screen.
-//! [`crate::streams`] says where a row can lack it all the same.
+//! as wide as it tells would break it, so a long line puts no row without a mark on its screen.
+//! Before more of a row is written the row is drawn again, since typing there or another program can
+//! have moved the cursor. [`crate::streams`] says where a row can lack the mark all the same.
 
 use std::io::{self, Write};
 
@@ -101,8 +102,9 @@ pub(crate) fn tell(err: &mut dyn Sink, line: &str) {
 
 /// Writes `lines`, each one of `sally`'s own as in [`own`], on `w`. On a terminal of `size` each is
 /// broken before the terminal would break it, and its rows after the first stand behind [`MORE`].
-/// A line that is a marked row already ([`rows_of`]) keeps its mark, and is broken after it. With
-/// no `size` each is written as it is.
+/// A line that is a marked row already ([`rows_of`]) keeps its mark, and is broken after it. The
+/// first begins in the first column, whatever was typed there before. With no `size` each is
+/// written as it is.
 ///
 /// # Errors
 /// The stream takes no more.
@@ -111,7 +113,7 @@ pub(crate) fn own_lines(
     size: Option<Size>,
     lines: &[impl AsRef<str>],
 ) -> io::Result<()> {
-    let mut shown = String::new();
+    let mut shown = String::from(size.map_or("", |_| "\r"));
     for line in lines.iter().map(AsRef::as_ref) {
         match size.map(|s| room(usize::from(s.columns))) {
             Some(width) => {
@@ -127,7 +129,8 @@ pub(crate) fn own_lines(
     }
     let done = w.write_all(shown.as_bytes()).and_then(|()| w.flush());
     if done.is_err() && size.is_some() {
-        // A part of a line may be there: what comes next starts a row of its own.
+        // A part of a line may be there: what comes next starts a row of its own. `sally`'s two
+        // streams see to that by themselves (`stdio.rs`), `/dev/tty`, where a launch asks, does not.
         let _ = w.write_all(b"\n").and_then(|()| w.flush());
     }
     done
@@ -175,6 +178,9 @@ pub struct Rows<'w, 's> {
     /// The characters after the mark on the row being written, the most there are when a write
     /// failed and nobody knows; `None`: no row is open.
     open: Option<usize>,
+    /// On a terminal the text of the row that was opened last, no longer than a row can be there:
+    /// what stands on the open row, unless a write failed.
+    row: String,
 }
 
 impl<'w, 's> Rows<'w, 's> {
@@ -184,6 +190,18 @@ impl<'w, 's> Rows<'w, 's> {
             w,
             size,
             open: None,
+            row: String::new(),
+        }
+    }
+
+    /// What goes before more text on a terminal of `width`: the open row once more, from the first
+    /// column. Nobody knows where the cursor is by now: what is typed there moves it, and so does
+    /// another program. A row is shorter than the terminal is wide, so it fits wherever that is.
+    /// Nothing for one that a terminal made narrower would break: what comes next starts a new one.
+    fn again(&self, width: usize) -> String {
+        match (self.size, self.open) {
+            (Some(_), Some(held)) if held <= width => format!("\r{GUTTER}{}", self.row),
+            _ => String::new(),
         }
     }
 
@@ -197,13 +215,17 @@ impl<'w, 's> Rows<'w, 's> {
     /// already on the open row. On a terminal all that comes before a row with text is written before
     /// that row is cut, to the size of then: one made narrower meanwhile breaks no later row. The
     /// row it was made narrower in, between the reading and the end of its own write, is broken as
-    /// one that was there before.
+    /// one that was there before. Each write there starts in the first column, with the open row
+    /// drawn again if there is one ([`Self::again`]).
     ///
     /// # Errors
     /// The stream takes no more: what it was not given is lost, so the text is not whole there.
     pub fn text(&mut self, text: &str) -> io::Result<()> {
+        if text.is_empty() {
+            return self.put("");
+        }
         let mut width = self.width();
-        let mut shown = String::new();
+        let mut shown = self.again(width);
         for c in text.chars() {
             let has_text = c != '\n';
             if has_text && self.open.is_some_and(|n| n >= width) {
@@ -217,10 +239,17 @@ impl<'w, 's> Rows<'w, 's> {
                 width = self.width();
             }
             let held = self.open.unwrap_or_else(|| {
+                if self.size.is_some() && shown.is_empty() {
+                    shown.push('\r');
+                }
                 shown.push_str(GUTTER);
+                self.row.clear();
                 0
             });
             shown.push(c);
+            if self.size.is_some() && has_text {
+                self.row.push(c);
+            }
             self.open = has_text.then(|| held.saturating_add(1));
         }
         self.put(&shown)
@@ -257,8 +286,10 @@ impl<'w, 's> Rows<'w, 's> {
     /// As [`Self::text`].
     pub(crate) fn item(&mut self, escaped: &str) -> io::Result<()> {
         let ended = self.open.take().map_or("", |_| "\n");
+        // A key typed where no row is open moves the cursor too.
+        let first = self.size.map_or("", |_| "\r");
         let rows = broken(escaped, self.width());
-        self.put(&format!("{ended}{GUTTER}{rows}\n"))
+        self.put(&format!("{ended}{first}{GUTTER}{rows}\n"))
     }
 
     /// Ends the open row, if there is one: what follows is not the text's.
@@ -278,10 +309,15 @@ impl<'w, 's> Rows<'w, 's> {
 mod tests {
     use super::*;
 
-    use crate::testkit::{FailsOnce, Full, Screen};
+    use crate::testkit::{FailsOnce, Full, Screen, on_screen};
 
     /// What `pieces` look like on a terminal of `columns` (`None`: not a terminal).
     fn drawn(columns: Option<u16>, pieces: &[&str]) -> String {
+        on_screen(written(columns, pieces).as_bytes())
+    }
+
+    /// What is written of `pieces` on a terminal of `columns` (`None`: not a terminal).
+    fn written(columns: Option<u16>, pieces: &[&str]) -> String {
         let mut out = Vec::new();
         let size = || Size {
             columns: columns.unwrap_or_default(),
@@ -359,6 +395,60 @@ mod tests {
         assert_eq!(drawn(None, &["\n"]), "  | \n");
     }
 
+    /// Each piece on a terminal starts in the first column, and the open row is drawn again before
+    /// it, a full one too. Not one that a terminal made narrower would break: the piece starts a row
+    /// of its own. Control: in-test, off a terminal the same pieces are written as they come, and
+    /// nothing of them is kept.
+    #[test]
+    fn the_open_row_is_drawn_again_before_each_piece() {
+        let pieces = ["123", "45", "", "\n6", "7", "\n", "\n"];
+        assert_eq!(
+            written(Some(10), &pieces),
+            "\r  | 123\r  | 12345\r  | 12345\n\r  | 6\r  | 67\r  | 67\n\r  | \n"
+        );
+        assert_eq!(written(None, &pieces), "  | 12345\n  | 67\n  | \n");
+        let mut out = Vec::new();
+        let mut rows = Rows::on(&mut out, None);
+        rows.text("12").unwrap();
+        assert_eq!(rows.row, "");
+
+        let columns = std::cell::Cell::new(80);
+        let size = || Size {
+            columns: columns.get(),
+            rows: 24,
+        };
+        let mut out = Vec::new();
+        let mut rows = Rows::on(&mut out, Some(&size));
+        rows.text("123456").unwrap();
+        columns.set(10);
+        rows.text("7").unwrap();
+        assert_eq!(out, b"\r  | 123456\n\r  | 7");
+    }
+
+    /// An item and a line of `sally`'s own start in the first column of a terminal too, whatever
+    /// was typed there before: broken for its width, a line that began further right would be
+    /// broken by the terminal. Control: in-test, off a terminal nothing is added.
+    #[test]
+    fn an_item_and_a_line_of_sallys_own_start_in_the_first_column() {
+        let ten = Size {
+            columns: 10,
+            rows: 24,
+        };
+        for (size, item, own) in [
+            (Some(ten), "\r  | 12\n", "\rown: \n  : 1\nb\n"),
+            (None, "  | 12\n", "own: 1\nb\n"),
+        ] {
+            let read = move || ten;
+            let read: Option<SizeOf<'_>> = size.map(|_| &read as SizeOf<'_>);
+            let mut out = Vec::new();
+            Rows::on(&mut out, read).item("12").unwrap();
+            assert_eq!(String::from_utf8(out).unwrap(), item);
+            let mut out = Vec::new();
+            own_lines(&mut out, size, &["own: 1", "b"]).unwrap();
+            assert_eq!(String::from_utf8(out).unwrap(), own);
+        }
+    }
+
     /// A row with its mark is at most one fewer than the terminal's columns, and a text that fills
     /// one exactly has no empty row after it.
     #[test]
@@ -388,7 +478,7 @@ mod tests {
         let mut rows = Rows::on(&mut out, columns.map(|_| size));
         rows.text("o").unwrap();
         rows.item(escaped).unwrap();
-        let out = String::from_utf8(out).unwrap();
+        let out = on_screen(&out);
         out.strip_prefix("  | o\n").unwrap().to_owned()
     }
 
@@ -422,7 +512,7 @@ mod tests {
         let mut out = Vec::new();
         let size = columns.map(|columns| Size { columns, rows: 24 });
         own_lines(&mut out, size, lines).unwrap();
-        String::from_utf8(out).unwrap()
+        on_screen(&out)
     }
 
     /// A line of `sally`'s own begins without a mark, and each later row of it has the second one,
@@ -463,7 +553,7 @@ mod tests {
         let mut screen = Screen::default();
         own(&mut screen, &long).unwrap();
         let rows = format!("{}\n  : x\n", "x".repeat(45));
-        assert_eq!(String::from_utf8(screen.0).unwrap(), rows);
+        assert_eq!(screen.shown(), rows);
         let mut plain = Vec::new();
         own(&mut plain, &long).unwrap();
         assert_eq!(String::from_utf8(plain).unwrap(), format!("{long}\n"));
@@ -475,13 +565,16 @@ mod tests {
     /// next one does not run past the width. Off a terminal nothing is added.
     #[test]
     fn a_line_of_sallys_own_after_one_that_failed_starts_a_row_of_its_own() {
-        for left in 0.."own: \n  : 1234\n".len() {
+        for left in 0.."\rown: \n  : 1234\n".len() {
             let out = FailsOnce::after(left);
             let mut w = &out;
             assert!(own(&mut w, "own: 1234").is_err(), "{left}");
             own(&mut w, "own: 5678").unwrap();
-            let shown = out.shown();
-            assert!(shown.ends_with("\nown: \n  : 5678\n"), "{left}: {shown}");
+            let taken = out.taken();
+            assert!(
+                taken.ends_with("\n\rown: \n  : 5678\n"),
+                "{left}: {taken:?}"
+            );
         }
         let out = FailsOnce::after(3);
         assert!(own_lines(&mut &out, None, &["1234"]).is_err());
@@ -514,7 +607,7 @@ mod tests {
         columns.set(10);
         rows.text("abcdef").unwrap();
         rows.end().unwrap();
-        assert_eq!(out, b"  | 12345678\n  | abcde\n  | f\n");
+        assert_eq!(on_screen(&out), "  | 12345678\n  | abcde\n  | f\n");
     }
 
     /// The size is read again for each row of one piece too: a terminal made narrower while a row
@@ -534,7 +627,7 @@ mod tests {
             fn write(&mut self, b: &[u8]) -> io::Result<usize> {
                 let at = self.written.len().min(self.then.len() - 1);
                 self.columns.set(self.then[at]);
-                self.written.push(String::from_utf8(b.to_vec()).unwrap());
+                self.written.push(on_screen(b));
                 Ok(b.len())
             }
             fn flush(&mut self) -> io::Result<()> {
@@ -591,9 +684,9 @@ mod tests {
     fn what_follows_a_failed_write_starts_a_row_of_its_own() {
         type Step = fn(&mut Rows<'_, '_>) -> io::Result<()>;
         let first: [(&str, Step, usize); 3] = [
-            ("text", |rows| rows.text("1234567890ab"), 26),
-            ("item", |rows| rows.item("1234567890ab"), 27),
-            ("end", |rows| rows.text("ab").and_then(|()| rows.end()), 7),
+            ("text", |rows| rows.text("1234567890ab"), 29),
+            ("item", |rows| rows.item("1234567890ab"), 28),
+            ("end", |rows| rows.text("ab").and_then(|()| rows.end()), 8),
         ];
         let after: [(&str, Step); 2] = [
             ("text", |rows| rows.text("cdefg")),
@@ -609,8 +702,10 @@ mod tests {
                     assert!(step(&mut rows).is_err(), "{what} {left}");
                     then(&mut rows).unwrap();
                     rows.end().unwrap();
-                    let shown = out.shown();
-                    let at = format!("{what}, {next}, {left}: {shown}");
+                    let taken = out.taken();
+                    let shown = on_screen(taken.as_bytes());
+                    let at = format!("{what}, {next}, {left}: {taken:?}");
+                    assert!(taken.ends_with("\n\r  | cdefg\n"), "{at}");
                     assert_eq!(shown.lines().last(), Some("  | cdefg"), "{at}");
                     assert!(shown.ends_with('\n') && !shown.ends_with("\n\n"), "{at}");
                     assert!(shown.lines().all(|l| l.len() <= 9), "{at}");
@@ -629,13 +724,13 @@ mod tests {
     /// The same for items that are written one by one ([`item`]), which know nothing of each other.
     #[test]
     fn an_item_after_one_that_failed_starts_a_row_of_its_own() {
-        for left in 0.."  | 12345\n  : 67\n".len() {
+        for left in 0.."\r  | 12345\n  : 67\n".len() {
             let out = FailsOnce::after(left);
             let mut w = &out;
             assert!(item(&mut w, "1234567").is_err(), "{left}");
             item(&mut w, "cdefg").unwrap();
-            let shown = out.shown();
-            assert_eq!(shown.lines().last(), Some("  | cdefg"), "{left}: {shown}");
+            let taken = out.taken();
+            assert!(taken.ends_with("\n\r  | cdefg\n"), "{left}: {taken:?}");
         }
     }
 }

@@ -51,7 +51,7 @@ fn a_refusal_quotes_on_marked_rows_on_a_terminal_only() {
     for (detail, errors, rows) in cases {
         let mut err = Screen::default();
         refused(detail, &errors, &mut err);
-        assert_eq!(String::from_utf8(err.0).unwrap(), rows);
+        assert_eq!(err.shown(), rows);
         let mut err = Screen::default();
         let shown = Shown {
             dirty: false,
@@ -59,7 +59,7 @@ fn a_refusal_quotes_on_marked_rows_on_a_terminal_only() {
             unwritten: None,
         };
         refused(detail, &errors, &mut OwnLines::after(&shown, &mut err));
-        assert_eq!(String::from_utf8(err.0).unwrap(), format!("\n{rows}"));
+        assert_eq!(err.shown(), format!("\n{rows}"));
     }
     let line = format!("sally: refused: podman: a\n  {long}\n");
     let mut err = Vec::new();
@@ -110,7 +110,7 @@ fn quoted_words_stand_below_their_line_on_a_terminal() {
     print(&mut out);
     let rows = "name of  end\n  | a b\n  | c\n  | d\n  | \n  | e\n  | \\\\\\x1b\n  | f\n  | \\x1b\n  \
                 | \\x1b\n  | g\n  | \\x1b\n  | \\x1b\n";
-    assert_eq!(String::from_utf8(out.0).unwrap(), rows);
+    assert_eq!(out.shown(), rows);
 }
 
 /// The lines of a text that quotes a manifest are written as they are off a terminal, an empty one
@@ -137,7 +137,7 @@ fn a_text_that_quotes_a_manifest_is_the_same_off_a_terminal() {
     let mut out = Screen::default();
     print(&mut out);
     let rows = lines.replace(&long, &format!("{}\n  : x", "x".repeat(45)));
-    assert_eq!(String::from_utf8(out.0).unwrap(), rows);
+    assert_eq!(out.shown(), rows);
 }
 
 /// The value that accepts a launch ends what was shown whole. Cut anywhere, the rest of the review
@@ -155,19 +155,20 @@ fn a_value_ends_only_a_review_that_was_shown_whole() {
     };
     let whole = "abc\ndef\nit\nok 12\n";
     let said = "sally: this could not all be shown; do not accept a launch by it\n";
-    for left in 0..whole.len() {
+    let written = "\rabc\ndef\n\rit\n\rok 12\n".len();
+    for left in 0..written {
         let out = FailsOnce::after(left);
         let (code, err) = print(&mut &out, &Ok(()));
         assert_eq!((code, err.as_str()), (EXIT_FAILED, said), "{left}");
         // The last cut takes the end of the last line alone.
         let shown = out.shown();
-        let last = left == whole.len() - 1;
+        let last = left == written - 1;
         assert_eq!(shown.contains("ok 12"), last, "{left}: {shown}");
         assert!(shown.len() <= left + 1, "{left}: {shown}");
     }
     let mut out = Screen::default();
     assert_eq!(print(&mut out, &Ok(())), (EXIT_OK, String::new()));
-    assert_eq!(String::from_utf8(out.0).unwrap(), whole);
+    assert_eq!(out.shown(), whole);
     let mut out = Vec::new();
     let lost = Err(io::ErrorKind::StorageFull.into());
     assert_eq!(print(&mut out, &lost), (EXIT_FAILED, said.to_owned()));

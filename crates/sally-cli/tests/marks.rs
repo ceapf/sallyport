@@ -6,9 +6,11 @@
 
 mod common;
 
+use std::io::Write;
 use std::process::Stdio;
+use std::sync::mpsc;
 
-use common::terminal::{Home, OnTerminal, QUESTION};
+use common::terminal::{Home, OnTerminal, QUESTION, rows_shown};
 use common::{Fake, result, stderr, stdout};
 use sally_cli::approve::{Size, layout};
 use serde_json::{Value, json};
@@ -76,10 +78,12 @@ fn commands(m: &str) -> [Vec<String>; 2] {
     [agent, command].map(|args| args.map(str::to_owned).to_vec())
 }
 
-/// The marked rows of `screen` after the question, and the others.
-fn rows_after_the_question(screen: &str) -> (Vec<&str>, Vec<&str>) {
+/// The marked rows that a terminal of 40 columns shows of `screen` after the question, and the
+/// others.
+fn rows_after_the_question(screen: &str) -> (Vec<String>, Vec<String>) {
     let (_, after) = screen.split_once(QUESTION).unwrap();
-    after.lines().partition(|l| l.starts_with("  | "))
+    let rows = rows_shown(after, 40).into_iter();
+    rows.partition(|l| l.starts_with("  | "))
 }
 
 /// RT-CLI-01: on a terminal of 40 columns each row of the text has the mark, and what is typed
@@ -105,7 +109,10 @@ fn rt_cli_01_what_a_sandbox_prints_on_a_terminal_is_marked_on_every_row() {
         assert_eq!(rows, ROWS, "{tag}: {screen:?}");
         // What is left is what the terminal echoed.
         let echoed = ["", "yes", "approve"];
-        assert!(others.iter().all(|l| echoed.contains(l)), "{screen:?}");
+        assert!(
+            others.iter().all(|l| echoed.contains(&l.as_str())),
+            "{screen:?}"
+        );
         let sent = f.requests.lock().unwrap().clone();
         assert!(
             sent.iter()
@@ -198,6 +205,112 @@ fn a_command_on_a_narrow_terminal_is_not_started() {
     }
 }
 
+/// What a `sally sandbox run` accepted on a terminal shows of `pieces`, of capital letters, with
+/// `between` done once the first is there: the rows after the question that hold a capital letter.
+/// `columns`: the terminal's, 80 when the run is a job of the shell `script`.
+fn rows_in_pieces(
+    tag: &str,
+    script: Option<&str>,
+    pieces: [&str; 2],
+    between: impl FnOnce(&mut OnTerminal),
+) -> Vec<String> {
+    let h = Home::new(tag);
+    let m = h.write("m.yaml", MANIFEST);
+    let (more, given) = mpsc::channel::<String>();
+    let f = Fake::writing(tag, move |req, w| {
+        let none = json!({"kind": "none", "driven": false});
+        let created = json!({"id": "s-1", "manifest": "t", "container": "sp-w-s-1",
+                             "state": "running", "model": none});
+        let last = match req["method"].as_str().unwrap() {
+            "sessions.create" => created,
+            "sessions.attach" => {
+                for text in &given {
+                    let text = json!({"id": "s-1", "source": "command", "stream": "stdout",
+                                      "text": text});
+                    let _ = w.write_all(note("session.output", &text).as_bytes());
+                }
+                json!({"exit_code": 0})
+            }
+            "sessions.changes" => json!({"changes": [], "complete": true, "total": 0}),
+            _ => json!({"id": "s-1"}),
+        };
+        let _ = w.write_all(result(req, last).as_bytes());
+    });
+    let [_, args] = commands(m.to_str().unwrap());
+    let (mut t, columns) = match script {
+        Some(script) => (OnTerminal::spawn_in_shell(&f, &h, script, &args), 80),
+        None => (OnTerminal::spawn(&f, &h, &args, "", Some(40)), 40),
+    };
+    t.asked();
+    t.answer("yes\n");
+    let [first, second] = pieces;
+    more.send(first.to_owned()).unwrap();
+    t.shows(&format!("  | {}", first.trim_end()));
+    between(&mut t);
+    more.send(second.to_owned()).unwrap();
+    drop(more);
+    let (code, err, screen) = t.end_seen();
+    assert_eq!(code, Some(0), "{tag}: {err}{screen:?}");
+    let (_, after) = screen.split_once(QUESTION).unwrap();
+    let mut rows = rows_shown(after, columns);
+    rows.retain(|r| r.contains(|c: char| c.is_ascii_uppercase()));
+    rows
+}
+
+/// Writes `typed` on the terminal of `t` and waits until it is on the screen as `echoed`.
+fn typed(t: &mut OnTerminal, typed: &str, echoed: &str) {
+    t.answer(typed);
+    t.shows(echoed);
+}
+
+/// RT-CLI-01: whatever moved the cursor of the terminal between two pieces of a sandbox's text, each
+/// row of the second has the mark: the row that was open is drawn again before it. Control: in-test,
+/// first, with nothing between them the rows are the text's, each once.
+#[test]
+fn rt_cli_01_what_comes_between_two_pieces_leaves_no_row_without_the_mark() {
+    let open = "A".repeat(30);
+    let whole = format!("  | {open}BBBBB");
+    let plain = rows_in_pieces("again-0", None, [&open, "BBBBB\nCC"], |_| {});
+    assert_eq!(plain, [whole.as_str(), "  | CC"], "control");
+
+    // Keys on the open row, so many that the terminal goes on in the next row.
+    let keys = rows_in_pieces("again-k", None, [&open, "BBBBB\nCC"], |t| {
+        typed(t, "kkkkkkkk", "Akkkkkkkk");
+    });
+    // A key where no row is open.
+    let between = rows_in_pieces("again-b", None, ["AA\n", "BB\nCC"], |t| {
+        typed(t, "k", "AA\r\nk");
+    });
+    let enter = rows_in_pieces("again-e", None, [&open, "BBBBB\nCC"], |t| {
+        typed(t, "kk\n", "kk\r\n");
+    });
+    let other = rows_in_pieces("again-o", None, [&open, "BBBBB\nCC"], |t| {
+        t.terminal().write_all(b"\nother\n").unwrap();
+        t.shows("other\r\n");
+    });
+    let script = "set -m; \"$@\"; echo stopped; read -r x; fg >/dev/null";
+    let stopped = rows_in_pieces("again-z", Some(script), [&open, "BBBBB\nCC"], |t| {
+        typed(t, "\x1a", "stopped");
+        t.answer("\n");
+    });
+    let cases = [
+        ("keys", keys, whole.as_str()),
+        ("a key between rows", between, "  | BB"),
+        ("Enter", enter, &whole),
+        ("another program", other, &whole),
+        ("stopped and gone on with", stopped, &whole),
+    ];
+    // All of them are looked at, so that one failure does not hide another.
+    let wrong: Vec<_> = cases
+        .iter()
+        .filter(|(_, rows, row)| {
+            !rows.iter().all(|r| r.starts_with("  | "))
+                || !rows.ends_with(&[(*row).to_owned(), "  | CC".to_owned()])
+        })
+        .collect();
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// What a third party would like to be read as `sally`'s own.
 const FORGED: &str = "sally: the harness reported that it is done";
 
@@ -264,17 +377,6 @@ fn refusing(tag: &str) -> Fake {
     })
 }
 
-/// The rows of a terminal of 40 columns that shows `screen`.
-fn rows_of_forty(screen: &str) -> Vec<String> {
-    let lines = screen.lines().map(|l| l.chars().collect::<Vec<char>>());
-    lines
-        .flat_map(|l| {
-            let rows: Vec<String> = l.chunks(40).map(|row| row.iter().collect()).collect();
-            rows
-        })
-        .collect()
-}
-
 /// RT-CLI-01: what `sallyd` quotes in a refusal, the path of a staged change, what a tool gave a
 /// driven session or its script says, and a model's name, its chat template and the template's key
 /// can be a third party's words, and none of them stands at the start of a row as a line of
@@ -302,7 +404,7 @@ fn rt_cli_01_a_third_partys_words_in_sallys_lines_are_marked_on_a_terminal() {
         }
         let (code, _, screen) = t.end_seen();
         assert_eq!(code, Some(status), "{tag}: {screen:?}");
-        let rows = rows_of_forty(&screen);
+        let rows = rows_shown(&screen, 40);
         let bare = rows.iter().find(|r| r.starts_with("sally: the harness"));
         assert_eq!(bare, None, "{tag}: {rows:?}");
         // They are there, whole, on marked rows.
@@ -333,7 +435,7 @@ fn a_waiting_prompt_is_laid_out_for_the_terminal_it_is_printed_on() {
                         "note": pushed(before, FORGED)});
     let laid_out = |size| layout(&serde_json::from_value(prompt.clone()).unwrap(), size).shown;
     let forged = |text: &str| {
-        let rows = rows_of_forty(text);
+        let rows = rows_shown(text, 40);
         rows.iter().filter(|r| r.starts_with("sally: ")).count()
     };
     assert_eq!(forged(&laid_out(None)), 2, "control");

@@ -10,7 +10,7 @@ use super::*;
 use crate::approve::{GUTTER, Size};
 use crate::consent::QUESTION;
 use crate::marked::Sink;
-use crate::testkit::{Fake, daemon, noting, rejoined};
+use crate::testkit::{Fake, daemon, noting, on_screen, rejoined};
 
 type Reply = (Vec<Value>, Result<Value, Value>);
 
@@ -186,7 +186,11 @@ fn ran_on(mut fake: Fake, model: &str, typed: &str, on: &On) -> Ran {
     let utf8 = |b| String::from_utf8(b).unwrap();
     Ran {
         code,
-        out: utf8(out.taken),
+        // As a terminal shows it, where it is one.
+        out: match on.columns {
+            Some(_) => on_screen(&out.taken),
+            None => utf8(out.taken),
+        },
         err: utf8(err),
         tty: utf8(tty),
         requests: fake.requests(),

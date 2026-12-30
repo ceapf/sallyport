@@ -12,9 +12,33 @@ use crate::approve::Size;
 use crate::commands::Out;
 use crate::marked::Sink;
 
+/// What a terminal that is wide enough shows of `written`: a carriage return goes back to the first
+/// column, and what comes next stands over what was there.
+pub(crate) fn on_screen(written: &[u8]) -> String {
+    let written = std::str::from_utf8(written).unwrap();
+    let mut shown = String::new();
+    for line in written.split_inclusive('\n') {
+        let mut row: Vec<char> = Vec::new();
+        for part in line.trim_end_matches('\n').split('\r') {
+            let part: Vec<char> = part.chars().collect();
+            let over = row.len().min(part.len());
+            row.splice(..over, part);
+        }
+        shown.extend(row);
+        shown.push_str(if line.ends_with('\n') { "\n" } else { "" });
+    }
+    shown
+}
+
 /// Text kept in memory, taken for a terminal of 50 columns.
 #[derive(Default)]
-pub(crate) struct Screen(pub(crate) Vec<u8>);
+pub(crate) struct Screen(Vec<u8>);
+
+impl Screen {
+    pub(crate) fn shown(&self) -> String {
+        on_screen(&self.0)
+    }
+}
 
 impl io::Write for Screen {
     fn write(&mut self, b: &[u8]) -> io::Result<usize> {
@@ -58,7 +82,7 @@ pub(crate) fn same_on_terminals(print: impl Fn(&mut Out<'_>)) -> ([String; 2], [
         out: &mut out,
         err: &mut err,
     });
-    let rows = both(out.0, err.0);
+    let rows = [out.shown(), err.shown()];
     assert!(rows.iter().flat_map(|t| t.lines()).all(|r| r.len() < 50));
     assert_eq!(rows.each_ref().map(|t| rejoined(t)), whole);
     (whole, rows)
@@ -155,6 +179,12 @@ impl FailsOnce {
 
     /// What it shows; it has failed.
     pub(crate) fn shown(&self) -> String {
+        on_screen(self.taken().as_bytes())
+    }
+
+    /// What it took, byte for byte: a row that is drawn over a part of another one shows as if it
+    /// had one of its own. It has failed.
+    pub(crate) fn taken(&self) -> String {
         assert_eq!(self.left.get(), None, "it has not failed");
         self.taken.take()
     }

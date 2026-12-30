@@ -686,7 +686,7 @@ fn tail_draws_each_entry_on_marked_rows_on_a_terminal() {
         err: &mut err,
     };
     assert_eq!(audit_tail(&s.audit(), 2, &mut o), EXIT_OK);
-    let shown = String::from_utf8(out.0).unwrap();
+    let shown = out.shown();
     assert!(shown.lines().all(|l| l.len() < 50), "{shown}");
     let entries = shown.replace("\n  : ", "").replace("  | ", "");
     assert_eq!(entries, whole);

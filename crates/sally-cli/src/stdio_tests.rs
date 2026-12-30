@@ -79,7 +79,7 @@ fn a_quoted_item_does_not_go_on_with_what_was_cut() {
     ];
     for first in firsts {
         for (next, rows) in nexts {
-            let screen = FailsOnce::twice_after("  | 12".len());
+            let screen = FailsOnce::twice_after("\r  | 12".len());
             let mut two = Both::of(&screen, &screen);
             let mut o = Out {
                 out: &mut two.out,
