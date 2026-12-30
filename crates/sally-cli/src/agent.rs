@@ -144,10 +144,7 @@ fn check_widths(ask: &mut Ask<'_, '_, '_>, asks: bool, o: &mut Out<'_>) -> Resul
     if let Some(terminal) = ask.terminal.as_mut().filter(|_| asks) {
         check_width((terminal.size)(), o.err)?;
     }
-    for size in [ask.sizes.out, ask.sizes.err].into_iter().flatten() {
-        check_width(size(), o.err)?;
-    }
-    Ok(())
+    ask.sizes.check(o.err)
 }
 
 /// The lines of a run's block that its manifest does not give.

@@ -17,9 +17,11 @@
 //! Nothing here asks for a decision: approvals are answered in another terminal (`sally
 //! approve`). Anything prompt-like in the run terminal is the command's output. On a terminal each
 //! row of it is printed with a mark that no line of `sally`'s has; an Enter typed there can leave
-//! the next text without it, and off a terminal nothing is marked ([`crate::streams`]). The exit
-//! status and `sally audit tail` are what to trust. `sally` prints nothing of its own between the
-//! attach and its reply; its own lines go to stderr, prefixed `sally: `.
+//! the next text without it, and off a terminal nothing is marked ([`crate::streams`]). Standard
+//! output or standard error on a terminal that tells a width under 40 columns is refused before the
+//! manifest is read ([`crate::streams::Sizes::check`]). The exit status and `sally audit tail` are what to trust.
+//! `sally` prints nothing of its own between the attach and its reply; its own lines go to stderr,
+//! prefixed `sally: `.
 //!
 //! A reader that stops reading (output piped into a paused pager) gets the command killed once the
 //! output has backed up to `sallyd`: it drops a connection whose write blocks for 10 s.

@@ -602,6 +602,12 @@ fn run_remote(cmd: Remote, paths: &Paths) -> u8 {
         }
         Remote::Session(_) | Remote::Sandbox(_) | Remote::Approvals | Remote::Models(_) => None,
     };
+    // The command's output is drawn on marked rows. `sally session start` draws none.
+    if let Remote::Sandbox(SandboxCmd::Run { .. }) = &cmd
+        && let Err(code) = sizes().check(&mut stderr)
+    {
+        return code;
+    }
     // A launch's gate runs before the daemon is contacted: what it sends is the text it checked.
     let launch = match &cmd {
         Remote::Session(SessionCmd::Start {
