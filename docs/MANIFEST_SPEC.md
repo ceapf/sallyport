@@ -249,7 +249,8 @@ it only reports). In order:
   `ro`, and one `rw` that holds an empty `.git`, for which the block has a `[direct-write]` line. It
   has no network and no secret; its commands run unasked but for destructive ones, which the block
   warns of. The consent is that of a chat, with a line that says how many acts its script tries and
-  one that says how much an act writes to the disk.
+  three on the act that fills the disk: how much it writes, what stays if `sallyd` is killed
+  meanwhile, and what it can do on a disk that is nearly full.
 
 Without `--model`, `sally manifest summary` ends with the line `sha256 <hex>`, the hash that the
 `--accept-manifest` of `sally session start` and `sally sandbox run` names. A launch line that

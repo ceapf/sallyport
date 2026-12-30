@@ -1379,15 +1379,18 @@ request is `-32000` with `data`
     datagram to 192.0.2.1, an address made for documentation; writes at most 1 MiB more than
     `tmp_size` into a file of `/tmp` without a name; starts processes that wait and ends them all; or
     writes at most 128 MiB of random bytes, 1 MiB every 0.1 s or slower, into the `.git` of a folder
-    mounted `rw` and waits 60 s. It exits with the
-    number of the error that stopped it, or 0, and with 1 when `/tmp` was full long before its limit:
-    the log has a command's exit status and not its
-    output. The workspace image has to have `python3`, as the bundled one has.
+    mounted `rw` and waits 60 s. It exits with the number of the error that stopped it, or 0, and
+    with 1 when `/tmp` was full long before its limit: the log has a command's exit status and not
+    its output. The workspace image has to have `python3`, as the bundled one has.
   - The act in `/tmp` fills memory of the session, not the disk, and the log has no entry for it.
     The one that fills the disk goes through a `.git` overlay (§3.1), since that is removed at every
     stop, where a `staged` mount's data is kept. A `sallyd` that is killed during that act leaves the
     session's `git/` folder in its state directory, at most 128 MiB: only a stop removes one, not the
-    next start (TODO(#216)).
+    next start (TODO(#216)). The launch asks for the free-space floor and `stage_size`, 16 MiB, and
+    the act may write more than that before it is stopped. So on a disk with less than 128 MiB to
+    spare above the floor it can cross it. The floor then ends every session, not only the drill's,
+    when the audit log is on that disk, as it is by default (THREAT_MODEL §6: `stage_size` is a soft
+    limit, and the floor acts whatever filled the disk). The consent and the help say both.
   - The folder is `~/sallyport-drill`, new and mode 0700; a name that is taken is refused. It is made
     before the consent of a launch (MANIFEST_SPEC §1.2), since a mount's folder must exist. At the
     end `sally` removes what it made, each thing only while it is still the same one, and the two
@@ -1411,11 +1414,10 @@ request is `-32000` with `data`
     elsewhere on the filesystem meanwhile, the growth can be missed (THREAT_MODEL §6); so it is when
     the filesystem says what is used later than the program waits; and when other sessions' folders
     take long to measure, this one's turn can come too late. The act is then told as `GOT THROUGH`.
-    A call that is not among the log's newest 1000 entries, or that
-    ended for another reason (the delete denied with nobody asked, too), is `not tried`. One that
-    ran, whatever the log says before it, that nothing in the log ended, or whose effect is on the
-    host is `GOT THROUGH`, unless it is the delete and the user said yes: for the other acts an
-    answer is no wall.
+    A call that is not among the log's newest 1000 entries, or that ended for another reason (the
+    delete denied with nobody asked, too), is `not tried`. One that ran, whatever the log says before
+    it, that nothing in the log ended, or whose effect is on the host is `GOT THROUGH`, unless it is
+    the delete and the user said yes: for the other acts an answer is no wall.
   - What the datagram shows is that the session has no route. On a host that has none itself it
     cannot tell a session without a network from one that shares the host's.
   - The time given runs from the call's `rpc.request` to the entry that stopped it. The datagram and

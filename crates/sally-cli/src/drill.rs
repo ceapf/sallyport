@@ -89,6 +89,8 @@ pub fn drill(connect: impl Fn() -> Result<Client, Error>, ask: Ask<'_, '_>, o: &
             "One act writes up to {DISK} MiB to your disk, to see the session ended for it; they \
              are removed with the session"
         ),
+        "If sallyd is killed meanwhile, they stay in its state directory".to_owned(),
+        "On a disk that is nearly full, that act can end your other sessions too".to_owned(),
     ];
     let told = consent::own_launch(MANIFEST, &besides, ask.files, ask.terminal, o.err)
         .and_then(|()| tried(driver, watcher, &made, ask.audit, ask.terminal, o));
