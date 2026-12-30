@@ -13,7 +13,7 @@ use `~`; `<id>`, `<digest>` and `<hash>` stand for values your run prints.
 From the repository root:
 
 ```sh
-cargo build -p sallyd -p sally-cli
+cargo build -p sallyd -p sally-cli -p sally-keys
 export PATH="$PWD/target/debug:$PATH"
 sally doctor
 ```

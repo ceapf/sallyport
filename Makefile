@@ -2,7 +2,7 @@
 CARGO ?= cargo --locked
 MUSL  := x86_64-unknown-linux-musl
 
-.PHONY: lint fmt clippy fuzz-check deny forbid-unsafe test test-scripts test-harness nextest nextest-rest coverage mutants mutants-wide-core mutants-wide-sallyd mutants-wide-shim mutants-wide-cli mutants-paths zizmor shim shim-check images images-install fuzz fuzz-part fuzz-both redteam redteam-lists redteam-part redteam-both engine-rows engine-rows-lint loaded-repeat redteam-gpu e2e-gpu doctor
+.PHONY: lint fmt clippy fuzz-check deny forbid-unsafe test test-scripts test-harness nextest nextest-rest coverage mutants mutants-wide-core mutants-wide-sallyd mutants-wide-shim mutants-wide-cli mutants-wide-keys mutants-paths zizmor shim shim-check images images-install fuzz fuzz-part fuzz-both redteam redteam-lists redteam-part redteam-both engine-rows engine-rows-lint loaded-repeat redteam-gpu e2e-gpu doctor
 
 lint: fmt clippy engine-rows-lint fuzz-check forbid-unsafe deny mutants-paths
 
@@ -134,7 +134,8 @@ coverage:
 MUTANTS_FILES := crates/sally-core/src/manifest/validate/*.rs crates/sally-core/src/manifest/paths.rs \
                  crates/sally-core/src/manifest/links.rs crates/sally-core/src/manifest/location.rs \
                  crates/sally-core/src/manifest/host.rs crates/sally-core/src/config.rs \
-                 crates/sally-core/src/manifest/mountinfo.rs crates/sally-core/src/trusted.rs
+                 crates/sally-core/src/manifest/mountinfo.rs crates/sally-core/src/trusted.rs \
+                 crates/sally-core/src/trusted/change.rs
 # The package of each list: the one name its run, its reach check and `mutants-paths` use.
 MUTANTS_PACKAGE := sally-core
 # $(1) package, $(2) files: cargo-mutants reaches every file of the list (scripts/mutants-reach.sh).
@@ -243,15 +244,20 @@ MUTANTS_WIDE_SALLYD := $(addprefix crates/sallyd/src/sandbox/,argv.rs audit_log.
                        mod.rs dac.rs ops.rs fetch.rs fetch_url.rs fetch_client.rs pipe.rs)
 MUTANTS_WIDE_SHIM := $(addprefix crates/sally-shim/src/,args.rs end.rs entry.rs output.rs relay.rs)
 # The CLI's mutation scope: the clean-check, the frame client, the commands' output
-# the approve loop, and the local commands (secrets, manifest/audit, doctor's decisions); its clap
-# definitions and main.rs are out. Its tests start no container (a fake daemon on a Unix socket).
+# the approve loop, and the local commands (secrets, manifest/audit, doctor's decisions, the keys
+# for recordings); its clap definitions and main.rs are out. Its tests start no container (a fake daemon on a Unix socket).
 MUTANTS_WIDE_CLI := $(addprefix crates/sally-cli/src/,clean.rs client.rs commands.rs approve.rs \
                     secrets.rs local.rs doctor.rs usage.rs drive.rs run.rs consent.rs models.rs chat.rs marked.rs \
-                    streams.rs pick.rs agent.rs drill.rs drill/acts.rs drill/folder.rs drill/judge.rs)
+                    streams.rs pick.rs agent.rs drill.rs drill/acts.rs drill/folder.rs drill/judge.rs \
+                    recording.rs recording/keys.rs recording/program.rs)
+# The program that makes and opens the keys for recordings; its main.rs is out. tests/setup.rs, which
+# also runs it behind `sally`, is left out: what it adds is the two together.
+MUTANTS_WIDE_KEYS := $(addprefix crates/sally-keys/src/,keys.rs lib.rs wire.rs)
 MUTANTS_WIDE_PACKAGE_CORE := sally-core
 MUTANTS_WIDE_PACKAGE_SALLYD := sallyd
 MUTANTS_WIDE_PACKAGE_SHIM := sally-shim
 MUTANTS_WIDE_PACKAGE_CLI := sally-cli
+MUTANTS_WIDE_PACKAGE_KEYS := sally-keys
 MUTANTS_WIDE_TESTS_CORE :=
 # Four tests of sallyd's library are left out on purpose, by name in the mutation profile
 # (.config/nextest.toml): RT-NET-15's with 1024 connections, too slow on a CI runner for its slow
@@ -263,7 +269,8 @@ MUTANTS_WIDE_TESTS_SALLYD := --lib --test=argv --test=scan
 # per mutant.
 MUTANTS_WIDE_TESTS_SHIM := --lib --test=relay --test=relay_bin --test=relay_write_errors \
                            --test=relay_nothread --test=relay_panic
-MUTANTS_WIDE_TESTS_CLI := --lib --test=cli --test=secrets_argv --test=harden
+MUTANTS_WIDE_TESTS_CLI := --lib --test=cli --test=secrets_argv --test=harden --test=recording
+MUTANTS_WIDE_TESTS_KEYS := --lib --test=program
 MUTANTS_SHARD ?=
 MUTANTS_OUT ?=
 # $(1) package, $(2) files, $(3) cargo test args
@@ -284,6 +291,9 @@ mutants-wide-shim:
 mutants-wide-cli:
 	$(call mutants_reach,$(MUTANTS_WIDE_PACKAGE_CLI),$(MUTANTS_WIDE_CLI))
 	$(call mutants_wide,$(MUTANTS_WIDE_PACKAGE_CLI),$(MUTANTS_WIDE_CLI),$(MUTANTS_WIDE_TESTS_CLI))
+mutants-wide-keys:
+	$(call mutants_reach,$(MUTANTS_WIDE_PACKAGE_KEYS),$(MUTANTS_WIDE_KEYS))
+	$(call mutants_wide,$(MUTANTS_WIDE_PACKAGE_KEYS),$(MUTANTS_WIDE_KEYS),$(MUTANTS_WIDE_TESTS_KEYS))
 
 # Every entry of every mutation list names Rust source that exists, in the package the list's run
 # mutates; a glob matches at least one file; no list is empty (scripts/mutants-paths.sh). Entries
@@ -297,6 +307,7 @@ mutants-paths:
 	$(call mutants_paths,MUTANTS_WIDE_SALLYD,$(MUTANTS_WIDE_PACKAGE_SALLYD),$(MUTANTS_WIDE_SALLYD)) \
 	$(call mutants_paths,MUTANTS_WIDE_SHIM,$(MUTANTS_WIDE_PACKAGE_SHIM),$(MUTANTS_WIDE_SHIM)) \
 	$(call mutants_paths,MUTANTS_WIDE_CLI,$(MUTANTS_WIDE_PACKAGE_CLI),$(MUTANTS_WIDE_CLI)) \
+	$(call mutants_paths,MUTANTS_WIDE_KEYS,$(MUTANTS_WIDE_PACKAGE_KEYS),$(MUTANTS_WIDE_KEYS)) \
 	exit $$fail
 
 # GitHub Actions static analysis.

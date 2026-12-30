@@ -159,6 +159,10 @@ fn each_refusal_names_its_check() {
             "/h/x: folder is owned by another user",
         ),
         (
+            Refusal::Busy,
+            "another command is changing it or a file beside it",
+        ),
+        (
             Refusal::Io(Some(d), Errno::ACCESS),
             "/h/x: Permission denied (os error 13)",
         ),
@@ -184,10 +188,10 @@ fn a_relative_path_is_refused_by_the_reader() {
 
 /// A private folder under the target folder (its own modes set, whatever the umask), removed on
 /// drop, a failing test included.
-struct Scratch(PathBuf);
+pub(super) struct Scratch(pub(super) PathBuf);
 
 impl Scratch {
-    fn new(tag: &str) -> Self {
+    pub(super) fn new(tag: &str) -> Self {
         let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/trusted-unit");
         std::fs::create_dir_all(&base).unwrap();
         let base = std::fs::canonicalize(&base).unwrap();
@@ -199,14 +203,14 @@ impl Scratch {
         Self(d)
     }
 
-    fn dir(&self, rel: impl AsRef<Path>, mode: u32) -> PathBuf {
+    pub(super) fn dir(&self, rel: impl AsRef<Path>, mode: u32) -> PathBuf {
         let d = self.0.join(rel);
         std::fs::create_dir(&d).unwrap();
         std::fs::set_permissions(&d, std::fs::Permissions::from_mode(mode)).unwrap();
         d
     }
 
-    fn file(&self, path: &Path, text: &str) {
+    pub(super) fn file(&self, path: &Path, text: &str) {
         std::fs::write(path, text).unwrap();
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
     }

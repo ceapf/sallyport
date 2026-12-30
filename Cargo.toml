@@ -31,6 +31,12 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.rustls-webpki]
 opt-level = 3
+# A passphrase is made slow to try on purpose, a second when optimised: these two are, for the
+# tests that do the whole work.
+[profile.dev.package.scrypt]
+opt-level = 3
+[profile.dev.package.salsa20]
+opt-level = 3
 
 # Mutation runs only (.cargo/mutants.toml `profile`): the test profile without debug info. Each
 # mutant rebuilds the crate, and debug info is most of what the nightly runner's disk and link

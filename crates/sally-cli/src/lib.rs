@@ -45,6 +45,7 @@ pub mod local;
 pub mod marked;
 pub mod models;
 mod pick;
+pub mod recording;
 pub mod run;
 pub mod secrets;
 pub mod streams;

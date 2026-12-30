@@ -80,14 +80,15 @@ Orchestration that only container tests can prove (`sandbox/launch.rs`, `launch/
 `harness_observer.rs`, `commands.rs`, `inside.rs`, `tools/exec.rs`) stays with the `rt_` tests. Per mutant only
 container-free tests run: unit tests, all of sally-core's `tests/`, `sallyd` `argv` + `scan`,
 `sally-shim` `relay` + `relay_bin` + `relay_write_errors` + `relay_nothread` + `relay_panic`
-(`relay_stall`, which waits out the binary's real bounds, runs in `make test` and CI only).
+(`relay_stall`, which waits out the binary's real bounds, runs in `make test` and CI only),
+`sally-keys` `program`.
 RT-NET-15's four tests with 1024 connections are too slow for a run per mutant, so
 `.config/nextest.toml` leaves them out by name; `make test`, `make redteam` and CI run them, and a
 mutant that only they would catch is reported as missed. A new file that fits the rule joins its list in the same PR. Nightly, two jobs:
 - `make mutants` (deny paths): sally-core `manifest/validate/*.rs`, `manifest/paths.rs`,
   `manifest/links.rs`, `manifest/location.rs`, `manifest/host.rs`, `manifest/mountinfo.rs`,
-  `config.rs`, `trusted.rs`.
-- `make mutants-wide-{core,sallyd,shim,cli}` (sharded): sally-core `manifest/{image,hostenv,parse,
+  `config.rs`, `trusted.rs`, `trusted/change.rs`.
+- `make mutants-wide-{core,sallyd,shim,cli,keys}` (sharded): sally-core `manifest/{image,hostenv,parse,
   summary,types,units,diag}.rs`, `secrets/{store,secret,names}.rs`,
   `audit/{entry,redact,spelling,verify,writer,declared,layout,tail,fit,late,unaudited}.rs`, `fsutil.rs`, `fd.rs`,
   `text.rs`, `paths.rs`, `image_contract.rs`, `model/{mod,detect,fit,hash}.rs`, `model/gguf/{mod,error,read,types,meta,tensors,keys}.rs`,
@@ -115,7 +116,8 @@ mutant that only they would catch is reported as missed. A new file that fits th
   `args.rs`, `end.rs`, `entry.rs`, `output.rs`, `relay.rs`; sally-cli `clean.rs`, `client.rs`, `commands.rs`, `approve.rs`,
   `secrets.rs`, `local.rs`, `doctor.rs`, `usage.rs`, `drive.rs`, `run.rs`, `consent.rs`, `models.rs`,
   `chat.rs`, `marked.rs`, `streams.rs`, `pick.rs`, `agent.rs`, `drill.rs`,
-  `drill/{acts,folder,judge}.rs` (clap definitions and `main.rs` are out).
+  `drill/{acts,folder,judge}.rs`, `recording.rs`, `recording/{keys,program}.rs` (clap definitions
+  and `main.rs` are out); sally-keys `keys.rs`, `lib.rs`, `wire.rs`.
 
 A local mutation run (through the `make mutants*` targets, never bare `cargo mutants`) holds
 the per-user `disk-free` lock (shared); the disk-floor writer tests take it exclusively, so

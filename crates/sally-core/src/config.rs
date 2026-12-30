@@ -19,6 +19,13 @@ pub const MAX_CONFIG_BYTES: usize = 64 * 1024;
 pub const RUNTIME_PATH_FIELD: &str = "sandbox.runtime_path";
 /// The field an error about the configured podman binary names.
 pub const PODMAN_PATH_FIELD: &str = "sandbox.podman_path";
+/// The field an error about the recording key names.
+pub const RECORDING_KEY_FIELD: &str = "recording.public_key";
+
+/// How the text of a recording key begins: the one kind of key that `sally-keys` makes.
+const RECORDING_KEY_PREFIX: &str = "age1pq1";
+/// The longest text of a recording key. One is about 1960 bytes.
+pub const MAX_RECORDING_KEY_BYTES: usize = 4096;
 
 /// Mode bits that let someone other than the owner change a file or directory.
 const GROUP_OTHER_WRITE: u32 = 0o022;
@@ -31,6 +38,18 @@ const ANY_EXEC: u32 = 0o111;
 pub struct Config {
     /// Sandbox driver settings.
     pub sandbox: SandboxConfig,
+    /// The key for recordings of a session's conversation.
+    pub recording: RecordingConfig,
+}
+
+/// `[recording]`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RecordingConfig {
+    /// The public half of the owner's key pair, as `sally recording setup` writes it
+    /// ([`with_recording_key`]). Only its form is checked here; `sally-keys`, the one program that
+    /// uses it, reads it as a key. `None`: no key was made.
+    pub public_key: Option<String>,
 }
 
 /// `[sandbox]`.
@@ -94,7 +113,7 @@ pub enum ConfigError {
 ///
 /// # Errors
 /// [`ConfigError`] for oversize input, TOML errors, unknown keys, `runtime = "runsc"` (not
-/// supported in v1), or a relative runtime path.
+/// supported in v1), a relative runtime path, or a recording key that has not the form of one.
 pub fn parse_config(text: &str) -> Result<Config, ConfigError> {
     if text.len() > MAX_CONFIG_BYTES {
         return Err(ConfigError::TooLarge);
@@ -117,7 +136,51 @@ pub fn parse_config(text: &str) -> Result<Config, ConfigError> {
             });
         }
     }
+    let key = config.recording.public_key.as_deref();
+    if key.is_some_and(|k| !is_recording_key(k)) {
+        return Err(ConfigError::Invalid {
+            field: RECORDING_KEY_FIELD,
+            msg: "is not a recording key",
+        });
+    }
     Ok(config)
+}
+
+/// The text of `config.toml` with the recording key `key`, given its `text` now: the text as it
+/// is, comments and all, and a `[recording]` table after it. A key that is set is never replaced.
+///
+/// # Errors
+/// [`ConfigError`]: `text` does not parse or has a key, or the new text does not parse (a
+/// `[recording]` table without a key is there, `key` has not the form of one, or it is too large).
+pub fn with_recording_key(text: &str, key: &str) -> Result<String, ConfigError> {
+    if parse_config(text)?.recording.public_key.is_some() {
+        return Err(ConfigError::Invalid {
+            field: RECORDING_KEY_FIELD,
+            msg: "is set already",
+        });
+    }
+    let line_end = if text.is_empty() || text.ends_with('\n') {
+        ""
+    } else {
+        "\n"
+    };
+    let gap = if text.is_empty() { "" } else { "\n" };
+    let new = format!("{text}{line_end}{gap}[recording]\npublic_key = \"{key}\"\n");
+    parse_config(&new)?;
+    Ok(new)
+}
+
+/// Whether `key` has the form of a public key that `sally recording setup` makes: its prefix, then
+/// lowercase letters and digits only, at most [`MAX_RECORDING_KEY_BYTES`] in all.
+#[must_use]
+pub fn is_recording_key(key: &str) -> bool {
+    key.len() <= MAX_RECORDING_KEY_BYTES
+        && key.strip_prefix(RECORDING_KEY_PREFIX).is_some_and(|rest| {
+            !rest.is_empty()
+                && rest
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        })
 }
 
 /// Why `config.toml` could not be read: the file and what is wrong.

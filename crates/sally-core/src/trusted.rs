@@ -34,6 +34,10 @@ use rustix::fd::OwnedFd;
 use rustix::fs::{FileType, Mode, OFlags, ResolveFlags, Stat};
 use rustix::io::Errno;
 
+mod change;
+
+pub use change::{ChangeError, change_trusted};
+
 /// Mode bits that let someone other than the owner change a file or folder.
 const GROUP_OTHER_WRITE: u32 = 0o022;
 
@@ -69,6 +73,8 @@ pub enum Refusal {
     FolderWritable(PathBuf),
     /// A folder on the way is owned by neither root nor the current user.
     FolderOwner(PathBuf),
+    /// Another command is changing a file in its folder ([`change_trusted`]).
+    Busy,
     /// An I/O error, on the folder named or else the file.
     Io(Option<PathBuf>, Errno),
 }
@@ -92,6 +98,7 @@ impl fmt::Display for Refusal {
                 write!(f, "{}: folder is writable by group or others", d.display())
             }
             Self::FolderOwner(d) => write!(f, "{}: folder is owned by another user", d.display()),
+            Self::Busy => f.write_str("another command is changing it or a file beside it"),
             Self::Io(Some(d), e) => write!(f, "{}: {e}", d.display()),
             Self::Io(None, e) => write!(f, "{e}"),
         }
@@ -137,7 +144,13 @@ fn read(path: &Path, max: u64) -> Result<Option<Vec<u8>>, Refusal> {
         };
         dir = checked_folder(next, &at, euid)?;
     }
-    let fd = match open_file(&dir, name) {
+    read_at(&dir, name, euid, max)
+}
+
+/// The file `name` beneath the checked folder `dir`, once it passes [`file_ok`]; `None` when there
+/// is none.
+fn read_at(dir: &OwnedFd, name: &OsStr, euid: u32, max: u64) -> Result<Option<Vec<u8>>, Refusal> {
+    let fd = match open_file(dir, name) {
         Ok(fd) => fd,
         Err(Errno::NOENT) => return Ok(None),
         Err(Errno::LOOP) => return Err(Refusal::Link),
