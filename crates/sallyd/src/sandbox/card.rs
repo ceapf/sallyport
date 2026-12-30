@@ -39,7 +39,7 @@ use std::ffi::CStr;
 use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
 
-use rustix::fd::{AsFd as _, OwnedFd};
+use rustix::fd::{AsFd, OwnedFd};
 use rustix::fs::{FileType, Mode, OFlags, RawDir, ResolveFlags, Stat};
 use rustix::io::Errno;
 use sally_core::manifest::{mount_id_of, mounted_fs_type};
@@ -215,10 +215,102 @@ fn driver(
     Ok((name, files))
 }
 
+impl Card {
+    /// Looks at the device again on the host, after `podman create`: it is still the one that was
+    /// checked. Blocking.
+    ///
+    /// # Errors
+    /// [`CardError::Unsupported`] if it is another one, or cannot be looked at.
+    pub fn recheck_host(&self) -> Result<(), CardError> {
+        self.device_at(Path::new(DEVICE))
+    }
+
+    /// [`recheck_host`](Self::recheck_host) at `path`.
+    fn device_at(&self, path: &Path) -> Result<(), CardError> {
+        self.same_device(pin_device(path)?, &path.display().to_string())
+    }
+
+    /// `found`, which `at` names, is the device that was checked.
+    fn same_device(&self, found: DevicePin, at: &str) -> Result<(), CardError> {
+        if found == self.device {
+            Ok(())
+        } else {
+            let why = format!("{at}: not the device that was checked");
+            Err(CardError::Unsupported(why))
+        }
+    }
+
+    /// Compares the device and the five files with what the container has at their paths, after
+    /// `podman init` and before anything runs in it: each is the object that was checked, and each
+    /// file is hashed again. `proc_dir` is the held `/proc/<pid>` of the container's init. Blocking,
+    /// for as long as [`find_card`].
+    ///
+    /// # Errors
+    /// [`CardError::Unsupported`] for the device, [`CardError::Driver`] for the first file that is
+    /// another one, has other content, or cannot be read; [`CardError::Unsupported`] too if the
+    /// container's root cannot be opened.
+    pub fn check_in_container(&self, proc_dir: impl AsFd) -> Result<(), CardError> {
+        self.check_at(proc_dir, Path::new(DEVICE))
+    }
+
+    /// [`check_in_container`](Self::check_in_container) with the device at `device`.
+    fn check_at(&self, proc_dir: impl AsFd, device: &Path) -> Result<(), CardError> {
+        let root = sally_core::fd::openat(proc_dir, "root", FOLDER, Mode::empty())
+            .map_err(|e| CardError::Unsupported(format!("the container's root: {e}")))?;
+        let at = inside(device);
+        self.same_device(pin(in_root(&root, device, ENTRY), &at)?, &at)?;
+        self.files_in(&root)
+    }
+
+    /// The five files at their paths in `root`.
+    fn files_in(&self, root: &OwnedFd) -> Result<(), CardError> {
+        self.files.iter().try_for_each(|file| file.same_in(root))
+    }
+}
+
+impl DriverFile {
+    /// What is at its path in `root` is this file, with the content that was checked.
+    fn same_in(&self, root: &OwnedFd) -> Result<(), CardError> {
+        let refused = |why: &str| CardError::Driver(format!("{}: {why}", inside(&self.path)));
+        // As in `take`: what is there is judged below, and the open must not wait for it.
+        let fd =
+            in_root(root, &self.path, OFlags::NONBLOCK).map_err(|e| refused(&e.to_string()))?;
+        let st = rustix::fs::fstat(&fd).map_err(|e| refused(&e.to_string()))?;
+        if (st.st_dev, st.st_ino) != (self.dev, self.ino) {
+            return Err(refused("not the file that was checked"));
+        }
+        let size = file_size(&st).map_err(|e| refused(&e))?;
+        let digest = hash(std::fs::File::from(fd), size).map_err(|e| refused(&e))?;
+        if digest == self.digest {
+            Ok(())
+        } else {
+            Err(refused("other content than when it was checked"))
+        }
+    }
+}
+
+/// How a refusal names `path` in the container.
+fn inside(path: &Path) -> String {
+    format!("{} in the container", path.display())
+}
+
+/// Opens `path` with `root` for its `/`, through no link. It crosses mounts: each of these things
+/// is a bind of its own there.
+fn in_root(root: &OwnedFd, path: &Path, flags: OFlags) -> rustix::io::Result<OwnedFd> {
+    let resolve = NO_LINKS.union(ResolveFlags::IN_ROOT);
+    sally_core::fd::openat2(root, path, flags, Mode::empty(), resolve)
+}
+
 /// The device at `path`, with no link anywhere on the way.
 fn pin_device(path: &Path) -> Result<DevicePin, CardError> {
-    let refused = |why: &str| CardError::Unsupported(format!("{}: {why}", path.display()));
-    let st = sally_core::fd::openat2(rustix::fs::CWD, path, ENTRY, Mode::empty(), NO_LINKS)
+    let opened = sally_core::fd::openat2(rustix::fs::CWD, path, ENTRY, Mode::empty(), NO_LINKS);
+    pin(opened, &path.display().to_string())
+}
+
+/// The identity of the character device that was `opened`, which `at` names.
+fn pin(opened: rustix::io::Result<OwnedFd>, at: &str) -> Result<DevicePin, CardError> {
+    let refused = |why: &str| CardError::Unsupported(format!("{at}: {why}"));
+    let st = opened
         .and_then(rustix::fs::fstat)
         .map_err(|e| refused(&e.to_string()))?;
     if FileType::from_raw_mode(st.st_mode) != FileType::CharacterDevice {

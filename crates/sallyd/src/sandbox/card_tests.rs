@@ -615,3 +615,188 @@ fn what_leaves_wsl_unproven_is_named_before_the_driver() {
         "/sys: a mount of type sysfs, and 9p is wanted"
     );
 }
+
+const NULL: &str = "/dev/null";
+
+/// A card of the five files of [`host`] below `root`, with `/dev/null` for its device.
+fn card_at(root: &Path) -> Card {
+    let (folder, files) = driver_at(root, &us()).unwrap();
+    Card {
+        device: pin_device(Path::new(NULL)).unwrap(),
+        folder,
+        files,
+    }
+}
+
+fn held(path: &Path) -> OwnedFd {
+    sally_core::fd::open(path, FOLDER, Mode::empty()).unwrap()
+}
+
+/// This process stands in for the container's init: its root is the host's, so the files are there
+/// at their own paths, and `/dev/null` is.
+fn in_ours(card: &Card) -> Result<(), CardError> {
+    card.check_at(held(Path::new("/proc/self")), Path::new(NULL))
+}
+
+/// Each of the device's three numbers tells another device, on the host and in the container; so
+/// does another device in its place, and what is no device. Control: the one that was checked.
+#[test]
+fn another_device_than_the_one_checked_is_refused_on_the_host_and_in_the_container() {
+    let (_s, root) = place("device-again");
+    host(&root);
+    let card = card_at(&root);
+    let null = Path::new(NULL);
+    assert_eq!(card.device_at(null), Ok(()));
+    assert_eq!(in_ours(&card), Ok(()));
+
+    let real = card.device;
+    for device in [
+        DevicePin {
+            dev: real.dev + 1,
+            ..real
+        },
+        DevicePin {
+            ino: real.ino + 1,
+            ..real
+        },
+        DevicePin {
+            rdev: real.rdev + 1,
+            ..real
+        },
+    ] {
+        let other = Card {
+            device,
+            ..card.clone()
+        };
+        assert_eq!(
+            unsupported_said(other.device_at(null)),
+            "/dev/null: not the device that was checked"
+        );
+        assert_eq!(
+            unsupported_said(in_ours(&other)),
+            "/dev/null in the container: not the device that was checked"
+        );
+    }
+
+    let ours = || held(Path::new("/proc/self"));
+    let zero = Path::new("/dev/zero");
+    assert!(unsupported_said(card.device_at(zero)).ends_with("not the device that was checked"));
+    let said = unsupported_said(card.check_at(ours(), zero));
+    assert_eq!(
+        said,
+        "/dev/zero in the container: not the device that was checked"
+    );
+    let file = card.files[0].path.clone();
+    assert!(unsupported_said(card.device_at(&file)).ends_with(": not a character device"));
+    let said = unsupported_said(card.check_at(ours(), &file));
+    assert!(
+        said.ends_with(" in the container: not a character device"),
+        "{said}"
+    );
+    let none = Path::new("/dev/none");
+    assert!(unsupported_said(card.device_at(none)).contains("/dev/none: No such file"));
+    let said = unsupported_said(card.check_at(ours(), none));
+    assert!(
+        said.contains("/dev/none in the container: No such file"),
+        "{said}"
+    );
+}
+
+/// The two calls a launch makes ask for the card's own device, and compare it: this one is another.
+#[test]
+fn a_launch_asks_for_the_cards_own_device() {
+    let (_s, root) = place("device-own");
+    host(&root);
+    let card = card_at(&root);
+    let said = unsupported_said(card.recheck_host());
+    assert!(said.starts_with("/dev/dxg: "), "{said}");
+    let said = unsupported_said(card.check_in_container(held(Path::new("/proc/self"))));
+    assert!(said.starts_with("/dev/dxg in the container: "), "{said}");
+}
+
+/// Every one of the five files is compared again. A new file of the same content in its place is
+/// refused, and so is new content in the same file, of the same length or another; a link to the
+/// file that was checked; a folder; nothing at all. Control: untouched, all five pass.
+#[test]
+fn a_driver_file_that_changed_after_its_check_is_refused() {
+    let whole = |tag: &str| {
+        let (s, root) = place(tag);
+        host(&root);
+        let card = card_at(&root);
+        assert_eq!(in_ours(&card), Ok(()));
+        (s, card)
+    };
+    let writable = |path: &Path| chmod(path, 0o644);
+    for n in 0..5 {
+        let (_s, card) = whole(&format!("again-{n}"));
+        let file = &card.files[n];
+        let path = &file.path;
+        let shown = path.display();
+        let said = || driver_said(in_ours(&card));
+        let old = std::fs::read(path).unwrap();
+        let ino = || std::fs::symlink_metadata(path).unwrap().ino();
+
+        writable(path);
+        let mut new = old.clone();
+        new[0] ^= 1;
+        std::fs::write(path, &new).unwrap();
+        assert_eq!(ino(), file.ino, "the same file");
+        assert_eq!(
+            said(),
+            format!("{shown} in the container: other content than when it was checked")
+        );
+        std::fs::write(path, [&old[..], b"x"].concat()).unwrap();
+        assert_eq!(
+            said(),
+            format!("{shown} in the container: other content than when it was checked")
+        );
+        std::fs::write(path, &old).unwrap();
+        assert_eq!(in_ours(&card), Ok(()), "control: the old content is back");
+
+        // The first one is kept beside it, so that its inode number is not given out again.
+        let aside = path.with_extension("aside");
+        std::fs::rename(path, &aside).unwrap();
+        std::fs::write(path, &old).unwrap();
+        assert_ne!(ino(), file.ino, "another file");
+        let other = format!("{shown} in the container: not the file that was checked");
+        assert_eq!(said(), other);
+        std::fs::remove_file(path).unwrap();
+        assert!(said().contains("in the container: No such file"));
+        symlink(&aside, path).unwrap();
+        assert!(said().contains("in the container: Too many levels of symbolic links"));
+        std::fs::remove_file(path).unwrap();
+        std::fs::create_dir(path).unwrap();
+        assert_eq!(said(), other);
+        std::fs::remove_dir(path).unwrap();
+        std::fs::rename(&aside, path).unwrap();
+        assert_eq!(in_ours(&card), Ok(()), "control: the old file is back");
+    }
+}
+
+/// The paths are taken in the container's root and never in the host's: files that are only on the
+/// host are missing there. What `root` names is opened, and a process without one is refused.
+#[test]
+fn the_files_are_looked_for_in_the_containers_root_alone() {
+    let (_s, root) = place("again-root");
+    let init = folder(&root, "init", &[]);
+    let inside = folder(&init, "root", &[]);
+    host(&inside);
+    let mut card = card_at(&inside);
+    let at = |card: &Card| card.files_in(&held(&inside));
+    assert!(driver_said(at(&card)).contains("in the container: No such file"));
+    for file in &mut card.files {
+        file.path = Path::new("/").join(file.path.strip_prefix(&inside).unwrap());
+    }
+    assert_eq!(at(&card), Ok(()));
+    // Through the init's folder: its root has the files and no device.
+    let said = unsupported_said(card.check_at(held(&init), Path::new(NULL)));
+    assert!(
+        said.contains("/dev/null in the container: No such file"),
+        "{said}"
+    );
+    let said = unsupported_said(card.check_at(held(&inside), Path::new(NULL)));
+    assert!(
+        said.contains("the container's root: No such file"),
+        "{said}"
+    );
+}
