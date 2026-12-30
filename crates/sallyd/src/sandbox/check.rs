@@ -24,7 +24,7 @@ use super::argv::{
     PROXY_URL, PROXY_VARS, SESSION_CA, SOCKETS_TMPFS, entry_command,
 };
 use super::budget::{HOST_SHARE_PERCENT, within_host_share};
-use super::engine::engine_command;
+use super::engine::{EngineKind, engine_command};
 use super::mount_probe::probe_prefix;
 use super::task::TASK_VAR;
 use super::types::{
@@ -146,7 +146,8 @@ pub struct Allowed {
     pub mounts_file: PathBuf,
     /// The host user (`--user <uid>:<gid>`).
     pub ids: UserIds,
-    /// The seccomp profile directory; the profile must be `<profiles>/seccomp-<role>.json`.
+    /// The seccomp profile directory; the profile must be the one of the role and the engine's
+    /// kind in it ([`Role::profile`]).
     pub profiles: PathBuf,
     /// The permitted `-v` sources.
     pub sources: Vec<Source>,
@@ -169,6 +170,8 @@ pub struct Allowed {
 /// the engine's fixed one for this context and this CPU limit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EnginePolicy {
+    /// What the engine computes on: its seccomp profile follows from it.
+    pub kind: EngineKind,
     /// `--memory`, in bytes: at most three quarters of `host_memory`.
     pub memory: u64,
     /// The host's total memory, in bytes.
@@ -545,7 +548,10 @@ fn tmpfs_ok(v: &str, role: Role) -> bool {
 }
 
 fn security_opt(v: &str, a: &Allowed) -> Result<(), ArgvError> {
-    let profile = a.profiles.join(a.role.profile());
+    // A policy without an engine is no inference policy (`check_allowed`), and the kind says
+    // nothing in the other roles.
+    let kind = a.engine.as_ref().map_or(EngineKind::Processor, |e| e.kind);
+    let profile = a.profiles.join(a.role.profile(kind));
     let seccomp = v
         .strip_prefix("seccomp=")
         .is_some_and(|p| Path::new(p) == profile);

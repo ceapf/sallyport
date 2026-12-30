@@ -186,8 +186,8 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
-    use crate::sandbox::profile;
     use crate::sandbox::types::Role;
+    use crate::sandbox::{EngineKind, profile};
 
     fn fixture(s: &str) -> OciSeccomp {
         serde_json::from_str(s).unwrap()
@@ -202,10 +202,31 @@ mod tests {
     fn the_embedded_profiles_convert_exactly_as_podman_converts_them() {
         let ws = fixture(include_str!("testdata/seccomp-workspace.amd64.json"));
         let inf = fixture(include_str!("testdata/seccomp-inference.amd64.json"));
-        assert_eq!(expected(profile(Role::Workspace), "x86_64").unwrap(), ws);
-        assert_eq!(expected(profile(Role::Harness), "x86_64").unwrap(), ws);
-        assert_eq!(expected(profile(Role::Inference), "x86_64").unwrap(), inf);
+        let of = |role, kind| expected(profile(role, kind), "x86_64").unwrap();
+        assert_eq!(of(Role::Workspace, EngineKind::Processor), ws);
+        assert_eq!(of(Role::Harness, EngineKind::Processor), ws);
+        assert_eq!(of(Role::Inference, EngineKind::Processor), inf);
         assert_eq!(ws.syscalls.len(), 79);
+    }
+
+    /// The same for the engine on the graphics card, captured from a container without the device.
+    /// Podman wrote the processor's rules without `ioctl`, then the twenty of the fixture, which
+    /// holds those alone.
+    #[test]
+    fn the_cards_profile_converts_exactly_as_podman_converts_it() {
+        let mut want = fixture(include_str!("testdata/seccomp-inference.amd64.json"));
+        for r in &mut want.syscalls {
+            r.names.retain(|n| n != "ioctl");
+        }
+        want.syscalls.retain(|r| !r.names.is_empty());
+        let ioctls: Vec<OciRule> = serde_json::from_str(include_str!(
+            "testdata/seccomp-inference-gpu-ioctl.amd64.json"
+        ))
+        .unwrap();
+        assert_eq!(ioctls.len(), 20);
+        want.syscalls.extend(ioctls);
+        let card = profile(Role::Inference, EngineKind::Card);
+        assert_eq!(expected(card, "x86_64").unwrap(), want);
     }
 
     fn rule(extra: &str) -> String {

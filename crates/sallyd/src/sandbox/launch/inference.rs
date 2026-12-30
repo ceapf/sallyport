@@ -60,8 +60,6 @@ pub struct InferenceRequest {
     pub image: EngineImage,
     /// What the engine computes on: the card is refused `gpu-unsupported` until M3 (TODO(#116)).
     pub kind: EngineKind,
-    /// Layers on the GPU: the argv builder refuses any but 0.
-    pub gpu_layers: u32,
     /// `-c`, at least 1.
     pub context: u32,
     /// `--cpus`; the engine's threads follow from it.
@@ -146,9 +144,7 @@ impl Launcher {
             session: sid.clone(),
             model: bind,
             image: image.image().clone(),
-            // Refused at admission (TODO(#116)): no GPU before M3.
-            gpu: false,
-            gpu_layers: req.gpu_layers,
+            kind: req.kind,
             context: req.context,
             cpus: req.cpus,
             memory: req.memory,

@@ -18,7 +18,7 @@ use sally_core::manifest::{
 
 use super::check::{Allowed, EnginePolicy, Grant, Source, check_argv};
 use super::commands::{PODMAN_TIMEOUT, RM_ATTEMPTS, RM_RETRY};
-use super::engine::{INFERENCE_PIDS, engine_command};
+use super::engine::{EngineKind, INFERENCE_PIDS, engine_command};
 use super::launch::START_GRACE;
 use super::mount_probe::{probe_argv, probe_name};
 use super::oci::intent::{Built, Intent, Probe, Wanted};
@@ -233,10 +233,19 @@ struct Argv {
 impl Argv {
     /// The `create` argv every role starts with: the checked runtime, the empty hooks
     /// directory and mounts file, the container name and label, and the role's confinement.
-    fn begin(c: &CommonArgs, name: String, role: Role) -> Result<Self, ArgvError> {
+    /// `kind` is the engine's, the processor in every other role.
+    fn begin(
+        c: &CommonArgs,
+        name: String,
+        role: Role,
+        kind: EngineKind,
+    ) -> Result<Self, ArgvError> {
         let mut a = Self {
             args: Vec::new(),
-            intent: Intent::begin(role, c.ids, c.profiles.clone()),
+            intent: Intent {
+                kind,
+                ..Intent::begin(role, c.ids, c.profiles.clone())
+            },
             name: name.clone(),
         };
         a.push([
@@ -277,7 +286,7 @@ impl Argv {
             "--read-only",
             "--read-only-tmpfs=false",
         ]);
-        let seccomp = path_arg(&c.profiles.join(role.profile()), "seccomp profile")?;
+        let seccomp = path_arg(&c.profiles.join(role.profile(kind)), "seccomp profile")?;
         a.push(["--cap-drop=ALL", "--security-opt", "no-new-privileges"]);
         a.push(["--security-opt", &format!("seccomp={seccomp}")]);
         a.push(["--security-opt", "label=disable"]);
@@ -395,7 +404,7 @@ impl Argv {
     }
 
     /// The checked argv, and its mount-link probe's (RT-FS-02): the same argv with no
-    /// bind or overlay, without a harness's task and with the probe's name, checked under
+    /// bind, overlay or device, without a harness's task and with the probe's name, checked under
     /// [`Allowed::probe`].
     fn finish(self, allowed: &Allowed) -> Result<Built, ArgvError> {
         check_argv(&self.args, allowed)?;
@@ -486,7 +495,8 @@ pub fn workspace_build(
         return input("the launch scan belongs to another manifest");
     }
     let scans = scans_by_mount(v, scan.git())?;
-    let mut a = Argv::begin(c, format!("sp-ws-{}", paths.id().as_str()), Role::Workspace)?;
+    let name = format!("sp-ws-{}", paths.id().as_str());
+    let mut a = Argv::begin(c, name, Role::Workspace, EngineKind::Processor)?;
     a.tmpfs(m.runtime.tmp_size.bytes(), m.runtime.tmp_exec);
     a.limits(m.runtime.pids, m.runtime.cpus, m.runtime.memory.bytes());
     a.push(["--init", "--env-host=false"]);
@@ -705,7 +715,8 @@ pub fn harness_build(
     default_image: &ImageRef,
     task: &Task,
 ) -> Result<Built, ArgvError> {
-    let mut a = Argv::begin(c, format!("sp-h-{}", paths.id().as_str()), Role::Harness)?;
+    let name = format!("sp-h-{}", paths.id().as_str());
+    let mut a = Argv::begin(c, name, Role::Harness, EngineKind::Processor)?;
     a.tmpfs(SMALL_TMP, false);
     a.limits(
         HARNESS_PIDS,
@@ -746,7 +757,7 @@ pub fn harness_build(
 /// launch's limits, and the engine's fixed command ([`engine_command`]).
 ///
 /// # Errors
-/// As [`workspace_argv`]; [`ArgvError::Forbidden`] for a GPU or a layer on one, for memory
+/// As [`workspace_argv`]; [`ArgvError::Forbidden`] for the graphics card, for memory
 /// above three quarters of the host's, and for an empty context.
 pub fn inference_argv(c: &CommonArgs, s: &InferenceSpec) -> Result<Vec<String>, ArgvError> {
     inference_build(c, s).map(|b| b.argv)
@@ -757,16 +768,16 @@ pub fn inference_argv(c: &CommonArgs, s: &InferenceSpec) -> Result<Vec<String>, 
 /// # Errors
 /// As [`inference_argv`].
 pub fn inference_build(c: &CommonArgs, s: &InferenceSpec) -> Result<Built, ArgvError> {
-    if s.gpu || s.gpu_layers != 0 {
-        return Err(ArgvError::Forbidden(
-            "an inference container gets no GPU, and no model layer on one".into(),
-        ));
+    match s.kind {
+        EngineKind::Processor => {}
+        EngineKind::Card => {
+            return Err(ArgvError::Forbidden(
+                "an inference container gets no graphics card".into(),
+            ));
+        }
     }
-    let mut a = Argv::begin(
-        c,
-        format!("sp-infer-{}", s.session.as_str()),
-        Role::Inference,
-    )?;
+    let name = format!("sp-infer-{}", s.session.as_str());
+    let mut a = Argv::begin(c, name, Role::Inference, s.kind)?;
     a.tmpfs(SMALL_TMP, false);
     a.sockets_tmpfs();
     a.limits(INFERENCE_PIDS, s.cpus, s.memory.bytes());
@@ -777,6 +788,7 @@ pub fn inference_build(c: &CommonArgs, s: &InferenceSpec) -> Result<Built, ArgvE
     a.run(&s.image, engine_command(s.context, s.cpus));
     a.finish(&Allowed {
         engine: Some(EnginePolicy {
+            kind: s.kind,
             memory: s.memory.bytes(),
             host_memory: s.host_memory.bytes(),
             pids: INFERENCE_PIDS,

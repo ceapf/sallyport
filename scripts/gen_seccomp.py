@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Derives profiles/seccomp-{workspace,harness,inference}.json (ARCHITECTURE section 3.4).
+"""Derives profiles/seccomp-{workspace,harness,inference,inference-gpu}.json (ARCHITECTURE 3.4).
 
 Input: containers-common's default profile (Docker format), normally
 /usr/share/containers/seccomp.json. Run with `python3 -I scripts/gen_seccomp.py <default.json>`.
@@ -21,6 +21,9 @@ properties below, so a regenerated profile that drifts fails CI.
   any other pair gets ENOSYS, SO_LINGER among them.
 - `setrlimit` and `prlimit64` are allowed for each number in LIMITS only, in every role; the core
   limit is not on the list, and `prlimit64` may read it. Setting it gets ENOSYS.
+- The engine on the graphics card (inference-gpu) has the processor engine's rules, but for
+  `ioctl`, which is allowed for each number in CARD_CALLS only. INIT_ASKS gets ENOTTY, every other
+  number ENOSYS.
 - Only native architectures: no 32-bit sub-architectures, so `int 0x80` (and `socketcall`,
   which cannot be argument-filtered) never reaches an allow rule.
 """
@@ -103,6 +106,36 @@ SOCKET_OPTIONS = (
     (41, 25, "IPV6_RECVERR"),
     (41, 26, "IPV6_V6ONLY"),
 )
+# The calls to the graphics card's device that its engine was seen to make (docs/dev/PROBE_NOTES.md).
+# The kernel reads the low 32 bits of the number, so a rule holds those alone. It narrows the door
+# and is no wall: it cannot see what a call carries.
+# Always a list of what is allowed, for the reason given at SOCKET_OPTIONS.
+CARD_CALLS = (
+    0xC0404702,
+    0xC0284704,
+    0xC0044705,
+    0xC0484706,
+    0xC0204707,
+    0xC0484708,
+    0xC0184709,
+    0xC038470A,
+    0xC030470B,
+    0xC068470C,
+    0xC020470D,
+    0xC0604710,
+    0xC0184713,
+    0xC0304718,
+    0xC0184720,
+    0xC0384734,
+    0xC0184736,
+    0xC018473E,
+    0xC00C4749,
+)
+LOW_32_BITS = 0xFFFFFFFF
+# The container's init asks this of /dev/null and ends on ENOSYS. It gets ENOTTY, which is the
+# kernel's own answer there, and the call is never made.
+INIT_ASKS = 0x5410
+ENOTTY = 25
 # CLONE_NEWNS | CLONE_NEWCGROUP | CLONE_NEWUTS | CLONE_NEWIPC | CLONE_NEWUSER | CLONE_NEWPID
 # | CLONE_NEWNET
 NAMESPACE_FLAGS = 0x7E020000
@@ -216,6 +249,31 @@ def with_sockets(profile: dict[str, Any], families: list[int]) -> dict[str, Any]
     return {**profile, "syscalls": rules}
 
 
+def card_rule(number: int, action: dict[str, Any], what: str) -> Rule:
+    return {
+        "names": ["ioctl"],
+        **action,
+        "args": [
+            {"index": 1, "value": LOW_32_BITS, "valueTwo": number, "op": "SCMP_CMP_MASKED_EQ"}
+        ],
+        "comment": f"ioctl {number:#x}: {what} (ARCHITECTURE section 3.4).",
+    }
+
+
+def for_card(profile: dict[str, Any]) -> dict[str, Any]:
+    rules: list[Rule] = [
+        {**rule, "names": [n for n in rule["names"] if n != "ioctl"]}
+        for rule in profile["syscalls"]
+    ]
+    if not all(rule["names"] for rule in rules):
+        raise ValueError("a rule for ioctl alone: decide what becomes of it for the card's engine")
+    allow = {"action": "SCMP_ACT_ALLOW"}
+    rules.extend(card_rule(n, allow, "the graphics card's engine makes it") for n in CARD_CALLS)
+    refuse = {"action": "SCMP_ACT_ERRNO", "errno": "ENOTTY", "errnoRet": ENOTTY}
+    rules.append(card_rule(INIT_ASKS, refuse, "the init asks it of /dev/null; never made"))
+    return {**profile, "syscalls": rules}
+
+
 def main(argv: list[str]) -> int:
     if len(argv) != 2:
         print("usage: gen_seccomp.py <containers-common seccomp.json>", file=sys.stderr)
@@ -227,6 +285,7 @@ def main(argv: list[str]) -> int:
         ("workspace", with_sockets(base, inet)),
         ("harness", with_sockets(base, inet)),
         ("inference", with_sockets(base, [AF_UNIX])),
+        ("inference-gpu", for_card(with_sockets(base, [AF_UNIX]))),
     ]:
         with open(f"profiles/seccomp-{role}.json", "w", encoding="utf-8") as f:
             json.dump(profile, f, indent=1, sort_keys=True)

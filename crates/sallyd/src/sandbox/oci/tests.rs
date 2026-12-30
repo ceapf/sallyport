@@ -104,8 +104,8 @@ fn intent() -> Intent {
     i
 }
 
-fn seccomp_json(role: Role) -> Value {
-    let s = seccomp::expected(profile(role), "x86_64").unwrap();
+fn seccomp_json(role: Role, kind: EngineKind) -> Value {
+    let s = seccomp::expected(profile(role, kind), "x86_64").unwrap();
     let rules: Vec<Value> = s
         .syscalls
         .iter()
@@ -331,7 +331,7 @@ fn good(i: &Intent, f: &Facts) -> Value {
             "io.podman.annotations.autoremove": "TRUE",
             "io.podman.annotations.init": "TRUE",
             "io.podman.annotations.label": "disable",
-            "io.podman.annotations.seccomp": format!("/s/profiles/{}", i.role.profile()),
+            "io.podman.annotations.seccomp": format!("/s/profiles/{}", i.role.profile(i.kind)),
             "org.opencontainers.image.stopSignal": "15"
         },
         "linux": {
@@ -340,7 +340,7 @@ fn good(i: &Intent, f: &Facts) -> Value {
             "resources": resources,
             "cgroupsPath": format!("user.slice:libpod:{}", id()),
             "namespaces": namespaces,
-            "seccomp": seccomp_json(i.role),
+            "seccomp": seccomp_json(i.role, i.kind),
             "maskedPaths": super::linux::MASKED,
             "readonlyPaths": super::linux::READONLY
         }
@@ -1184,7 +1184,7 @@ fn the_cgroup_path_seccomp_and_masked_paths_are_checked() {
         s.swap(0, 1);
     });
     // The last rule allows one pair of level and option: without its level, and with another.
-    let last = seccomp_json(Role::Workspace)["syscalls"]
+    let last = seccomp_json(Role::Workspace, EngineKind::Processor)["syscalls"]
         .as_array()
         .unwrap()
         .len()
@@ -1198,7 +1198,7 @@ fn the_cgroup_path_seccomp_and_masked_paths_are_checked() {
         v["linux"]["seccomp"]["syscalls"][last]["args"][1]["value"] = json!(13);
     });
     // The first rule of an IP socket: with another type, and with none (which would be type 0).
-    let tcp = seccomp_json(Role::Workspace)["syscalls"]
+    let tcp = seccomp_json(Role::Workspace, EngineKind::Processor)["syscalls"]
         .as_array()
         .unwrap()
         .iter()
@@ -1216,7 +1216,7 @@ fn the_cgroup_path_seccomp_and_masked_paths_are_checked() {
     // The harness filter in a workspace container is the wrong role's only if they differ: the
     // inference filter is.
     refused("linux.seccomp", |v| {
-        v["linux"]["seccomp"] = seccomp_json(Role::Inference)
+        v["linux"]["seccomp"] = seccomp_json(Role::Inference, EngineKind::Processor)
     });
     let mut f = facts();
     f.arch = "riscv64";

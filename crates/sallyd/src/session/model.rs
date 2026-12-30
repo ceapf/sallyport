@@ -422,7 +422,6 @@ impl Registry {
                 model: m.model,
                 image: m.image,
                 kind: EngineKind::Processor,
-                gpu_layers: 0,
                 context: m.size.context,
                 cpus: m.cpus,
                 memory: ByteSize::from_bytes(m.size.memory),

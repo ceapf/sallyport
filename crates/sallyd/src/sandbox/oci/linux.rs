@@ -94,7 +94,7 @@ pub fn check_annotations(
     i: &Intent,
     f: &Facts,
 ) -> Result<(), Mismatch> {
-    let seccomp = i.profiles.join(i.role.profile());
+    let seccomp = i.profiles.join(i.role.profile(i.kind));
     let want: BTreeMap<&str, String> = [
         ("io.container.manager", "libpod".to_owned()),
         ("io.podman.annotations.autoremove", "TRUE".to_owned()),
@@ -147,7 +147,7 @@ pub fn check(l: &Linux, i: &Intent, f: &Facts) -> Result<(), Mismatch> {
         "linux.cgroupsPath",
         "not this container's systemd scope",
     )?;
-    let want = seccomp::expected(profile(i.role), f.arch)
+    let want = seccomp::expected(profile(i.role, i.kind), f.arch)
         .map_err(|e| Mismatch::new("linux.seccomp", e.to_string()))?;
     ensure(
         l.seccomp == want,

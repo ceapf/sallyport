@@ -257,7 +257,11 @@ fn common_args(dir: &Path, runtime_dir: &str) -> CommonArgs {
 fn begin_refuses_each_unclean_path_by_its_label() {
     let (dir, _gone) = scratch("begin");
     let ok = common_args(&dir, "bin");
-    let a = Argv::begin(&ok, "sp-ws-s".to_owned(), Role::Workspace).unwrap();
+    let begin = |c: &CommonArgs| {
+        let name = "sp-ws-s".to_owned();
+        Argv::begin(c, name, Role::Workspace, EngineKind::Processor)
+    };
+    let a = begin(&ok).unwrap();
     let path = |p: &Path| p.to_str().unwrap().to_owned();
     let prefix = [
         "--runtime".to_owned(),
@@ -298,7 +302,7 @@ fn begin_refuses_each_unclean_path_by_its_label() {
             },
         ),
     ] {
-        let Err(e) = Argv::begin(&c, "sp-ws-s".to_owned(), Role::Workspace) else {
+        let Err(e) = begin(&c) else {
             panic!("{label}: accepted");
         };
         assert!(

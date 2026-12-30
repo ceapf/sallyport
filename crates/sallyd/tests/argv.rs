@@ -266,8 +266,7 @@ fn inference(f: &Fx) -> InferenceSpec {
         session: SessionId::parse("i-0001").unwrap(),
         model: common::model::handed(&data, "argv").bind(),
         image: image("inference", D0),
-        gpu: false,
-        gpu_layers: 0,
+        kind: EngineKind::Processor,
         context: 8192,
         cpus: Cpus::from_millis(4000),
         memory: ByteSize::from_bytes(ENGINE_MEMORY),
@@ -289,6 +288,7 @@ fn inference_policy(spec: &InferenceSpec, wa: &Allowed) -> Allowed {
         scratch: None,
         timeout: Some(BACKSTOP),
         engine: Some(EnginePolicy {
+            kind: EngineKind::Processor,
             memory: ENGINE_MEMORY,
             host_memory: HOST_MEMORY,
             pids: 64,
@@ -307,24 +307,20 @@ fn snapshot_inference_cpu() {
     assert!(!a.iter().any(|x| x.starts_with("--device")), "{a:?}");
 }
 
-/// No GPU before its design review: the builder refuses the device, and a model layer on one.
-/// Control: the same spec without either builds.
+/// The builder refuses the graphics card. Control: the same spec for the processor builds.
 #[test]
-fn the_inference_builder_refuses_a_gpu_and_any_layer_on_one() {
+fn the_inference_builder_refuses_the_graphics_card() {
     let f = Fx::new();
     inference_argv(&f.common, &inference(&f)).unwrap();
-    for (gpu, gpu_layers) in [(true, 0), (false, 1), (false, 99), (true, 99)] {
-        let spec = InferenceSpec {
-            gpu,
-            gpu_layers,
-            ..inference(&f)
-        };
-        let r = inference_argv(&f.common, &spec);
-        assert!(
-            matches!(&r, Err(ArgvError::Forbidden(m)) if m.contains("no GPU")),
-            "gpu {gpu}, layers {gpu_layers}: {r:?}"
-        );
-    }
+    let spec = InferenceSpec {
+        kind: EngineKind::Card,
+        ..inference(&f)
+    };
+    let r = inference_argv(&f.common, &spec);
+    assert!(
+        matches!(&r, Err(ArgvError::Forbidden(m)) if m.contains("no graphics card")),
+        "{r:?}"
+    );
 }
 
 /// The option names in the engine's own help text (`images/engine/flags`): on each line that
