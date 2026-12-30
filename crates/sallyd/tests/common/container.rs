@@ -780,8 +780,8 @@ struct Knobs {
     bundled: Bundled,
     /// The file that each launch reads as the host's `core_pattern` (`None`: the host's own).
     core_pattern: Option<PathBuf>,
-    /// How a launch finds the graphics card. Never the host's own: no test here starts anything on
-    /// a card.
+    /// How a launch finds the graphics card. Only the tests that are run by hand give the host's own
+    /// search; no other test starts anything on a card.
     find_card: FindCard,
     /// How long that may take.
     look_limit: std::time::Duration,

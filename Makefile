@@ -510,8 +510,10 @@ loaded-repeat:
 
 # The red-team rows that need the graphics card (RT-GPU): tests/card_rows.rs, and tests/engine_rows.rs
 # with its engine on the card. By hand only, on a WSL host with the card, one test at a time. MODEL as
-# for engine-rows, of 2,140 MiB or more; `make images-gpu` and `make images-install` first. Without
-# the card, the model or the image every test fails: none is skipped. CI neither runs nor counts them.
+# for engine-rows; RT-GPU-10 needs one that takes 2,140 MiB of the card or more with a context of
+# 8,192 (measured: 2,970 MiB for a file of 2.1 GiB). `make images-gpu` and `make images-install`
+# first. Without the card, the model or the image every test fails: none is skipped. CI neither runs
+# nor counts them.
 redteam-gpu:
 	MODEL='$(MODEL)' ENGINE=card $(TEST_RUN) $(CARGO) nextest run -p sallyd --features engine-rows \
 	  --test card_rows --test engine_rows -j 1 --no-fail-fast --no-tests=fail

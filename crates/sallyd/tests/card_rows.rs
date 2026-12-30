@@ -3,7 +3,8 @@
 //! builds this file and does not count its tests, so there no row of it is ever "passed".
 //!
 //! The image and the model are `common::real_engine`'s; without them, or without the card, every
-//! test fails and none is skipped. The model needs at least [`RISE`] MiB of the card's memory.
+//! test fails and none is skipped. With [`MEASURED`] tokens of context the model needs at least
+//! [`RISE`] MiB of the card's memory.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::path::{Path, PathBuf};
@@ -13,7 +14,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use sally_core::library::HandOff;
-use sally_core::manifest::ByteSize;
+use sally_core::manifest::{ByteSize, Cpus};
 use sally_core::model::hash::Digest;
 use sallyd::sandbox::card::{Card, CardError, Looking, find_card};
 use sallyd::sandbox::{
@@ -29,7 +30,9 @@ use common::served::{CONTEXT, harness, until_ended};
 
 const DEVICE: &str = "/dev/dxg";
 
-/// How much more of the card's memory is in use while the engine runs, at least, in MiB.
+/// The context the card's memory was measured with: 2,970 MiB more, for a model of 2.1 GiB.
+const MEASURED: u32 = 8192;
+/// How much more of the card's memory is in use while that engine runs, at least, in MiB.
 const RISE: u64 = 2140;
 /// How near the first value it is again once the engine was killed, in MiB, and how soon.
 const NEAR: u64 = 100;
@@ -130,7 +133,8 @@ fn rt_gpu_02_an_engine_on_the_processor_has_neither() {
 }
 
 /// The builder's own argv of an engine on `card` in a new session `tag`, serving `model`: the test
-/// image's, or with `real` that image's within that many bytes of memory.
+/// image's, or with `real` that image's within that many bytes of memory and on four processors, as
+/// [`served`] starts one.
 fn argv_on(
     x: &Lx,
     tag: &str,
@@ -145,6 +149,7 @@ fn argv_on(
     if let Some((image, memory)) = real {
         spec.image = image.clone();
         spec.memory = ByteSize::from_bytes(memory);
+        spec.cpus = Cpus::from_millis(4000);
     }
     inference_argv(&x.common_args(&dirs), &spec).unwrap()
 }
@@ -185,16 +190,33 @@ fn rt_gpu_05_a_call_the_driver_answers_does_not_pass_the_filter() {
 }
 
 /// Creates `argv`, runs it for `limit` at most and removes it: the status it ended with, or `None`
-/// when it still ran.
+/// when podman says that it still ran. The status is podman's, which can have the same numbers for a
+/// failure of its own; it then writes a line that begins with `Error: `, or one of its log with
+/// `level=error`, and either fails here. A container that has ended is gone (`--rm`), so nothing can
+/// be asked of it afterwards.
 async fn ends_within(x: &Lx, argv: &[String], limit: Duration) -> Option<i32> {
     let id = x.hermetic(argv).await.lines().last().unwrap().to_owned();
     let mut attached = x.podman.command();
     attached.args(["start", "--attach", &id]);
     let ended = tokio::time::timeout(limit, attached.output()).await;
+    let running = if ended.is_err() {
+        let ask = ["inspect", "--format", "{{.State.Running}}", &id];
+        x.hermetic(&ask.map(str::to_owned)).await
+    } else {
+        String::new()
+    };
     let remove = ["rm", "--force", "--volumes", "--time", "0", "--ignore", &id];
     x.hermetic(&remove.map(str::to_owned)).await;
-    let out = ended.ok()?.unwrap();
-    eprintln!("{}", String::from_utf8_lossy(&out.stderr));
+    let Ok(out) = ended else {
+        assert_eq!(running.trim(), "true", "it neither ended nor ran");
+        return None;
+    };
+    let out = out.unwrap();
+    let said = String::from_utf8_lossy(&out.stderr);
+    eprintln!("{said}");
+    let own = |l: &str| l.starts_with("Error: ") || l.contains("level=error");
+    let podmans = said.lines().any(own);
+    assert!(!podmans, "podman failed, not the engine: {said}");
     Some(out.status.code().unwrap())
 }
 
@@ -202,10 +224,12 @@ async fn ends_within(x: &Lx, argv: &[String], limit: Duration) -> Option<i32> {
 /// by itself with a failure, so nothing is ever answered, and never goes on with the processor: that
 /// is `--device CUDA0`, without which it would still run here. A launch would refuse the file, so
 /// the argv is run by hand, with an empty file in the place of the one. Control, first: the same
-/// argv as it is still runs at the end of the time.
+/// argv as it is still runs at the end of the time. That it has loaded its model by then is not
+/// shown here; RT-GPU-01 shows such an engine answering.
 #[test]
 fn rt_gpu_06_an_engine_whose_driver_does_not_load_ends() {
-    /// Past the longest time to be ready that was measured (3.5 s).
+    /// Well past the longest time to be ready that was measured (3.5 s, on 8 processors; this argv
+    /// has 4).
     const LIMIT: Duration = Duration::from_secs(30);
     rt().block_on(async {
         let x = with_the_card(noted);
@@ -228,7 +252,7 @@ fn rt_gpu_06_an_engine_whose_driver_does_not_load_ends() {
             let bind = argv.iter_mut().find(|a| a.starts_with(&own)).unwrap();
             *bind = bind.replacen(&own, &format!("{}:", empty.display()), 1);
             let status = ends_within(&x, &argv, LIMIT).await;
-            // 1 and 127 are the engine's and its loader's, 139 is a crash; 125 would be podman's.
+            // 1 and 127 are the engine's and its loader's, 139 is a crash.
             assert!(matches!(status, Some(1 | 127 | 139)), "{name}: {status:?}");
         }
     });
@@ -252,14 +276,14 @@ fn rt_gpu_10_a_killed_engine_leaves_the_cards_memory_free() {
     rt().block_on(async {
         let x = with_the_card(noted);
         let first = in_use();
-        let (reg, s) = served(&x, EngineKind::Card, CONTEXT).await;
+        let (reg, s) = served(&x, EngineKind::Card, MEASURED).await;
         answers(&x, &s).await;
         let loaded = in_use();
         assert!(loaded >= first + RISE, "control: {first} to {loaded} MiB");
 
+        let since = Instant::now();
         let killed = podman(&["kill", &engine_of(&s)]);
         assert!(killed.status.success(), "{killed:?}");
-        let since = Instant::now();
         let mut now = in_use();
         while now > first + NEAR && since.elapsed() < SOON {
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -267,7 +291,7 @@ fn rt_gpu_10_a_killed_engine_leaves_the_cards_memory_free() {
         }
         let took = since.elapsed();
         assert!(
-            now <= first + NEAR,
+            now <= first + NEAR && took <= SOON,
             "{first} MiB before, {now} after {took:?}"
         );
         eprintln!("{first} MiB, {loaded} loaded, {now} after {took:?}");
@@ -284,7 +308,7 @@ static WRONG: AtomicUsize = AtomicUsize::new(5);
 
 /// The host's own card, with another hash for one of its files than it has.
 fn with_another_hash(looking: &Looking) -> Result<Card, CardError> {
-    let mut card = find_card(looking)?;
+    let mut card = noted(looking)?;
     if let Some(file) = card.files.get_mut(WRONG.load(Ordering::SeqCst)) {
         file.digest = Digest::parse(&"a".repeat(64)).unwrap();
     }
@@ -292,7 +316,8 @@ fn with_another_hash(looking: &Looking) -> Result<Card, CardError> {
 }
 
 /// RT-GPU-15 in a launch: a driver file whose content in the container is not what was hashed before
-/// refuses the launch `gpu-driver`, and nothing is left. No test can change a file of root's, so the
+/// refuses the launch `gpu-driver`, naming the file and that it was found so in the container, and
+/// nothing is left. No test can change a file of root's, so the
 /// hash is wrong and the file is as it was; for each of the five. Control, last: with every hash
 /// right the same launch starts.
 #[test]
@@ -313,7 +338,17 @@ fn rt_gpu_15_a_launch_compares_the_drivers_files_in_the_container() {
         for n in 0..5 {
             WRONG.store(n, Ordering::SeqCst);
             let e = launch().await.unwrap_err();
-            assert!(matches!(e, LaunchError::Card(CardError::Driver(_))), "{e}");
+            let LaunchError::Card(CardError::Driver(why)) = &e else {
+                panic!("{n}: {e}")
+            };
+            let file = FOUND.lock().unwrap().as_ref().unwrap().files[n]
+                .path
+                .clone();
+            let wanted = format!(
+                "{} in the container: other content than when it was checked",
+                file.display()
+            );
+            assert_eq!(*why, wanted);
             let (event, args) = x.events.all().last().cloned().unwrap();
             assert_eq!(event, "sandbox.refuse");
             assert_eq!(args["reason"], "gpu-driver", "{args}");
