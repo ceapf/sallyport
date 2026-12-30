@@ -11,9 +11,11 @@ use std::path::PathBuf;
 
 use proptest::prelude::*;
 use sally_core::manifest::{ByteSize, Cpus, Duration, NetworkMode};
+use sally_core::model::hash::Digest;
+use sallyd::sandbox::card::{Card, DevicePin, DriverFile};
 use sallyd::sandbox::{
-    Allowed, ArgvError, EngineKind, EnginePolicy, Grant, ImageRef, InferenceSpec, Installation,
-    Role, SessionId, Source, check_argv, harness_argv, harness_build, inference_argv,
+    Allowed, ArgvError, Engine, EngineKind, EnginePolicy, Grant, ImageRef, InferenceSpec,
+    Installation, Role, SessionId, Source, check_argv, harness_argv, harness_build, inference_argv,
     inference_build, workspace_argv, workspace_build,
 };
 
@@ -266,7 +268,7 @@ fn inference(f: &Fx) -> InferenceSpec {
         session: SessionId::parse("i-0001").unwrap(),
         model: common::model::handed(&data, "argv").bind(),
         image: image("inference", D0),
-        kind: EngineKind::Processor,
+        engine: Engine::Processor,
         context: 8192,
         cpus: Cpus::from_millis(4000),
         memory: ByteSize::from_bytes(ENGINE_MEMORY),
@@ -307,20 +309,238 @@ fn snapshot_inference_cpu() {
     assert!(!a.iter().any(|x| x.starts_with("--device")), "{a:?}");
 }
 
-/// The builder refuses the graphics card. Control: the same spec for the processor builds.
+/// The five files of the driver, by hand; `drv.1` is the driver's folder.
+const DRIVER: [&str; 5] = [
+    "/usr/lib/wsl/lib/libdxcore.so",
+    "/usr/lib/wsl/lib/libcuda.so.1",
+    "/usr/lib/wsl/drivers/drv.1/libcuda.so.1.1",
+    "/usr/lib/wsl/drivers/drv.1/libnvdxgdmal.so.1",
+    "/usr/lib/wsl/drivers/drv.1/nvcubins.bin",
+];
+
+/// A card as it is found, with `files`: the builder and the gate look at no file.
+fn card_of(files: [&str; 5]) -> Engine {
+    let digest = Digest::parse(&"a".repeat(64)).unwrap();
+    Engine::Card(Box::new(Card {
+        device: DevicePin {
+            dev: 1,
+            ino: 2,
+            rdev: 3,
+        },
+        folder: "drv.1".into(),
+        files: files.map(|path| DriverFile {
+            path: path.into(),
+            dev: 4,
+            ino: 5,
+            digest: digest.clone(),
+        }),
+    }))
+}
+
+/// [`inference`] on the graphics card.
+fn on_the_card(f: &Fx) -> InferenceSpec {
+    InferenceSpec {
+        engine: card_of(DRIVER),
+        ..inference(f)
+    }
+}
+
+/// [`inference_policy`] for the graphics card.
+fn card_policy(spec: &InferenceSpec, wa: &Allowed) -> Allowed {
+    let mut p = inference_policy(spec, wa);
+    p.engine.as_mut().unwrap().kind = EngineKind::Card;
+    p.sources.extend(DRIVER.map(|path| Source {
+        path: path.into(),
+        guest: path.into(),
+        grant: Grant::Ro,
+    }));
+    p
+}
+
+/// The argv of an engine on the graphics card with its policy.
+fn card_base(f: &Fx) -> (Vec<String>, Allowed) {
+    let spec = on_the_card(f);
+    let a = inference_argv(&f.common, &spec).unwrap();
+    let wa = allowed(f, Role::Inference, Grant::Ro);
+    (a, card_policy(&spec, &wa))
+}
+
+/// The card's argv is the processor's but for four things: the filter's file, the device, the five
+/// files, and where the engine puts the model.
 #[test]
-fn the_inference_builder_refuses_the_graphics_card() {
+fn snapshot_inference_gpu() {
     let f = Fx::new();
-    inference_argv(&f.common, &inference(&f)).unwrap();
+    let (a, policy) = card_base(&f);
+    check_argv(&a, &policy).unwrap();
+    insta::assert_snapshot!("inference-gpu", f.redact(&a));
+    let mut plain: Vec<String> = Vec::new();
+    let mut it = a.iter().peekable();
+    while let Some(t) = it.next() {
+        match t.as_str() {
+            "-v" if it.peek().is_some_and(|v| v.starts_with("/usr/lib/wsl/")) => {
+                it.next();
+            }
+            "--device" | "--split-mode" | "--fit" => {
+                it.next();
+            }
+            "all" => plain.push("0".into()),
+            _ => plain.push(t.replace("seccomp-inference-gpu.json", "seccomp-inference.json")),
+        }
+    }
+    assert_eq!(plain, inference_argv(&f.common, &inference(&f)).unwrap());
+}
+
+/// The card's probe gets no device and no file of the driver, and its policy refuses the device.
+#[test]
+fn the_cards_probe_gets_no_device_and_no_file_of_the_driver() {
+    let f = Fx::new();
+    let spec = on_the_card(&f);
+    let b = inference_build(&f.common, &spec).unwrap();
+    let probe = card_policy(&spec, &allowed(&f, Role::Inference, Grant::Ro)).probe();
+    check_argv(&b.probe.argv, &probe).unwrap();
+    let options = b
+        .probe
+        .argv
+        .iter()
+        .position(|t| t.contains("@sha256:"))
+        .unwrap();
+    for t in &b.probe.argv[..options] {
+        assert!(t != "--device" && t != "-v" && !t.contains("/wsl/"), "{t}");
+    }
+    let with_device = with(&b.probe.argv, &["--device", "/dev/dxg"]);
+    assert_forbidden_by(&with_device, &probe, "the device in a probe", NO_DEVICE);
+}
+
+/// The card's engine has the one device exactly once and all five files, each read-only at its own
+/// path. Refused: the device missing, twice, another one or by a name of the driver's tools; a file
+/// missing, writable, elsewhere, or a sixth. Control: the builder's argv passes.
+#[test]
+fn the_cards_engine_has_the_one_device_and_the_five_files_exactly() {
+    let f = Fx::new();
+    let (a, policy) = card_base(&f);
+    check_argv(&a, &policy).unwrap();
+    let at = a.iter().position(|t| t == "--device").unwrap();
+    assert_eq!(a[at + 1], "/dev/dxg");
+    let mut without = a.clone();
+    without.drain(at..at + 2);
+    let once = "--device must appear exactly once for the card's engine";
+    assert_forbidden_by(&without, &policy, "no device", once);
+    let twice = with(&a, &["--device", "/dev/dxg"]);
+    assert_forbidden_by(&twice, &policy, "twice", "--device appears twice");
+    for other in [
+        "/dev/kvm",
+        "/dev/dxg:/dev/dxg",
+        "/dev/dxg:rwm",
+        "/dev/../dev/dxg",
+        "nvidia.com/gpu=all",
+        "",
+    ] {
+        let mut b = a.clone();
+        b[at + 1] = other.into();
+        assert_forbidden_by(&b, &policy, other, "--device must be /dev/dxg");
+    }
+    for path in DRIVER {
+        let pair = format!("{path}:{path}:ro,nosuid,nodev,bind");
+        let n = a.iter().position(|t| *t == pair).unwrap();
+        assert_eq!(a[n - 1], "-v");
+        let mut without = a.clone();
+        without.drain(n - 1..=n);
+        let why = format!("-v {path} is required for the card's engine");
+        assert_forbidden_by(&without, &policy, path, &why);
+        for (from, to) in [(":ro,", ":rw,"), (":ro,nosuid,nodev,", ":ro,nosuid,dev,")] {
+            let mut b = a.clone();
+            b[n] = pair.replace(from, to);
+            assert_forbidden(&b, &policy, &format!("{path}: {to}"));
+        }
+        let mut b = a.clone();
+        b[n] = pair.replacen(path, "/usr/lib/wsl/lib/other.so", 1);
+        assert_forbidden(&b, &policy, &format!("another file at {path}"));
+    }
+    let sixth = "/usr/lib/wsl/lib/nvidia-smi:/usr/lib/wsl/lib/nvidia-smi:ro,nosuid,nodev,bind";
+    assert_forbidden(&with(&a, &["-v", sixth]), &policy, "a sixth file");
+}
+
+/// A policy for the card names those five files and no other, whatever the builder was given: a
+/// file missing, a sixth, one of another folder, one that WSL's own folder holds beside them, a
+/// folder whose name is not plain, another order, a guest path of its own, a grant to write.
+#[test]
+fn a_cards_policy_names_the_five_files_of_one_driver() {
+    let f = Fx::new();
+    let (a, policy) = card_base(&f);
+    let why = "a card's policy must name the driver's five files, each read-only at its own path";
+    let refused = |change: &dyn Fn(&mut Vec<Source>), what: &str| {
+        let mut p = policy.clone();
+        change(&mut p.sources);
+        assert_forbidden_by(&a, &p, what, why);
+    };
+    // The first source is the model.
+    refused(&|s| drop(s.remove(3)), "four files");
+    refused(&|s| s.push(s[5].clone()), "six files");
+    refused(&|s| s.swap(1, 2), "another order");
+    refused(&|s| s[4].grant = Grant::Rw, "a grant to write");
+    refused(&|s| s[4].guest = "/usr/lib/x".into(), "another guest path");
+    for (n, path) in [
+        (1, "/usr/lib/wsl/lib/nvidia-smi"),
+        (2, "/usr/lib/libcuda.so.1"),
+        (3, "/usr/lib/wsl/drivers/drv.2/libcuda.so.1.1"),
+        (4, "/usr/lib/wsl/drivers/drv.2/libnvdxgdmal.so.1"),
+        (5, "/usr/lib/wsl/drivers/nvcubins.bin"),
+    ] {
+        let change = |s: &mut Vec<Source>| {
+            s[n].path = path.into();
+            s[n].guest = path.into();
+        };
+        refused(&change, path);
+    }
+    let folder = |name: &str| {
+        let name = name.to_owned();
+        move |s: &mut Vec<Source>| {
+            for source in &mut s[3..] {
+                source.guest = source.guest.replace("drv.1", &name);
+                source.path = source.guest.clone().into();
+            }
+        }
+    };
+    refused(&folder("drv 1"), "a name with a space");
+    refused(&folder("a/drv.1"), "a folder below another");
+    refused(&folder(".."), "the folder above");
+    refused(&folder(&"d".repeat(129)), "a name too long");
+    // The builder refuses such a card itself.
     let spec = InferenceSpec {
-        kind: EngineKind::Card,
+        engine: card_of([DRIVER[0], DRIVER[1], DRIVER[2], DRIVER[3], "/etc/passwd"]),
         ..inference(&f)
     };
     let r = inference_argv(&f.common, &spec);
     assert!(
-        matches!(&r, Err(ArgvError::Forbidden(m)) if m.contains("no graphics card")),
+        matches!(&r, Err(ArgvError::Forbidden(m)) if m == why),
         "{r:?}"
     );
+}
+
+/// Neither engine's argv passes under the other's policy: the filter, the command, the device and
+/// the files all follow the kind.
+#[test]
+fn an_argv_for_one_kind_of_engine_is_refused_under_the_others_policy() {
+    let f = Fx::new();
+    let (card, card_policy) = card_base(&f);
+    let (processor, policy) = inference_base(&f);
+    assert_forbidden(&card, &policy, "the card's under the processor's");
+    assert_forbidden(&processor, &card_policy, "the processor's under the card's");
+    let filter = |a: &[String], from: &str, to: &str| -> Vec<String> {
+        a.iter().map(|t| t.replace(from, to)).collect()
+    };
+    let (plain, gpu) = ("seccomp-inference.json", "seccomp-inference-gpu.json");
+    for (a, p, b) in [
+        (&processor, &policy, filter(&processor, plain, gpu)),
+        (&card, &card_policy, filter(&card, gpu, plain)),
+    ] {
+        check_argv(a, p).unwrap();
+        let r = check_argv(&b, p);
+        assert!(
+            matches!(&r, Err(ArgvError::Forbidden(m)) if m.starts_with("--security-opt seccomp=")),
+            "{r:?}"
+        );
+    }
 }
 
 /// The option names in the engine's own help text (`images/engine/flags`): on each line that
@@ -354,15 +574,17 @@ fn the_pinned_engine_knows_every_option_of_the_inference_command() {
         assert!(!known.contains(&none), "{none}");
     }
     let f = Fx::new();
-    let a = inference_argv(&f.common, &inference(&f)).unwrap();
-    let at = a.iter().position(|x| x == "llama-server").unwrap();
-    let (used, unknown): (Vec<&str>, Vec<&str>) = a[at + 1..]
-        .iter()
-        .map(String::as_str)
-        .filter(|w| w.starts_with('-'))
-        .partition(|w| known.contains(w));
-    assert!(!used.is_empty(), "{a:?}");
-    assert_eq!(unknown, Vec::<&str>::new(), "{a:?}");
+    for spec in [inference(&f), on_the_card(&f)] {
+        let a = inference_argv(&f.common, &spec).unwrap();
+        let at = a.iter().position(|x| x == "llama-server").unwrap();
+        let (used, unknown): (Vec<&str>, Vec<&str>) = a[at + 1..]
+            .iter()
+            .map(String::as_str)
+            .filter(|w| w.starts_with('-'))
+            .partition(|w| known.contains(w));
+        assert!(!used.is_empty(), "{a:?}");
+        assert_eq!(unknown, Vec::<&str>::new(), "{a:?}");
+    }
 }
 
 // ---- the mount-link probe's argv (RT-FS-02) -------------------------------------------------
@@ -1766,8 +1988,9 @@ fn rt_sup_01_no_builder_argv_carries_a_forbidden_flag() {
             assert_forbidden(&spliced, &policy, &format!("{role:?} {extra:?}"));
         }
         // No builder's argv carries a `--device`, so only the option list can refuse one spliced
-        // in, never the once-only rule: a device node, and the GPU.
-        for device in ["/dev/kvm", "nvidia.com/gpu=all"] {
+        // in, never the once-only rule: a device node, and the GPU, also by the path that the engine
+        // on the graphics card gets.
+        for device in ["/dev/kvm", "nvidia.com/gpu=all", "/dev/dxg"] {
             assert_forbidden_by(
                 &with(&a, &["--device", device]),
                 &policy,

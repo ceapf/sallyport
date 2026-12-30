@@ -16,6 +16,7 @@ use sally_core::manifest::{
     Cpus, Duration as ManifestDuration, MountMode, NetworkMode, ValidatedManifest,
 };
 
+use super::card::DEVICE;
 use super::check::{Allowed, EnginePolicy, Grant, Source, check_argv};
 use super::commands::{PODMAN_TIMEOUT, RM_ATTEMPTS, RM_RETRY};
 use super::engine::{EngineKind, INFERENCE_PIDS, engine_command};
@@ -25,7 +26,7 @@ use super::oci::intent::{Built, Intent, Probe, Wanted};
 use super::scan::{GitScan, LaunchScan};
 use super::task::{TASK_VAR, Task};
 use super::types::{
-    ArgvError, CommonArgs, INSTALLATION_LABEL, ImageRef, InferenceSpec, OverlayDirs, Role,
+    ArgvError, CommonArgs, Engine, INSTALLATION_LABEL, ImageRef, InferenceSpec, OverlayDirs, Role,
     SessionPaths, WORKDIR, core_ulimit, input, msgqueue_ulimit, nofile_ulimit,
 };
 use super::unload::END_WAIT;
@@ -373,6 +374,12 @@ impl Argv {
     fn task(&mut self, task: &Task) {
         self.intent.task = Some(task.clone());
         self.push(["--env", TASK_VAR]);
+    }
+
+    /// The graphics card's device, by its own path and never by a name of the driver's tools.
+    fn device(&mut self) {
+        self.intent.mounts.push(Wanted::Device);
+        self.push(["--device", DEVICE]);
     }
 
     fn bind(&mut self, host: &str, guest: &str, access: &str) {
@@ -754,11 +761,12 @@ pub fn harness_build(
 
 /// The inference container (ARCHITECTURE §3.2, AMENDMENTS-01 §6.2): one read-only model file,
 /// its socket directory (a tmpfs of its own, where `llama-server` creates the socket), this
-/// launch's limits, and the engine's fixed command ([`engine_command`]).
+/// launch's limits, and the engine's fixed command ([`engine_command`]). For the graphics card the
+/// device and the driver's five files besides, each file read-only at its own path.
 ///
 /// # Errors
-/// As [`workspace_argv`]; [`ArgvError::Forbidden`] for the graphics card, for memory
-/// above three quarters of the host's, and for an empty context.
+/// As [`workspace_argv`]; [`ArgvError::Forbidden`] for memory above three quarters of the host's,
+/// for an empty context, and for a card whose files are not the five.
 pub fn inference_argv(c: &CommonArgs, s: &InferenceSpec) -> Result<Vec<String>, ArgvError> {
     inference_build(c, s).map(|b| b.argv)
 }
@@ -768,27 +776,32 @@ pub fn inference_argv(c: &CommonArgs, s: &InferenceSpec) -> Result<Vec<String>, 
 /// # Errors
 /// As [`inference_argv`].
 pub fn inference_build(c: &CommonArgs, s: &InferenceSpec) -> Result<Built, ArgvError> {
-    match s.kind {
-        EngineKind::Processor => {}
-        EngineKind::Card => {
-            return Err(ArgvError::Forbidden(
-                "an inference container gets no graphics card".into(),
-            ));
-        }
-    }
+    let kind = s.engine.kind();
     let name = format!("sp-infer-{}", s.session.as_str());
-    let mut a = Argv::begin(c, name, Role::Inference, s.kind)?;
+    let mut a = Argv::begin(c, name, Role::Inference, kind)?;
     a.tmpfs(SMALL_TMP, false);
     a.sockets_tmpfs();
     a.limits(INFERENCE_PIDS, s.cpus, s.memory.bytes());
     a.push(["--init", "--env-host=false"]);
     let backstop = backstop_secs(s.timeout)?;
     a.backstop(backstop);
+    let mut sources = vec![source(s.model.path(), MODEL_GUEST, Grant::Ro)];
+    match &s.engine {
+        Engine::Processor => {}
+        Engine::Card(card) => {
+            a.device();
+            for file in &card.files {
+                let path = path_arg(&file.path, "driver file")?;
+                a.bind(&path, &path, "ro");
+                sources.push(source(&file.path, &path, Grant::Ro));
+            }
+        }
+    }
     a.bind(&path_arg(s.model.path(), "model file")?, MODEL_GUEST, "ro");
-    a.run(&s.image, engine_command(s.context, s.cpus));
+    a.run(&s.image, engine_command(kind, s.context, s.cpus));
     a.finish(&Allowed {
         engine: Some(EnginePolicy {
-            kind: s.kind,
+            kind,
             memory: s.memory.bytes(),
             host_memory: s.host_memory.bytes(),
             pids: INFERENCE_PIDS,
@@ -799,7 +812,7 @@ pub fn inference_build(c: &CommonArgs, s: &InferenceSpec) -> Result<Built, ArgvE
             c,
             Role::Inference,
             NetworkMode::None,
-            vec![source(s.model.path(), MODEL_GUEST, Grant::Ro)],
+            sources,
             None,
             backstop,
         )

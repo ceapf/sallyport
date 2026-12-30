@@ -40,7 +40,7 @@ use crate::sandbox::images::Chosen;
 use crate::sandbox::infer_socket::{InstanceSocket, Refusals, dial};
 use crate::sandbox::infer_thread::{Asks, Way};
 use crate::sandbox::types::{
-    CheckedRuntime, InferenceSpec, Role, SessionPaths, UserIds, VerifiedModel,
+    CheckedRuntime, Engine, InferenceSpec, Role, SessionPaths, UserIds, VerifiedModel,
 };
 
 /// The audit event of a model handed to an engine, written before anything of its launch is
@@ -138,13 +138,18 @@ impl Launcher {
         let present = self.image_present(image).await?;
         labelled_engine(present.config())?;
         labelled_kind(present.config(), req.kind)?;
+        let engine = match req.kind {
+            EngineKind::Processor => Engine::Processor,
+            // Refused at admission too (TODO(#116)).
+            EngineKind::Card => return Err(LaunchError::GpuUnsupported),
+        };
         let bind = req.model.bind();
         let model_pin = HostPin::model(&bind, MODEL_GUEST);
         let spec = InferenceSpec {
             session: sid.clone(),
             model: bind,
             image: image.image().clone(),
-            kind: req.kind,
+            engine,
             context: req.context,
             cpus: req.cpus,
             memory: req.memory,

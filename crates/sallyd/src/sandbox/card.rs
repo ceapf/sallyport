@@ -231,6 +231,21 @@ fn driver(
     Ok((name, files))
 }
 
+/// Whether `paths` are the five files, in their order, of one driver's folder.
+pub(super) fn are_the_five(paths: &[&Path]) -> bool {
+    let [_, _, driver, _, _] = paths else {
+        return false;
+    };
+    let folder = driver.parent().and_then(Path::file_name);
+    let Some(name) = folder.and_then(|n| plain_name(n.as_encoded_bytes())) else {
+        return false;
+    };
+    let own = Path::new(DRIVERS_DIR).join(name);
+    let lib = LIB_FILES.map(|f| Path::new(LIB_DIR).join(f));
+    let want = lib.into_iter().chain(DRIVER_FILES.map(|f| own.join(f)));
+    want.eq(paths.iter().copied())
+}
+
 impl Card {
     /// Looks at the device again on the host, after `podman create`: it is still the one that was
     /// checked. Blocking.

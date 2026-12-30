@@ -9,7 +9,8 @@
 //! image must be the role's fixed command, the engine's included; every container carries exactly
 //! the conmon backstop `--timeout` its policy names (#92, RT-AG-16); an inference container
 //! carries exactly the memory, CPU and process limits its policy names, the memory at most three
-//! quarters of the host's; and no role gets a device. An unforeseen flag fails closed
+//! quarters of the host's; and no container gets a device but the engine on the graphics card,
+//! whose own rules are in `check_card.rs`. An unforeseen flag fails closed
 //! instead of slipping past a denylist. The red-team harness also
 //! greps argv for the forbidden flags; this is the same rule enforced in-process before launch
 //! (RT-SUP-01: each forbidden flag spliced into a builder's argv is refused).
@@ -24,6 +25,7 @@ use super::argv::{
     PROXY_URL, PROXY_VARS, SESSION_CA, SOCKETS_TMPFS, entry_command,
 };
 use super::budget::{HOST_SHARE_PERCENT, within_host_share};
+use super::check_card;
 use super::engine::{EngineKind, engine_command};
 use super::mount_probe::probe_prefix;
 use super::task::TASK_VAR;
@@ -34,7 +36,8 @@ use super::types::{
 
 /// Options written `--flag value`, as two tokens; `--flag=value` is refused, so the argv has one
 /// spelling and does not depend on how podman parses either form.
-const SPACE_FLAGS: [&str; 15] = [
+const SPACE_FLAGS: [&str; 16] = [
+    "--device",
     "--timeout",
     "--workdir",
     "--name",
@@ -170,7 +173,8 @@ pub struct Allowed {
 /// the engine's fixed one for this context and this CPU limit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EnginePolicy {
-    /// What the engine computes on: its seccomp profile follows from it.
+    /// What the engine computes on: its seccomp profile and its command follow from it, and the
+    /// card's has the device and the driver's files.
     pub kind: EngineKind,
     /// `--memory`, in bytes: at most three quarters of `host_memory`.
     pub memory: u64,
@@ -200,7 +204,7 @@ impl Allowed {
     }
 }
 
-fn forbid<T>(msg: impl Into<String>) -> Result<T, ArgvError> {
+pub(super) fn forbid<T>(msg: impl Into<String>) -> Result<T, ArgvError> {
     Err(ArgvError::Forbidden(msg.into()))
 }
 
@@ -218,6 +222,8 @@ pub fn check_argv(args: &[String], allowed: &Allowed) -> Result<(), ArgvError> {
         check_option(flag, value.as_deref(), allowed, &mut seen)?;
     }
     require(&seen, allowed.role)?;
+    let mounted = |guest: &str| seen.dests.contains(guest);
+    check_card::require_the_card(allowed, seen.count("--device"), mounted)?;
     // RT-SUP-01: silently dropped by podman if it has none, so its name is held here and its
     // value by the OCI config verifier (RT-SUP-04).
     if allowed.role == Role::Harness && !allowed.probe && !seen.env.contains(TASK_VAR) {
@@ -304,6 +310,7 @@ fn check_allowed(a: &Allowed) -> Result<(), ArgvError> {
     if a.probe && (!a.sources.is_empty() || a.scratch.is_some()) {
         return forbid("a probe policy must name no source and no scratch");
     }
+    check_card::check_policy(a)?;
     let paths = a.sources.iter().map(|s| s.path.as_path());
     let guests = a.sources.iter().map(|s| Path::new(&s.guest));
     let all = paths.chain(guests).chain(a.scratch.as_deref()).chain([
@@ -471,6 +478,7 @@ fn check_option(
         }
         ("--env", Some(v)) => env(v, a, seen),
         ("-v", Some(v)) => volume(v, a, seen),
+        ("--device", Some(v)) => check_card::check_device(v, a),
         _ => forbid(format!("podman option {flag} is not allowed here")),
     }
 }
@@ -777,7 +785,7 @@ fn require(seen: &Seen, role: Role) -> Result<(), ArgvError> {
 
 /// The image (digest-pinned) and the role's fixed command (AMENDMENTS-01 §2, §6.2): for the
 /// workspace and the harness, equal token for token to [`entry_command`] for the role and the
-/// network mode; for inference, to [`engine_command`] for the policy's context and CPU limit. No
+/// network mode; for inference, to [`engine_command`] for the policy's kind, context and CPU limit. No
 /// prefix, no pattern.
 fn check_tail(tail: &[String], a: &Allowed) -> Result<(), ArgvError> {
     let Some((image, cmd)) = tail.split_first() else {
@@ -790,7 +798,7 @@ fn check_tail(tail: &[String], a: &Allowed) -> Result<(), ArgvError> {
         Role::Inference => a
             .engine
             .as_ref()
-            .is_some_and(|e| cmd == engine_command(e.context, e.cpus)),
+            .is_some_and(|e| cmd == engine_command(e.kind, e.context, e.cpus)),
         Role::Workspace | Role::Harness => {
             entry_command(a.role, a.network).is_some_and(|fixed| cmd == fixed)
         }

@@ -2,7 +2,7 @@
 //! The engine takes settings from its command line, its environment and its config files, so all
 //! three are held: [`check_argv`](super::check_argv) compares the command with
 //! [`engine_command`], the config verifier refuses an image whose variables are not exactly
-//! [`IMAGE_ENV`], and the mount-link probe one that holds a file of [`barred_files`].
+//! [`image_env`], and the mount-link probe one that holds a file of [`barred_files`].
 
 use sally_core::manifest::Cpus;
 
@@ -40,17 +40,34 @@ const THREADS_MAX: u32 = 48;
 /// The engine's HTTP threads. By default it takes one per host CPU.
 const HTTP_THREADS: &str = "4";
 
-/// The variables an inference image declares: these and no other, each with this value. The engine
-/// takes settings from its environment (`LLAMA_ARG_*`), so an image must not be able to add one;
-/// and it is started by its bare name, so `PATH` picks the file that runs.
-pub(super) const IMAGE_ENV: [(&str, &str); 1] = [(
+/// The variables the processor's image declares ([`image_env`]).
+const PROCESSOR_ENV: [(&str, &str); 1] = [(
     "PATH",
     "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
 )];
+/// The same for the card's image. Its engine loads the driver's libraries, and the loader is told
+/// where WSL puts them; only the image says so, never the argv.
+const CARD_ENV: [(&str, &str); 2] = [
+    (
+        "PATH",
+        "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+    ),
+    ("LD_LIBRARY_PATH", "/usr/lib/wsl/lib"),
+];
+
+/// The variables an inference image for `kind` declares: these and no other, each with this value.
+/// The engine takes settings from its environment (`LLAMA_ARG_*`), so an image must not be able to
+/// add one; and it is started by its bare name, so `PATH` picks the file that runs.
+pub(super) const fn image_env(kind: EngineKind) -> &'static [(&'static str, &'static str)] {
+    match kind {
+        EngineKind::Processor => &PROCESSOR_ENV,
+        EngineKind::Card => &CARD_ENV,
+    }
+}
 
 /// The config files the engine reads before its environment and its command line, so that a key
 /// the command does not name would apply: the system's, and the user's below `HOME`. That is `/`
-/// here, since [`IMAGE_ENV`] lets no image set `HOME` or `XDG_CONFIG_HOME` and the config
+/// here, since [`image_env`] lets no image set `HOME` or `XDG_CONFIG_HOME` and the config
 /// verifier (`oci/process.rs`) then takes no other `HOME` from podman.
 const CONFIG_FILES: [&str; 2] = ["/etc/llama.cpp/config.ini", "/.config/llama.cpp/config.ini"];
 
@@ -89,13 +106,32 @@ fn engine_threads(cpus: Cpus) -> u32 {
     cpus.millis().div_ceil(1000).clamp(1, THREADS_MAX)
 }
 
+/// Where the engine puts the model: no layer on a card; or the whole of it on the one card it is
+/// told, and it ends when that card is not found, instead of going on with the processor. By
+/// default it would also change settings that were not given until the model fits the card.
+const fn placement(kind: EngineKind) -> &'static [&'static str] {
+    match kind {
+        EngineKind::Processor => &["-ngl", "0"],
+        EngineKind::Card => &[
+            "-ngl",
+            "all",
+            "--device",
+            "CUDA0",
+            "--split-mode",
+            "none",
+            "--fit",
+            "off",
+        ],
+    }
+}
+
 /// The engine's whole command, for a context of `context` cells and a CPU limit of `cpus`. The
 /// builder emits it and [`check_argv`](super::check_argv) compares every token with it. It always
 /// passes `-m` and never a flag granting file or network reach. It passes `--offline`: the
 /// engine's HTTP client cannot be left out of its build, and with that flag three of its download
 /// options, measured, make no request (PROBE_NOTES). `--memory` is computed for exactly this
 /// command, so it writes out:
-/// - no layer on a GPU, one slot, no cache of earlier prompts (`--cache-ram`, 8 GiB by default)
+/// - where the model goes ([`placement`]), one slot, no cache of earlier prompts (`--cache-ram`, 8 GiB by default)
 ///   and no context checkpoints (32 by default);
 /// - flash attention on, and the engine's own default batch sizes: the compute buffers follow
 ///   from them.
@@ -103,16 +139,10 @@ fn engine_threads(cpus: Cpus) -> u32 {
 /// It relies on the engine's defaults for the rest: a KV cache of type f16, which the estimate
 /// counts; the model's file mapped, not read into memory; no full-size cache for a model with a
 /// sliding window; and weights repacked for the CPU where the engine can.
-pub(super) fn engine_command(context: u32, cpus: Cpus) -> Vec<String> {
+pub(super) fn engine_command(kind: EngineKind, context: u32, cpus: Cpus) -> Vec<String> {
     let (context, threads) = (context.to_string(), engine_threads(cpus).to_string());
-    [
-        "llama-server",
-        "--host",
-        INFER_SOCKET,
-        "-m",
-        MODEL_GUEST,
-        "-ngl",
-        "0",
+    let start = ["llama-server", "--host", INFER_SOCKET, "-m", MODEL_GUEST];
+    let rest = [
         "-c",
         &context,
         "--jinja",
@@ -137,9 +167,12 @@ pub(super) fn engine_command(context: u32, cpus: Cpus) -> Vec<String> {
         "2048",
         "--ubatch-size",
         "512",
-    ]
-    .map(str::to_owned)
-    .to_vec()
+    ];
+    [&start[..], placement(kind), &rest[..]]
+        .concat()
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
 }
 
 #[cfg(test)]
@@ -170,19 +203,66 @@ mod tests {
         }
         let http: u32 = HTTP_THREADS.parse().unwrap();
         assert_eq!((http, INFERENCE_PIDS), (4, 64));
-        let command = engine_command(512, Cpus::from_millis(2500));
-        for pair in [
-            ["-t", "3"],
-            ["-tb", "3"],
-            ["--threads-http", "4"],
-            ["-c", "512"],
-        ] {
-            assert!(
-                command.windows(2).any(|w| w == pair),
-                "{pair:?}: {command:?}"
-            );
+        for kind in [EngineKind::Processor, EngineKind::Card] {
+            let command = engine_command(kind, 512, Cpus::from_millis(2500));
+            for pair in [
+                ["-t", "3"],
+                ["-tb", "3"],
+                ["--threads-http", "4"],
+                ["-c", "512"],
+            ] {
+                assert!(
+                    command.windows(2).any(|w| w == pair),
+                    "{pair:?}: {command:?}"
+                );
+            }
         }
         assert!(THREADS_MAX + http + 3 < INFERENCE_PIDS);
+        // The card's engine: the driver was seen to start 5 more (PROBE_NOTES).
+        assert!(THREADS_MAX + http + 3 + 5 < INFERENCE_PIDS);
+    }
+
+    /// The card's command is the processor's with another placement: the whole model on the first
+    /// card, on no other one, and no setting changed to make it fit.
+    #[test]
+    fn the_cards_command_differs_in_where_the_model_goes_alone() {
+        let of = |kind| engine_command(kind, 8192, Cpus::from_millis(4000));
+        let (processor, card) = (of(EngineKind::Processor), of(EngineKind::Card));
+        assert_eq!(processor[..5], card[..5]);
+        assert_eq!(processor[5..7], ["-ngl", "0"]);
+        let placed = [
+            "-ngl",
+            "all",
+            "--device",
+            "CUDA0",
+            "--split-mode",
+            "none",
+            "--fit",
+            "off",
+        ];
+        assert_eq!(card[5..13], placed);
+        assert_eq!(processor[7..], card[13..]);
+    }
+
+    /// Each image declares these variables and no other: the processor's one, and the card's two,
+    /// as `images/inference-gpu` writes them.
+    #[test]
+    fn an_images_variables_follow_its_kind() {
+        let path = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+        assert_eq!(image_env(EngineKind::Processor), [("PATH", path)]);
+        assert_eq!(
+            image_env(EngineKind::Card),
+            [("PATH", path), ("LD_LIBRARY_PATH", "/usr/lib/wsl/lib")]
+        );
+        let made = include_str!("../../../../images/inference-gpu/Containerfile");
+        let declared: Vec<&str> = made
+            .lines()
+            .filter_map(|l| l.strip_prefix("ENV "))
+            .collect();
+        let want = image_env(EngineKind::Card)
+            .iter()
+            .map(|(n, v)| format!("{n}={v}"));
+        assert_eq!(declared, want.collect::<Vec<_>>());
     }
 
     /// Only the engine reads config files, and both of its places are barred: `HOME` is `/`.
@@ -197,7 +277,6 @@ mod tests {
                 assert!(barred_files(role, kind).is_empty(), "{role:?} {kind:?}");
             }
         }
-        assert_eq!(IMAGE_ENV.map(|(name, _)| name), ["PATH"]);
     }
 
     /// The card's engine loads libraries, so its image is barred from the processor's two paths,

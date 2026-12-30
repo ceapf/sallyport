@@ -83,8 +83,11 @@ fn the_inference_image_holds_the_engine_on_its_path() {
         .filter(|l| !l.starts_with('#'))
         .collect();
     // What the build gives the image is exactly what a launch lets it declare.
-    let allowed = crate::sandbox::engine::IMAGE_ENV.map(|(name, value)| format!("{name}={value}"));
-    assert_eq!(variables, allowed);
+    let allowed = crate::sandbox::engine::image_env(EngineKind::Processor);
+    let allowed = allowed
+        .iter()
+        .map(|(name, value)| format!("{name}={value}"));
+    assert_eq!(variables, allowed.collect::<Vec<_>>());
     let [path] = variables[..] else {
         panic!("{variables:?}");
     };

@@ -72,8 +72,7 @@ pub struct Intent {
     pub image: String,
     /// The command after the image.
     pub command: Vec<String>,
-    /// What the engine of an inference container computes on, the processor in every other role: no
-    /// builder sets the card, and the verifier refuses it (#116).
+    /// What the engine of an inference container computes on, the processor in every other role.
     pub kind: EngineKind,
 }
 

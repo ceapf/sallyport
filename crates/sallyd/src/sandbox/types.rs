@@ -10,6 +10,7 @@ use sally_core::model::hash::Digest;
 use sally_core::config::{ConfigError, check_runtime_binary};
 use sally_core::manifest::{ByteSize, Cpus, Duration, is_pinned_image_ref};
 
+use super::card::Card;
 use super::engine::EngineKind;
 
 /// Why an argv could not be built.
@@ -391,6 +392,27 @@ impl OverlayDirs {
     }
 }
 
+/// What an engine computes on, with what that takes of the host: the whole model on the one or the
+/// other. An engine for the card cannot be asked for without the card that was found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Engine {
+    /// The processor.
+    Processor,
+    /// The graphics card, as it was found and checked.
+    Card(Box<Card>),
+}
+
+impl Engine {
+    /// Its kind.
+    #[must_use]
+    pub const fn kind(&self) -> EngineKind {
+        match self {
+            Self::Processor => EngineKind::Processor,
+            Self::Card(_) => EngineKind::Card,
+        }
+    }
+}
+
 /// One inference instance (ARCHITECTURE §3.2, AMENDMENTS-01 §6.2).
 #[derive(Debug, Clone)]
 pub struct InferenceSpec {
@@ -400,9 +422,8 @@ pub struct InferenceSpec {
     pub model: ModelBind,
     /// Inference image.
     pub image: ImageRef,
-    /// What the engine computes on: the whole model on the processor, or the whole of it on the
-    /// graphics card. The builder refuses the card (TODO(#116)).
-    pub kind: EngineKind,
+    /// What the engine computes on.
+    pub engine: Engine,
     /// `-c`, at least 1.
     pub context: u32,
     /// `--cpus`; the engine's threads follow from it.

@@ -13,7 +13,7 @@ use sally_core::audit::{AuditError, NewEntry};
 use sally_core::manifest::{AuditLevel, ByteSize, Cpus, Duration, ValidatedManifest};
 use sallyd::daemon::bundled::{Bundled, EngineImage, parse_lock};
 use sallyd::sandbox::{
-    AuditSink, CheckedRuntime, CleanupSchedule, CommonArgs, DiskFloor, EngineKind,
+    AuditSink, CheckedRuntime, CleanupSchedule, CommonArgs, DiskFloor, Engine, EngineKind,
     HARNESS_EXIT_EVENT, HarnessRequest, ImageRef, InferenceRequest, InferenceSpec, Installation,
     LaunchError, Launcher, LauncherParts, ModelBind, Podman, PodmanHost, ReserveError, Running,
     ScanLimits, SessionDirs, SessionId, SessionPaths, Sessions, TASK_VAR, UNLOAD_EVENT, UserIds,
@@ -195,7 +195,7 @@ pub fn engine_spec(id: &str, model: ModelBind) -> InferenceSpec {
         session: SessionId::parse(id).unwrap(),
         model,
         image: test_image(),
-        kind: EngineKind::Processor,
+        engine: Engine::Processor,
         context: 512,
         cpus: Cpus::from_millis(1000),
         memory: ENGINE_MEMORY,

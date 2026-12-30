@@ -116,13 +116,14 @@ fn rt_sup_04_the_cpu_inference_config_passes_and_a_tampered_one_is_refused() {
         );
         // The same name is created again next.
         assert!(podman(&["rm", "--force", &id]).status.success());
-        // A GPU intent is refused before the config is compared (M3, #116).
+        // The same container is no engine for the graphics card: its image does not declare what
+        // the card's does.
         let mut card = built.intent;
         card.kind = EngineKind::Card;
         let id = create_and_init(&x, built.argv).await;
         assert_eq!(
             mismatch_field(x.launcher.verify_config(&id, &card).await),
-            "linux.devices"
+            "process.env.LD_LIBRARY_PATH"
         );
         let _ = podman(&["rm", "--force", &id]);
     });

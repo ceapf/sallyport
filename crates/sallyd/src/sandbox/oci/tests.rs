@@ -287,6 +287,12 @@ fn good(i: &Intent, f: &Facts) -> Value {
     let path = declared.rfind(|x| x.starts_with("PATH="));
     let path = path.map_or(PATH, String::as_str).to_owned();
     let mut env = vec![path, "container=podman".to_owned()];
+    let declared = f.image.env.iter().flatten();
+    env.extend(
+        declared
+            .filter(|x| x.starts_with("LD_LIBRARY_PATH="))
+            .cloned(),
+    );
     env.extend(i.env.iter().map(|(n, v)| format!("{n}={v}")));
     env.extend(i.task.iter().map(|t| format!("SALLY_TASK={}", t.text())));
     let host = i.hostname.clone().unwrap_or_else(|| id()[..12].to_owned());
@@ -1239,13 +1245,16 @@ fn the_cgroup_path_seccomp_and_masked_paths_are_checked() {
     check(&v, &intent(), &facts()).unwrap();
 }
 
+/// The kind of engine says nothing in another role: a workspace gets no device by it.
 #[test]
-fn gpu_inference_is_refused_until_m3() {
+fn a_workspace_gets_no_graphics_card_by_the_engines_kind() {
     let mut i = intent();
     i.kind = EngineKind::Card;
     let f = facts();
+    check(&good(&i, &f), &i, &f).unwrap();
+    i.mounts.push(Wanted::Device);
     let e = check(&good(&i, &f), &i, &f).unwrap_err();
-    assert_eq!(e.field, "linux.devices");
+    assert_eq!(e.field, "mounts[/dev/dxg]");
 }
 
 /// Control for the harness: the config podman writes for its intent passes without the extra mount.

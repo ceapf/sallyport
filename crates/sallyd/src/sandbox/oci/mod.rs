@@ -28,7 +28,6 @@ use sally_core::text::escape_capped;
 
 use self::facts::Facts;
 use self::intent::Intent;
-use super::engine::EngineKind;
 
 /// Bytes of escaped text kept for each part of a [`Mismatch`].
 const PART_CAP: usize = 160;
@@ -74,11 +73,6 @@ pub(crate) fn ensure(ok: bool, field: &str, why: &str) -> Result<(), Mismatch> {
 /// # Errors
 /// The first [`Mismatch`].
 pub fn verify(bytes: &[u8], intent: &Intent, facts: &Facts) -> Result<(), Mismatch> {
-    ensure(
-        intent.kind == EngineKind::Processor,
-        "linux.devices",
-        "GPU inference is not verified before M3",
-    )?;
     // RT-AG-16 (#92): podman's record of the conmon backstop is the argv's.
     ensure(
         facts.paths.timeout == intent.timeout.unwrap_or(0),

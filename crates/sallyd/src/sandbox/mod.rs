@@ -15,6 +15,7 @@ pub mod card;
 mod cgroup;
 mod changes;
 mod check;
+mod check_card;
 mod commands;
 mod connect;
 mod dirs;
@@ -98,7 +99,7 @@ pub use scan::{GitScan, LaunchScan, Pin, PinKind, ScanError, ScanLimits, scan_mo
 pub use task::{TASK_VAR, Task};
 pub(crate) use types::CORE_LIMIT;
 pub use types::{
-    ArgvError, CheckedRuntime, CommonArgs, INSTALLATION_LABEL, ImageRef, InferenceSpec,
+    ArgvError, CheckedRuntime, CommonArgs, Engine, INSTALLATION_LABEL, ImageRef, InferenceSpec,
     Installation, ModelBind, ModelLease, OverlayDirs, Role, SessionId, SessionPaths, UserIds,
     VerifiedModel,
 };

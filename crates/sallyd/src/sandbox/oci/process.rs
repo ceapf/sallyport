@@ -7,7 +7,7 @@ use super::config::{Capabilities, Process, Rlimit, User};
 use super::facts::Facts;
 use super::intent::Intent;
 use super::{Mismatch, ensure};
-use crate::sandbox::engine::IMAGE_ENV;
+use crate::sandbox::engine::{EngineKind, image_env};
 use crate::sandbox::task::TASK_VAR;
 use crate::sandbox::types::{CORE_LIMIT, MSGQUEUE_LIMIT, NOFILE_LIMIT, Role, WORKDIR};
 
@@ -77,11 +77,11 @@ fn split(pair: &str) -> Option<(&str, &str)> {
     pair.split_once('=').filter(|(n, _)| !n.is_empty())
 }
 
-/// Refuses a variable an inference image declares that is not in [`IMAGE_ENV`], or has another
-/// value there. The refusal names the variable, never its value.
-fn check_engine_env(name: &str, value: &str) -> Result<(), Mismatch> {
+/// Refuses a variable an inference image declares that is not in [`image_env`] for its `kind`, or
+/// has another value there. The refusal names the variable, never its value.
+fn check_engine_env(kind: EngineKind, name: &str, value: &str) -> Result<(), Mismatch> {
     let field = format!("process.env.{name}");
-    match IMAGE_ENV.iter().find(|(n, _)| *n == name) {
+    match image_env(kind).iter().find(|(n, _)| *n == name) {
         None => Err(Mismatch::new(field, "an engine's image may not declare it")),
         Some((_, committed)) => ensure(
             *committed == value,
@@ -93,8 +93,8 @@ fn check_engine_env(name: &str, value: &str) -> Result<(), Mismatch> {
 
 /// What the environment must be: the image's `Env`, then `container=podman`, then the argv's
 /// `--env` pairs, then the harness's task, then `HOSTNAME` and `HOME` (the image's `HOME` if it
-/// sets one, else `/`). An inference image declares exactly what [`IMAGE_ENV`] holds, name and
-/// value.
+/// sets one, else `/`). An inference image declares exactly what [`image_env`] holds for the
+/// engine's kind, name and value.
 fn wanted_env<'a>(
     i: &'a Intent,
     f: &'a Facts,
@@ -104,12 +104,14 @@ fn wanted_env<'a>(
     for pair in f.image.env.as_deref().unwrap_or_default() {
         let (n, v) = split(pair).ok_or_else(|| Mismatch::new("image.Env", "not NAME=value"))?;
         if i.role == Role::Inference {
-            check_engine_env(n, v)?;
+            check_engine_env(i.kind, n, v)?;
         }
         want.insert(n, v);
     }
     if i.role == Role::Inference
-        && let Some((n, _)) = IMAGE_ENV.iter().find(|(n, _)| !want.contains_key(n))
+        && let Some((n, _)) = image_env(i.kind)
+            .iter()
+            .find(|(n, _)| !want.contains_key(n))
     {
         return Err(Mismatch::new(
             format!("process.env.{n}"),
