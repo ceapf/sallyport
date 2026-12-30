@@ -148,7 +148,7 @@ tests_of() { printf '%s: %s mutants, the whole file (its tests changed: %s)' "$1
 no_line() { printf '%s: %s mutants, the whole file (it changed, by no line that has a mutant)' "$1" "$2"; }
 unlisted() { printf "%s: changed, but in no list and no listed file's test: no run" "$1"; }
 beside() { printf '%s: has no tests of its own, and tests beside it changed: no run' "$1"; }
-nothing="no listed file and no test of one changed since $base"
+nothing="no mutation run for what changed since $base"
 
 plan "nothing changed" 0 "$nothing"
 echo 'fn n() {} // MUT' >>"$D/part.rs"
@@ -197,8 +197,34 @@ printf 'fn a() {} // MUT\n' >"$C/deny/a.rs"
 plan "the whole module of tests is gone" 0 "$(tests_of "$C/deny/a.rs" 1 "$C/deny/a.rs")"
 rm "$D/own.rs"
 printf 'fn m() {} // MUT\n#[cfg(test)]\nmod side_tests;\n' >"$D/lib.rs"
-plan "the test file is gone" 0 "$(unlisted "$D/own.rs")
-$(no_line "$D/lib.rs" 1)"
+plan "the test file is gone" 0 "$(not_own part.rs side.rs sub/mod.rs sub/y.rs kit.rs)
+$(for f in lib.rs bare.rs sub/x.rs kit/x.rs; do tests_of "$D/$f" 1 "$D/own.rs"; echo; done)"
+# Gone beside a change of the code: the file itself, and one that it declared, which stands there still.
+rm "$D/part_tests.rs"
+printf 'fn p() {} // MUT\nfn q() {} // MUT\nfn n() {} // MUT\nmod inner;\n#[cfg(all(test, unix))]\nmod more;\n' >"$D/part.rs"
+plan "a test file is gone, and the code changed" 0 "$(beside "$D/bare.rs")
+$(in_both "$D/part.rs" 1 "$D/deep.rs, $D/part_tests.rs")"
+# Of a file whose change runs, too, it is said that tests which may hold it changed.
+echo 'fn u() {}' >>"$D/sub/both.rs"
+echo 'fn n() {} // MUT' >>"$D/sub/y.rs"
+plan "a file, and tests of its module" 0 "$D/sub/y.rs: tests of its module changed, none of its own: only its change runs
+$(tests_of "$D/sub/mod.rs" 1 "$D/sub/both.rs")
+$(tests_of "$D/sub/x.rs" 1 "$D/sub/both.rs")
+$(in_change "$D/sub/y.rs" 1)"
+echo 'fn u() {}' >>"$D/sub/both.rs"
+echo 'fn n() {} // MUT' >>"$D/sub/mod.rs"
+plan "a mod.rs and its tests, which are its own" 0 "$D/sub/y.rs: tests of its module changed, none of its own: no run
+$(in_both "$D/sub/mod.rs" 1 "$D/sub/both.rs")
+$(tests_of "$D/sub/x.rs" 1 "$D/sub/both.rs")"
+echo 'fn u() {}' >>"$D/deep.rs"
+echo 'fn n() {} // MUT' >>"$D/bare.rs"
+plan "a file with no tests, and tests beside it" 0 "$D/bare.rs: has no tests of its own, and tests beside it changed: only its change runs
+$(tests_of "$D/part.rs" 2 "$D/deep.rs")
+$(in_change "$D/bare.rs" 1)"
+# The gate takes no run without a mutant, so a file that holds none is named.
+echo 'const Z: u8 = 1;' >"$D/kit/x.rs"
+plan "a file without a mutant" 0 "$D/kit/x.rs: holds no mutant: no run (it changed, by no line that has a mutant)
+$nothing"
 printf '// Words.\nfn c() {} // MUT\nconst K: u8 = 2;\n' >"$D/bare.rs"
 plan "a line with no mutant" 0 "$(no_line "$D/bare.rs" 1)"
 echo 'fn u() {}' >>"$D/part/more.rs"
@@ -243,7 +269,7 @@ printf 'MUTANTS_WIDE_NEW_2 = %s/loose.rs\nMUTANTS_WIDE_PACKAGE_NEW_2 = daemon\nm
 plan "a new list" 0 "$D/loose.rs: 1 mutants, the whole file (it is new in its list)"
 sed 's/bare\.rs //' Makefile >"$tmp/Makefile" && cp "$tmp/Makefile" Makefile
 plan "a file leaves its list" 0 "$D/bare.rs: taken off its list: no run
-no listed file and no test of one changed since $base"
+no mutation run for what changed since $base"
 base="$old"
 git reset -q --hard "$base"
 

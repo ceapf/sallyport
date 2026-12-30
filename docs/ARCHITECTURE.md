@@ -3365,8 +3365,9 @@ Before a merge, `make mutants-diff` (`scripts/mutants_diff.py`) runs only the mu
 that the branch changes, through the same targets, so by the same lists, limits and gate. A listed
 file runs whole if only its tests changed, if no line of its change has a mutant, if it is new in
 its list, or if no mutant of its change could be built. If its code and its tests both changed, only
-the change's mutants run, and the plan names the tests. What else changed in the crates of the lists
-or in the settings of the runs is named and does not run. A mutant in an unchanged line that a changed
+the change's mutants run, and the plan names the tests. What else changed in the crates of the
+lists, in `.cargo/mutants.toml`, in `.config/nextest.toml` or in the lists' test arguments is named
+and does not run. A mutant in an unchanged line that a changed
 function no longer catches shows only in the nightly, which runs every list whole.
 
 The nightly also runs `loaded-repeat` (#141): RT-AG-09's bombs binary, 10 repeats beside one
