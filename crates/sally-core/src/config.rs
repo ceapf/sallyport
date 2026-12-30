@@ -1,9 +1,10 @@
 //! `config.toml`: host-side settings that are not part of any manifest (ARCHITECTURE §3.1).
 //!
-//! Strict like manifests (`deny_unknown_fields`), small, and parsed from trusted user files. The
-//! one security-relevant setting today is the OCI runtime: Sallyport passes
-//! `--runtime <sandbox.runtime_path>` on every `podman` call so it never depends on the distro
-//! `crun`, which is the release build and never gets security updates (AMENDMENTS-02 B5).
+//! Strict like manifests (`deny_unknown_fields`), small, and parsed from trusted user files. Two
+//! parts bear on security. The OCI runtime: Sallyport passes `--runtime <sandbox.runtime_path>` on
+//! every `podman` call so it never depends on the distro `crun`, which is the release build and
+//! never gets security updates (AMENDMENTS-02 B5). And `[gpu]`: which models may use the graphics
+//! card, whose drivers an engine reaches.
 //!
 //! Blocking I/O: [`check_runtime_binary`] calls `stat`/`realpath`; async callers use
 //! `spawn_blocking`.
@@ -58,7 +59,7 @@ pub struct RecordingConfig {
 }
 
 /// `[gpu]`: what a session that asks for the graphics card (`model.gpu_layers: all`) may have of
-/// it. Neither has a default, and without either no session gets the card.
+/// it. Neither has a default, and unless both are set no session gets the card.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct GpuConfig {
@@ -71,7 +72,7 @@ pub struct GpuConfig {
     pub models: Vec<Digest>,
 }
 
-/// `gpu.memory`. 0 is refused: it reads as "no limit" elsewhere.
+/// `gpu.memory`. 0 is refused: podman reads a memory limit of 0 as none.
 fn card_memory<'de, D: Deserializer<'de>>(d: D) -> Result<Option<ByteSize>, D::Error> {
     let memory = ByteSize::deserialize(d)?;
     if memory.bytes() == 0 {
@@ -80,8 +81,8 @@ fn card_memory<'de, D: Deserializer<'de>>(d: D) -> Result<Option<ByteSize>, D::E
     Ok(Some(memory))
 }
 
-/// `gpu.models`; a wrong entry is named by its place. One named twice is refused: with one of the
-/// two taken out, the model would still be allowed.
+/// `gpu.models`; a text that is no digest is named by its place. One named twice is refused: with
+/// one of the two taken out, the model would still be allowed.
 fn card_models<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Digest>, D::Error> {
     let mut models = Vec::new();
     for (i, text) in Vec::<String>::deserialize(d)?.iter().enumerate() {
@@ -152,6 +153,15 @@ pub enum ConfigError {
     },
 }
 
+/// What is wrong, and then where. The parser's own text has it the other way round and shows the
+/// whole line, twice as long as a long list: a log that cuts its values would lose the reason.
+fn why_first(e: &toml::de::Error) -> String {
+    let (shown, why) = (e.to_string(), e.message());
+    let shown = shown.trim_end();
+    let place = shown.strip_suffix(why).unwrap_or(shown);
+    format!("{why}\n{place}").trim_end().to_owned()
+}
+
 /// Parses `config.toml` text.
 ///
 /// # Errors
@@ -161,7 +171,7 @@ pub fn parse_config(text: &str) -> Result<Config, ConfigError> {
     if text.len() > MAX_CONFIG_BYTES {
         return Err(ConfigError::TooLarge);
     }
-    let config: Config = toml::from_str(text).map_err(|e| ConfigError::Parse(e.to_string()))?;
+    let config: Config = toml::from_str(text).map_err(|e| ConfigError::Parse(why_first(&e)))?;
     if config.sandbox.runtime == RuntimeKind::Runsc {
         return Err(ConfigError::Invalid {
             field: "sandbox.runtime",

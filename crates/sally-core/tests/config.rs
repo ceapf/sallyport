@@ -240,7 +240,18 @@ fn a_wrong_value_for_the_card_refuses_the_file_by_name() {
     ] {
         let e = parse_config(&format!("[gpu]\nmemory = {value}\n")).unwrap_err();
         let e = e.to_string();
-        assert!(e.contains(why) && e.contains("memory"), "{value}: {e}");
+        // What is wrong, and then the line, which names the setting.
+        assert!(e.contains(why), "{value}: {e}");
+        let line = format!("line 2, column 10\n  |\n2 | memory = {value}\n");
+        assert!(e.contains(&line), "{value}: {e}");
+    }
+    // Entries that are no texts, and a text in the place of the list.
+    for (models, why) in [
+        ("[1]", "expected a string"),
+        ("\"aa\"", "expected a sequence"),
+    ] {
+        let e = parse_config(&format!("[gpu]\nmodels = {models}\n")).unwrap_err();
+        assert!(e.to_string().contains(why), "{models}: {e}");
     }
     for bad in [
         "a".repeat(63),
@@ -259,6 +270,19 @@ fn a_wrong_value_for_the_card_refuses_the_file_by_name() {
     assert!(e.to_string().contains(want), "{e}");
     let e = parse_config("[gpu]\nmemroy = \"4GiB\"\n").unwrap_err();
     assert!(e.to_string().contains("unknown field `memroy`"), "{e}");
+}
+
+/// The reason comes before the line it is about, and once: a list on one line can be longer than
+/// what a log keeps of a value.
+#[test]
+fn a_parse_error_says_what_is_wrong_before_it_shows_the_line() {
+    let mut models: Vec<String> = (0..100).map(|n| format!("\"{n:064x}\"")).collect();
+    models.push("\"x\"".to_owned());
+    let e = parse_config(&format!("[gpu]\nmodels = [{}]\n", models.join(", "))).unwrap_err();
+    let (e, why) = (e.to_string(), "gpu.models[100]: a model digest is");
+    assert!(e.starts_with(&format!("config.toml: {why}")), "{e}");
+    assert_eq!(e.matches(why).count(), 1, "{e}");
+    assert!(e.contains("line 2, column 10"), "{e}");
 }
 
 #[test]
