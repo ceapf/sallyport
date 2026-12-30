@@ -21,11 +21,16 @@ bad() {
 }
 
 # The stand-in for `cargo mutants --list … --file F [--in-diff D]`: F's lines with MUT, or those of
-# them that D adds. FAKE_CARGO=broken fails.
+# them that D adds. For `cargo mutants --list-files --package P --file F`: F, but for UNREACHED.
+# FAKE_CARGO=broken fails.
 mkdir -p "$tmp/bin"
 cat >"$tmp/bin/cargo" <<'EOF'
 #!/usr/bin/env bash
 [ "${FAKE_CARGO:-}" != broken ] || { echo "no such crate" >&2; exit 1; }
+if [ "$1 $2 $3 $5" = "mutants --list-files --package --file" ]; then
+  [ "$6" = "${UNREACHED:-}" ] || echo "$6"
+  exit
+fi
 [ "$1 $2" = "mutants --list" ] || { echo "called with $*" >&2; exit 1; }
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -225,6 +230,14 @@ $(in_change "$D/bare.rs" 1)"
 echo 'const Z: u8 = 1;' >"$D/kit/x.rs"
 plan "a file without a mutant" 0 "$D/kit/x.rs: holds no mutant: no run (it changed, by no line that has a mutant)
 $nothing"
+# One that cargo-mutants does not reach has none either: it stays, and its target says so in red.
+echo 'const Z: u8 = 1;' >"$D/kit/x.rs"
+UNREACHED="$D/kit/x.rs" plan "a file that is not reached" 0 "$(no_line "$D/kit/x.rs" 0)"
+echo 'fn u() {}' >>"$D/sub/both.rs"
+printf 'fn y() {} // MUT\nfn n() {} // MUT\n#[cfg(test)]\nmod tests {\n    fn t() {}\n}\n' >"$D/sub/y.rs"
+plan "a file, a test inside it, and tests of its module" 0 "$(tests_of "$D/sub/mod.rs" 1 "$D/sub/both.rs")
+$(tests_of "$D/sub/x.rs" 1 "$D/sub/both.rs")
+$(in_both "$D/sub/y.rs" 1 "$D/sub/y.rs")"
 printf '// Words.\nfn c() {} // MUT\nconst K: u8 = 2;\n' >"$D/bare.rs"
 plan "a line with no mutant" 0 "$(no_line "$D/bare.rs" 1)"
 echo 'fn u() {}' >>"$D/part/more.rs"
