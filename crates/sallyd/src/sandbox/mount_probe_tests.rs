@@ -331,6 +331,30 @@ fn the_probe_argv_leaves_out_every_bind_and_takes_the_probe_name() {
     );
 }
 
+/// A device is never given to the probe, among the options as two tokens; behind the image the
+/// token is the command's. Without its value nothing else is taken with it.
+#[test]
+fn the_probe_argv_leaves_every_device_out() {
+    let args = strings(&[
+        "create",
+        "--device",
+        "/dev/dxg",
+        "--init",
+        "--device",
+        "/dev/kvm",
+        "img@sha256:x",
+        "--device",
+        "CUDA0",
+    ]);
+    let probe = |args: &[String]| probe_argv(args, "sp-probe-infer-1", "img@sha256:x");
+    let want = ["create", "--init", "img@sha256:x", "--device", "CUDA0"];
+    assert_eq!(probe(&args), strings(&want));
+    assert_eq!(
+        probe(&strings(&["create", "--device"])),
+        strings(&["create"])
+    );
+}
+
 /// The probe's argv has every variable of the real one but the harness's task, which is dropped by
 /// its whole name alone and only among the options.
 #[test]

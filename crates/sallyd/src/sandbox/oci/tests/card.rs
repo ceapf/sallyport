@@ -154,6 +154,10 @@ fn only_the_cards_engine_is_meant_to_have_the_device_and_has_it_once() {
     assert_eq!(why(&twice, &f), once);
 
     let walked = |i: &Intent| mounts::destinations(i).iter().any(|d| d == DXG);
+    let mut paths = mounts::destinations(&i);
+    paths.sort();
+    let keys: Vec<String> = mounts::wanted(&i, &f).unwrap().into_keys().collect();
+    assert_eq!(paths, keys, "each path once, and no other");
     assert!(walked(&i));
     assert!(!walked(&inference().0));
 }

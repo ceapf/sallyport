@@ -58,16 +58,21 @@ fn walked(root: &Path) -> (Walk, Walk) {
     (at("l/lib"), at("d/drivers"))
 }
 
-fn driver_at(root: &Path, owners: &[u32]) -> Result<(String, Vec<DriverFile>), CardError> {
+fn driver_at(root: &Path, owners: &[u32]) -> Result<(String, [DriverFile; 5]), CardError> {
     let (lib, drivers) = walked(root);
     driver(&lib, &drivers, owners)
+}
+
+fn fifo(at: &Path) {
+    let mode = Mode::from_raw_mode(0o444);
+    rustix::fs::mknodat(rustix::fs::CWD, at, FileType::Fifo, mode, 0).unwrap();
 }
 
 /// The text of a `gpu-driver` refusal, without the fixed words before it.
 fn driver_said<T: std::fmt::Debug>(r: Result<T, CardError>) -> String {
     match r.unwrap_err() {
         CardError::Driver(why) => why,
-        e @ CardError::Unsupported(_) => panic!("{e:?}"),
+        e => panic!("{e:?}"),
     }
 }
 
@@ -75,7 +80,7 @@ fn driver_said<T: std::fmt::Debug>(r: Result<T, CardError>) -> String {
 fn unsupported_said<T: std::fmt::Debug>(r: Result<T, CardError>) -> String {
     match r.unwrap_err() {
         CardError::Unsupported(why) => why,
-        e @ CardError::Driver(_) => panic!("{e:?}"),
+        e => panic!("{e:?}"),
     }
 }
 
@@ -132,6 +137,12 @@ fn each_refusal_has_its_reason_and_says_what_to_do_first() {
     assert_eq!(
         e.to_string(),
         "gpu: restart WSL after an update of the graphics driver: x"
+    );
+    let e = CardError::Container("x".to_owned());
+    assert_eq!(e.reason(), "mount-mismatch");
+    assert_eq!(
+        e.to_string(),
+        "the root of the engine's container cannot be opened: x"
     );
 }
 
@@ -618,6 +629,13 @@ fn what_leaves_wsl_unproven_is_named_before_the_driver() {
 
 const NULL: &str = "/dev/null";
 
+/// What is only looked at is never opened: the device above all, whose open the driver sees.
+#[test]
+fn what_is_looked_at_is_not_opened() {
+    assert!(ENTRY.contains(OFlags::PATH | OFlags::NOFOLLOW));
+    assert!(FOLDER.contains(OFlags::PATH | OFlags::DIRECTORY));
+}
+
 /// A card of the five files of [`host`] below `root`, with `/dev/null` for its device.
 fn card_at(root: &Path) -> Card {
     let (folder, files) = driver_at(root, &us()).unwrap();
@@ -763,13 +781,22 @@ fn a_driver_file_that_changed_after_its_check_is_refused() {
         std::fs::remove_file(path).unwrap();
         assert!(said().contains("in the container: No such file"));
         symlink(&aside, path).unwrap();
-        assert!(said().contains("in the container: Too many levels of symbolic links"));
+        assert_eq!(said(), other);
         std::fs::remove_file(path).unwrap();
         std::fs::create_dir(path).unwrap();
         assert_eq!(said(), other);
         std::fs::remove_dir(path).unwrap();
+        // It is not opened to be read: that would wait for a writer.
+        fifo(path);
+        assert_eq!(said(), other);
+        std::fs::remove_file(path).unwrap();
         std::fs::rename(&aside, path).unwrap();
         assert_eq!(in_ours(&card), Ok(()), "control: the old file is back");
+
+        // The same inode number on another filesystem is another file.
+        let mut moved = card.clone();
+        moved.files[n].dev += 1;
+        assert_eq!(driver_said(in_ours(&moved)), other);
     }
 }
 
@@ -794,9 +821,9 @@ fn the_files_are_looked_for_in_the_containers_root_alone() {
         said.contains("/dev/null in the container: No such file"),
         "{said}"
     );
-    let said = unsupported_said(card.check_at(held(&inside), Path::new(NULL)));
-    assert!(
-        said.contains("the container's root: No such file"),
-        "{said}"
-    );
+    let e = card.check_at(held(&inside), Path::new(NULL)).unwrap_err();
+    assert_eq!(e.reason(), "mount-mismatch");
+    let said = e.to_string();
+    let want = "the root of the engine's container cannot be opened: No such file";
+    assert!(said.starts_with(want), "{said}");
 }

@@ -30,6 +30,15 @@
 //! | the driver's folder: none, two, a name that is not plain, one that cannot be looked into, too many entries | `gpu-driver` |
 //! | one of the five files: missing, a link, no regular file, another owner, writable by others, unreadable, too large, of another length when read than when judged | `gpu-driver` |
 //!
+//! And when they are compared again, on the host and in the container ([`Card::recheck_host`],
+//! [`Card::check_in_container`]):
+//!
+//! | What | Reason |
+//! |---|---|
+//! | the device: another one, or refused as above | `gpu-unsupported` |
+//! | one of the five files: another one, other content, or refused as above | `gpu-driver` |
+//! | the container's root cannot be opened | `mount-mismatch` |
+//!
 //! A file that is written with the same length while it is read is not noticed: its hash is of what
 //! was read, and a later comparison finds the difference. Nor is what is mounted or put over a path
 //! afterwards; the identities are for that.
@@ -81,6 +90,9 @@ pub enum CardError {
     /// The driver's folder, a folder above it or one of the files is not as it must be.
     #[error("gpu: restart WSL after an update of the graphics driver: {0}")]
     Driver(String),
+    /// The container cannot be looked into: its init has ended, say.
+    #[error("the root of the engine's container cannot be opened: {0}")]
+    Container(String),
 }
 
 impl CardError {
@@ -90,6 +102,8 @@ impl CardError {
         match self {
             Self::Unsupported(_) => "gpu-unsupported",
             Self::Driver(_) => "gpu-driver",
+            // The reason of every other thing in a container that is not what was pinned.
+            Self::Container(_) => "mount-mismatch",
         }
     }
 }
@@ -126,7 +140,7 @@ pub struct Card {
     /// The name of the driver's folder.
     pub folder: String,
     /// The five files: the two of WSL's own folder, then the three of the driver's.
-    pub files: Vec<DriverFile>,
+    pub files: [DriverFile; 5],
 }
 
 /// Where the card is looked for, and what is asked of it.
@@ -191,7 +205,7 @@ fn driver(
     lib: &Walk,
     drivers: &Walk,
     owners: &[u32],
-) -> Result<(String, Vec<DriverFile>), CardError> {
+) -> Result<(String, [DriverFile; 5]), CardError> {
     for step in lib.above.iter().chain(&drivers.above) {
         step.owned(owners)?;
     }
@@ -205,13 +219,15 @@ fn driver(
         path,
     };
     folder.owned(owners)?;
-    let mut files = Vec::new();
-    for name in LIB_FILES {
-        files.push(take(&lib.last, name, owners)?);
-    }
-    for name in DRIVER_FILES {
-        files.push(take(&folder, name, owners)?);
-    }
+    let [core, cuda] = LIB_FILES;
+    let [driver, dma, code] = DRIVER_FILES;
+    let files = [
+        take(&lib.last, core, owners)?,
+        take(&lib.last, cuda, owners)?,
+        take(&folder, driver, owners)?,
+        take(&folder, dma, owners)?,
+        take(&folder, code, owners)?,
+    ];
     Ok((name, files))
 }
 
@@ -247,7 +263,7 @@ impl Card {
     ///
     /// # Errors
     /// [`CardError::Unsupported`] for the device, [`CardError::Driver`] for the first file that is
-    /// another one, has other content, or cannot be read; [`CardError::Unsupported`] too if the
+    /// another one, has other content, or cannot be read; [`CardError::Container`] if the
     /// container's root cannot be opened.
     pub fn check_in_container(&self, proc_dir: impl AsFd) -> Result<(), CardError> {
         self.check_at(proc_dir, Path::new(DEVICE))
@@ -256,7 +272,7 @@ impl Card {
     /// [`check_in_container`](Self::check_in_container) with the device at `device`.
     fn check_at(&self, proc_dir: impl AsFd, device: &Path) -> Result<(), CardError> {
         let root = sally_core::fd::openat(proc_dir, "root", FOLDER, Mode::empty())
-            .map_err(|e| CardError::Unsupported(format!("the container's root: {e}")))?;
+            .map_err(|e| CardError::Container(e.to_string()))?;
         let at = inside(device);
         self.same_device(pin(in_root(&root, device, ENTRY), &at)?, &at)?;
         self.files_in(&root)
@@ -272,13 +288,18 @@ impl DriverFile {
     /// What is at its path in `root` is this file, with the content that was checked.
     fn same_in(&self, root: &OwnedFd) -> Result<(), CardError> {
         let refused = |why: &str| CardError::Driver(format!("{}: {why}", inside(&self.path)));
-        // As in `take`: what is there is judged below, and the open must not wait for it.
-        let fd =
-            in_root(root, &self.path, OFlags::NONBLOCK).map_err(|e| refused(&e.to_string()))?;
-        let st = rustix::fs::fstat(&fd).map_err(|e| refused(&e.to_string()))?;
-        if (st.st_dev, st.st_ino) != (self.dev, self.ino) {
-            return Err(refused("not the file that was checked"));
-        }
+        let open = |flags| {
+            let fd = in_root(root, &self.path, flags).map_err(|e| refused(&e.to_string()))?;
+            let st = rustix::fs::fstat(&fd).map_err(|e| refused(&e.to_string()))?;
+            if (st.st_dev, st.st_ino) == (self.dev, self.ino) {
+                Ok((fd, st))
+            } else {
+                Err(refused("not the file that was checked"))
+            }
+        };
+        // Looked at first: to open another thing, a device say, could do something by itself.
+        open(ENTRY)?;
+        let (fd, st) = open(OFlags::NONBLOCK)?;
         let size = file_size(&st).map_err(|e| refused(&e))?;
         let digest = hash(std::fs::File::from(fd), size).map_err(|e| refused(&e))?;
         if digest == self.digest {

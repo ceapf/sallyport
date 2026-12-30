@@ -394,11 +394,11 @@ all three. The list was measured and is a constant. `find_card` finds and checks
   opened beneath the one before with no link followed. A file is a regular one of at most 256 MiB,
   opened on its folder's mount and hashed. On the `9p` mount the owner and mode are no defence:
   Windows decides what is behind it. The files are trusted as the kernel is.
-- They are compared again before anything runs: the device on the host after `podman create`, and the
-  device and every file in the container's own root after `podman init`. Each must be the object
-  that was checked (the device by its number too), and each file is hashed again. Another device is
-  `gpu-unsupported`; another file, or other content in the same one, is `gpu-driver`. A change
-  during the session is not seen.
+- `Card` compares them again, for a launch to call before anything runs: `recheck_host` the device,
+  after `podman create`, and `check_in_container` the device and every file in the container's own
+  root, after `podman init`. Each must be the object that was checked (the device by its number
+  too), and each file is hashed again. Another device is `gpu-unsupported`; another file, or other
+  content in the same one, is `gpu-driver`. A change during the session is not seen.
 - The config verifier (§3.5) knows the device as one mount of its own kind, for the card's engine
   alone and exactly once: `/dev/dxg` bound from `/dev/dxg`, with the options that podman was seen to
   write for a `--device` (`slave`, `nosuid`, `noexec`, `rw`, `rbind`) and no other. It has no

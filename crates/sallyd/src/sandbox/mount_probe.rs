@@ -144,15 +144,17 @@ pub fn probe_name(name: &str, role: Role) -> Option<String> {
         .map(|id| format!("{}{id}", probe_prefix(role)))
 }
 
-/// The probe argv: the real container's `args` with every `-v` pair and the harness's task left
-/// out and the `--name` value replaced by `probe`; from the `image` token on, unchanged.
+/// The probe argv: the real container's `args` with every `-v` pair, every `--device` pair and the
+/// harness's task left out and the `--name` value replaced by `probe`; from the `image` token on,
+/// unchanged. So the walk finds at a device's path what the image has there, and refuses a device
+/// that it holds itself.
 #[must_use]
 pub fn probe_argv(args: &[String], probe: &str, image: &str) -> Vec<String> {
     let mut out = Vec::with_capacity(args.len());
     let mut it = args.iter();
     while let Some(tok) = it.next() {
         match tok.as_str() {
-            "-v" => {
+            "-v" | "--device" => {
                 it.next();
             }
             // The probe never runs its command: it gets no task (RT-SUP-04).

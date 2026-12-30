@@ -10,8 +10,9 @@
 //! - [`seccomp`]: the filter derived from the embedded profile, compared by content.
 //!
 //! Scope: workspace, harness and CPU inference. Of an engine on the graphics card [`mounts`] knows
-//! the device and the driver's files; its filter and its image's variables are not held yet, so it
-//! is refused as a whole. TODO(#116).
+//! the device, and holds the driver's files as any other read-only bind of the intent; which files
+//! those are, its filter and its image's variables are not held yet, so it is refused as a whole.
+//! TODO(#116).
 
 pub mod config;
 pub mod facts;
