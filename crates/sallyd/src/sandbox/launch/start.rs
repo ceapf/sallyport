@@ -10,10 +10,11 @@
 //!    gone whatever the walk found. Any failure refuses the launch;
 //! 3. `podman create` (the container name is recorded first, so a failed launch removes it even
 //!    when `create` printed no id), and its image id compared with the probe's;
-//! 4. re-check every pin on the host (RT-FS-26);
+//! 4. re-check every pin on the host (RT-FS-26), and for an engine on the graphics card its device;
 //! 5. `podman init` with Sallyport's empty mounts file ([`Podman::spec_args`]): the runtime builds
 //!    the mounts but runs nothing;
-//! 6. compare every bind pin inside the container's mount namespace (RT-FS-26);
+//! 6. compare every bind pin inside the container's mount namespace (RT-FS-26), and for an engine
+//!    on the card its device and its driver's files, each file hashed again (`sandbox/card.rs`);
 //! 7. the OCI config verifier (Task 14, RT-SUP-04), last before start, so the config read is the
 //!    one started;
 //! 8. for a workspace, its free-space floor starts (RT-AG-09, `sandbox/floor.rs`); `podman start`
@@ -32,10 +33,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use rustix::fd::OwnedFd;
 use sally_core::manifest::{AuditLevel, ValidatedManifest};
 use serde_json::Value;
 
-use super::error::running_as;
+use super::error::{naming_the_card, running_as};
 use super::parts::{
     CleanupTries, Ended, EndedSlot, HandOff, HostPin, Made, OnDrop, Owner, Subject, Unwind,
     Unwound, containers_gone, free_claim_once, lost_detail, made_name, on_drop,
@@ -49,6 +51,7 @@ use crate::daemon::startup::check_core_pattern;
 use crate::egress::net::EgressHandle;
 use crate::egress::thread::Kept;
 use crate::llm::engine::Loss;
+use crate::sandbox::card::Card;
 use crate::sandbox::cgroup::cgroup_root;
 use crate::sandbox::commands::container_id;
 use crate::sandbox::ending::{Ending, Stand};
@@ -82,6 +85,9 @@ pub(super) enum Recheck {
     Scan(LaunchScan, Arc<ValidatedManifest>),
     /// The objects a harness or inference launch binds (its socket directory, the model blob).
     Pins(Vec<HostPin>),
+    /// The model blob of an engine on the graphics card, and that card. Its device and its driver's
+    /// files are no pins: the card compares them itself, with its own refusals.
+    Card(HostPin, Box<Card>),
 }
 
 impl Recheck {
@@ -90,6 +96,29 @@ impl Recheck {
         match self {
             Self::Scan(scan, _) => scan.bind_expects(),
             Self::Pins(pins) => pins.iter().map(HostPin::expect).collect(),
+            Self::Card(model, _) => vec![model.expect()],
+        }
+    }
+
+    /// Step 4, blocking: everything pinned is on the host as it was, the card's device too.
+    fn on_the_host(&self) -> Result<(), LaunchError> {
+        match self {
+            Self::Scan(scan, v) => Ok(scan.recheck_host(v)?),
+            Self::Pins(pins) => Ok(pins.iter().try_for_each(HostPin::recheck)?),
+            Self::Card(model, card) => {
+                model.recheck()?;
+                Ok(card.recheck_host()?)
+            }
+        }
+    }
+
+    /// Step 6, blocking: the card's device and its driver's files are, in the container whose
+    /// `/proc/<pid>` is `init_dir`, the ones that were found, each file with the same content.
+    /// Nothing to do without a card.
+    fn card_inside(&self, init_dir: &OwnedFd) -> Result<(), LaunchError> {
+        match self {
+            Self::Scan(..) | Self::Pins(_) => Ok(()),
+            Self::Card(_, card) => Ok(card.check_in_container(init_dir)?),
         }
     }
 }
@@ -807,17 +836,18 @@ impl Launcher {
         let out = self.create(built.argv, built.intent.task.as_ref()).await?;
         let container = container_id(&out)?;
         self.same_image(&container, &probe_image).await?;
-        blocking(move || match recheck {
-            Recheck::Scan(scan, v) => Ok(scan.recheck_host(&v)?),
-            Recheck::Pins(pins) => Ok(pins.iter().try_for_each(HostPin::recheck)?),
-        })
-        .await?;
+        let recheck = blocking(move || recheck.on_the_host().map(|()| recheck)).await?;
         let init_at = tokio::time::Instant::now();
         self.run("init", self.podman.spec_args("init", &container))
             .await?;
         let pid = self.init_pid(&container).await?;
         let id = container.clone();
-        let opened = blocking(move || inside(pid, &id, &expect, role)).await?;
+        let opened = blocking(move || {
+            let opened = inside(pid, &id, &expect, role)?;
+            recheck.card_inside(&opened.init_dir)?;
+            Ok(opened)
+        })
+        .await?;
         let Inside {
             init_dir,
             observed,
@@ -844,7 +874,9 @@ impl Launcher {
         self.run("start", self.podman.spec_args("start", &container))
             .await?;
         tokio::time::sleep(START_GRACE).await;
-        self.confirm_running(&container, pid).await?;
+        self.confirm_running(&container, pid)
+            .await
+            .map_err(|e| naming_the_card(e, built.intent.kind))?;
         Ok(Started {
             container,
             init_pid: pid,

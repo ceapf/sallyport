@@ -628,11 +628,11 @@ fn stopping_the_harness_keeps_the_session_and_frees_its_claim() {
     });
 }
 
-/// GPU inference is refused first, before its session is looked at; then an instance outside a
-/// live session is refused `no-session`: with no directories, and with a session's directories
+/// An instance outside a live session is refused `no-session`, on the processor and on the graphics
+/// card, for which none is looked for then: with no directories, and with a session's directories
 /// there that never went live. Each is audited with the session, and runs no podman command.
 #[test]
-fn an_instance_is_refused_for_a_gpu_first_then_outside_a_live_session() {
+fn an_instance_is_refused_outside_a_live_session_whatever_it_computes_on() {
     let (dir, _cleanup) = scratch("i-none");
     rt().block_on(async {
         let x = Lx::with_podman(|real| logging_podman(&dir, real));
@@ -651,25 +651,28 @@ fn an_instance_is_refused_for_a_gpu_first_then_outside_a_live_session() {
             );
             assert_eq!(logged(&dir), built, "no podman command ran");
         };
-        let mut card = x.inference(x.model(), "i-none");
-        card.kind = EngineKind::Card;
-        let e = x.launcher.launch_inference(card).await.unwrap_err();
-        assert!(matches!(e, LaunchError::GpuUnsupported), "{e:?}");
-        refused(&e, "gpu-unsupported");
-        let none = x.inference(x.model(), "i-none");
-        let e = x.launcher.launch_inference(none).await.unwrap_err();
-        assert!(matches!(e, LaunchError::NoSession(_)), "{e:?}");
-        refused(&e, "no-session");
+        let kinds = [EngineKind::Processor, EngineKind::Card];
+        let instance = |kind| {
+            let mut req = x.inference(x.model(), "i-none");
+            req.kind = kind;
+            x.launcher.launch_inference(req)
+        };
+        for kind in kinds {
+            let e = instance(kind).await.unwrap_err();
+            assert!(matches!(e, LaunchError::NoSession(_)), "{kind:?}: {e:?}");
+            refused(&e, "no-session");
+        }
         // Its directories alone do not make a session live.
         let paths = x.paths("i-none");
         let _dirs = sallyd::sandbox::SessionDirs::create(&paths, &x.xdg, &[], 0).unwrap();
-        let never_live = x.inference(x.model(), "i-none");
-        let e = x.launcher.launch_inference(never_live).await.unwrap_err();
-        assert!(
-            matches!(e, LaunchError::Instance(InstanceClaimError::NotLive(_))),
-            "{e:?}"
-        );
-        refused(&e, "no-session");
+        for kind in kinds {
+            let e = instance(kind).await.unwrap_err();
+            assert!(
+                matches!(e, LaunchError::Instance(InstanceClaimError::NotLive(_))),
+                "{kind:?}: {e:?}"
+            );
+            refused(&e, "no-session");
+        }
     });
 }
 

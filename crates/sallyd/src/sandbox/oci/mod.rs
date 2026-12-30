@@ -9,10 +9,10 @@
 //! - [`process`], [`linux`], [`mounts`]: the comparisons;
 //! - [`seccomp`]: the filter derived from the embedded profile, compared by content.
 //!
-//! Scope: workspace, harness and CPU inference. Of an engine on the graphics card [`mounts`] knows
-//! the device, and holds the driver's files as any other read-only bind of the intent; which files
-//! those are, its filter and its image's variables are not held yet, so it is refused as a whole.
-//! TODO(#116).
+//! Scope: every role, and both kinds of engine. For the one on the graphics card the kind in the
+//! intent picks its filter and its image's variables; [`mounts`] knows its device, and holds the
+//! driver's files as any other read-only bind of the intent. Which files those are is the argv
+//! gate's (`check_card.rs`), and what is behind them the card's own check (`card.rs`).
 
 pub mod config;
 pub mod facts;

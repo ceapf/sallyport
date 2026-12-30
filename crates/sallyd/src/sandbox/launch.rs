@@ -48,6 +48,7 @@ use crate::egress::net::{
 
 use super::argv::workspace_build;
 use super::budget::session_cost;
+use super::card::FindCard;
 use super::dirs::{DirError, MadeDirs, SessionDirs, staged_indices};
 use super::disk::DiskFloor;
 use super::ending::{Ending, Endings, Handing, Heard, Stand};
@@ -435,6 +436,9 @@ pub struct LauncherParts {
     /// [`crate::daemon::startup::CORE_PATTERN`], tests a file of their own, since only root sets
     /// the host's.
     pub core_pattern: PathBuf,
+    /// How a launch of an engine on the graphics card finds it: `sallyd` passes
+    /// [`super::card::find_card`], tests an answer of their own, since few hosts have a card.
+    pub find_card: FindCard,
 }
 
 /// Launches and tears down sandboxes for one `sallyd`. Shared as `Arc<Launcher>`.
@@ -458,6 +462,7 @@ pub struct Launcher {
     cleanup: CleanupSchedule,
     spawner: Arc<dyn LaunchSpawner>,
     core_pattern: PathBuf,
+    find_card: FindCard,
     /// By role and id (every role's container has its session's id), the containers
     /// this launcher is removing and has not confirmed gone: a failed launch's probe or
     /// container (in before the first cleanup try, out once both are confirmed gone, never at
@@ -537,6 +542,7 @@ impl Launcher {
             cleanup: p.cleanup,
             spawner: p.spawner,
             core_pattern: p.core_pattern,
+            find_card: p.find_card,
             unfinished: Unconfirmed::default(),
             kept_leases: Mutex::new(BTreeMap::new()),
             walks: Arc::new(tokio::sync::Semaphore::new(1)),

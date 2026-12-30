@@ -48,6 +48,7 @@ fn launch_into(x: &mut Lx, audit: Arc<dyn AuditSink>) -> CrashReceiver {
         spawner: x.steps.clone(),
         notes: Arc::new(Notes::open(&notes).unwrap()),
         core_pattern: "/proc/sys/kernel/core_pattern".into(),
+        find_card: no_card,
     });
     crashes
 }

@@ -50,6 +50,14 @@ fn the_daemons_launches_read_the_hosts_own_core_pattern() {
     );
 }
 
+/// A launch on the graphics card looks for it on the host itself, with every check that has.
+#[test]
+fn the_daemons_launches_find_the_hosts_own_card() {
+    let choices = daemon_choices(1 << 20, PathBuf::from("/nonexistent/secrets"));
+    let hosts: FindCard = crate::sandbox::card::find_card;
+    assert!(std::ptr::fn_addr_eq(choices.find_card, hosts));
+}
+
 /// RT-SUP-06: both storage roots read at start join the daemon's storage denylist entries,
 /// after the defaults, and the check reaches the launcher unchanged, verdict included.
 #[test]

@@ -15,7 +15,7 @@ use super::types::Role;
 pub enum EngineKind {
     /// The processor.
     Processor,
-    /// The graphics card. No launch takes it yet (TODO(#116)).
+    /// The graphics card. No session asks for it yet (TODO(#116)).
     Card,
 }
 

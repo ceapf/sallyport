@@ -10,6 +10,7 @@ use crate::daemon::bundled::EngineCommit;
 use crate::daemon::startup::StartError;
 use crate::egress::inject::CredentialsError;
 use crate::egress::net::EgressError;
+use crate::sandbox::card::CardError;
 use crate::sandbox::dirs::DirError;
 use crate::sandbox::engine::{EngineKind, KIND_LABEL};
 use crate::sandbox::images::ContractFault;
@@ -159,9 +160,10 @@ pub enum LaunchError {
     /// private.
     #[error("session directory: {0}")]
     NoSession(#[source] DirError),
-    /// GPU inference is refused until M3 (TODO(#116)): only CPU inference launches.
-    #[error("gpu: GPU inference is not supported yet; only CPU inference launches")]
-    GpuUnsupported,
+    /// The graphics card, or its driver, is not as the engine on it needs it, or is no longer what
+    /// was checked. The launch never goes on with the processor instead.
+    #[error(transparent)]
+    Card(#[from] CardError),
     /// A bundled image was built for another contract than this `sallyd`'s, or does not say which
     /// ([`ContractFault`]).
     #[error(
@@ -237,7 +239,9 @@ impl LaunchError {
     #[must_use]
     pub(crate) fn event(&self) -> &'static str {
         match self {
-            Self::MountMismatch(_) => "sandbox.mount_mismatch",
+            Self::MountMismatch(_) | Self::Card(CardError::Container(_)) => {
+                "sandbox.mount_mismatch"
+            }
             Self::ConfigMismatch(_) => "sandbox.config_mismatch",
             Self::Scan(_)
             | Self::Claims(_)
@@ -259,7 +263,7 @@ impl LaunchError {
             | Self::Harness(_)
             | Self::Instance(_)
             | Self::NoSession(_)
-            | Self::GpuUnsupported
+            | Self::Card(CardError::Unsupported(_) | CardError::Driver(_))
             | Self::ImageMismatch { .. }
             | Self::EngineMismatch(_)
             | Self::EngineKind(_)
@@ -306,7 +310,7 @@ impl LaunchError {
             Self::Harness(HarnessClaimError::Claimed(_)) => "overlap",
             Self::Instance(InstanceClaimError::Busy(_)) => "model-busy",
             Self::Instance(InstanceClaimError::StuckThreads(_)) => "stuck-threads",
-            Self::GpuUnsupported => "gpu-unsupported",
+            Self::Card(e) => e.reason(),
             Self::ImageMismatch { .. } => "image-mismatch",
             Self::EngineMismatch(_) | Self::EngineKind(_) => "engine-mismatch",
             Self::Pin(_) => "mount-changed",
@@ -354,12 +358,15 @@ pub struct RoleStopError {
     pub error: LaunchError,
 }
 
-/// GPU inference stays refused until M3 (TODO(#116)): the first check of an
-/// inference launch.
-pub(super) fn cpu_only(kind: EngineKind) -> Result<(), LaunchError> {
-    match kind {
-        EngineKind::Processor => Ok(()),
-        EngineKind::Card => Err(LaunchError::GpuUnsupported),
+/// Why an engine that computes on `kind` did not start: one on the card that is not running after
+/// its start names the card as a possible cause, since such an engine ends by itself when it cannot
+/// use the card, and says why to nobody.
+pub(super) fn naming_the_card(e: LaunchError, kind: EngineKind) -> LaunchError {
+    match (e, kind) {
+        (LaunchError::NotRunning(why), EngineKind::Card) => LaunchError::NotRunning(format!(
+            "{why}; the graphics card or its driver may be the cause"
+        )),
+        (e, EngineKind::Card | EngineKind::Processor) => e,
     }
 }
 

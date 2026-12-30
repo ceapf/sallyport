@@ -57,6 +57,7 @@ use crate::egress::net::EgressStarter;
 use crate::oplog::Oplog;
 use crate::rpc::control::{Control, ControlParts};
 use crate::rpc::record::Recorder;
+use crate::sandbox::card::{FindCard, find_card};
 use crate::sandbox::storage::StorageCheck;
 use crate::sandbox::{
     AuditSink, CheckedRuntime, CleanupSchedule, DirError, DiskFloor, Installation, LaunchError,
@@ -363,6 +364,8 @@ struct DaemonChoices {
     spawner: Arc<dyn LaunchSpawner>,
     /// Where each launch reads what the host does with core dumps: the kernel's own file.
     core_pattern: PathBuf,
+    /// How a launch finds the graphics card: on this host, as WSL gives it.
+    find_card: FindCard,
 }
 
 /// What `serve` chooses for its launcher, given the raised descriptor limit `nofile` and the
@@ -382,6 +385,7 @@ fn daemon_choices(nofile: u64, secrets_file: PathBuf) -> DaemonChoices {
         cleanup: CleanupSchedule::PRODUCTION,
         spawner: Arc::new(TokioSpawner),
         core_pattern: PathBuf::from(super::startup::CORE_PATTERN),
+        find_card,
     }
 }
 
@@ -491,6 +495,7 @@ async fn serve(
         cleanup,
         spawner,
         core_pattern,
+        find_card,
     } = daemon_choices(nofile, dirs.paths.secrets_file());
     let notes = open_notes(lock).await?;
     let launcher = Launcher::new(LauncherParts {
@@ -514,6 +519,7 @@ async fn serve(
         spawner,
         notes: Arc::clone(&notes),
         core_pattern,
+        find_card,
     });
     // Before the sweep, whose entries are of the same sessions.
     settle_notes(log, notes, &audit).await?;

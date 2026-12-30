@@ -153,8 +153,7 @@ fn a_missing_harness_image_names_its_field() {
 
 /// A harness or instance outside a live session, or without its
 /// directories, is `no-session`; a second harness is `overlap`; an instance while the model
-/// slot is held is `model-busy`, naming the container; GPU inference and a changed pin each
-/// have their own reason.
+/// slot is held is `model-busy`, naming the container; a changed pin has its own reason.
 #[test]
 fn role_refusals_have_their_own_reasons() {
     let not_live = LaunchError::from(HarnessClaimError::NotLive("s".into()));
@@ -177,13 +176,6 @@ fn role_refusals_have_their_own_reasons() {
     });
     assert_eq!(dirs.reason(), "no-session");
     assert_eq!(dirs.detail(), "session directory: /d: gone");
-    assert!(cpu_only(EngineKind::Processor).is_ok());
-    assert!(matches!(
-        cpu_only(EngineKind::Card),
-        Err(LaunchError::GpuUnsupported)
-    ));
-    assert_eq!(LaunchError::GpuUnsupported.reason(), "gpu-unsupported");
-    assert_eq!(LaunchError::GpuUnsupported.event(), "sandbox.refuse");
     let pin = LaunchError::from(PinError {
         path: "/p".into(),
         msg: "moved".into(),
@@ -191,6 +183,60 @@ fn role_refusals_have_their_own_reasons() {
     assert_eq!(pin.reason(), "mount-changed");
     assert_eq!(pin.event(), "sandbox.refuse");
     assert_eq!(pin.detail(), "pinned path: /p: moved");
+}
+
+/// A card that cannot be used refuses the launch with the card's own reason and text. A container
+/// whose root cannot be opened is a mount mismatch, as for every other thing pinned in it.
+#[test]
+fn a_card_that_cannot_be_used_refuses_with_its_own_reason() {
+    let text = || "why".to_owned();
+    for (e, event, reason) in [
+        (
+            CardError::Unsupported(text()),
+            "sandbox.refuse",
+            "gpu-unsupported",
+        ),
+        (CardError::Driver(text()), "sandbox.refuse", "gpu-driver"),
+        (
+            CardError::Container(text()),
+            "sandbox.mount_mismatch",
+            "mount-mismatch",
+        ),
+    ] {
+        let said = e.to_string();
+        let e = LaunchError::from(e);
+        assert_eq!((e.event(), e.reason()), (event, reason));
+        assert_eq!(e.detail(), said);
+    }
+}
+
+/// An engine on the card that is not running after its start names the card as a possible cause,
+/// since it ends by itself when it cannot use it. The processor's text, and every other error's,
+/// stay as they are.
+#[test]
+fn an_engine_on_the_card_that_ended_at_once_names_the_card() {
+    let ended = || LaunchError::NotRunning("state \"false 0\"".into());
+    let told = |e, kind| {
+        let e = naming_the_card(e, kind);
+        (e.reason(), e.to_string())
+    };
+    let plain = "the container is not running after start: state \"false 0\"";
+    assert_eq!(
+        told(ended(), EngineKind::Processor),
+        ("not-running", plain.to_owned())
+    );
+    assert_eq!(
+        told(ended(), EngineKind::Card),
+        (
+            "not-running",
+            format!("{plain}; the graphics card or its driver may be the cause")
+        )
+    );
+    let other = LaunchError::Internal("x".into());
+    assert_eq!(
+        told(other, EngineKind::Card),
+        ("internal", "internal: x".to_owned())
+    );
 }
 
 /// The commit in `images.lock` and the one in the image's label `sallyport.engine-commit` are

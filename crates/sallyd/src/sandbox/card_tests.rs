@@ -639,6 +639,24 @@ fn card_at(root: &Path) -> Card {
     }
 }
 
+/// The entry of a load says which driver ran: the name of its folder, and each of the five files
+/// with the SHA-256 of what it held.
+#[test]
+fn a_loads_entry_names_the_drivers_folder_and_the_hash_of_each_file() {
+    let (_s, root) = place("load-entry");
+    host(&root);
+    let hash = |name: &str| sha(name).as_hex().to_owned();
+    let files = serde_json::json!({
+        "libdxcore.so": hash("libdxcore.so"),
+        "libcuda.so.1": hash("libcuda.so.1"),
+        "libcuda.so.1.1": hash("libcuda.so.1.1"),
+        "libnvdxgdmal.so.1": hash("libnvdxgdmal.so.1"),
+        "nvcubins.bin": hash("nvcubins.bin"),
+    });
+    let want = [("driver", "drv.1".into()), ("driver_files", files)];
+    assert_eq!(card_at(&root).load_args(), want);
+}
+
 fn held(path: &Path) -> OwnedFd {
     sally_core::fd::open(path, FOLDER, Mode::empty()).unwrap()
 }

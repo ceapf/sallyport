@@ -1,5 +1,6 @@
 //! What an engine on the graphics card is given of the host, found and checked: the one device and
-//! five files of the driver, as WSL mounts them. No launch uses it yet (TODO(#116)).
+//! five files of the driver, as WSL mounts them. The launch of such an engine finds them, names them
+//! in its `infer.load` entry and compares them again (`launch/inference.rs`, `launch/start.rs`).
 //!
 //! - **The list is a constant** (`LIB_FILES`, `DRIVER_FILES`): measured, all of it required. Each
 //!   file is handed over by itself, never a folder.
@@ -176,6 +177,9 @@ fn wsl() -> Places<'static> {
     }
 }
 
+/// How a launch finds the card: [`find_card`], or a test's own answer.
+pub type FindCard = fn() -> Result<Card, CardError>;
+
 /// Finds the device and the driver's files on this host and checks them. Reads each file once,
 /// about 110 MB in all. Performs blocking I/O, on the `9p` mount for as long as Windows takes.
 ///
@@ -247,6 +251,22 @@ pub(super) fn are_the_five(paths: &[&Path]) -> bool {
 }
 
 impl Card {
+    /// What the `infer.load` entry says of the driver: the name of its folder, and the SHA-256 of
+    /// each of the five files by the file's name.
+    #[must_use]
+    pub fn load_args(&self) -> [(&'static str, serde_json::Value); 2] {
+        let named = |file: &DriverFile| {
+            let name = file.path.file_name().unwrap_or(file.path.as_os_str());
+            let hash = file.digest.as_hex().into();
+            (name.to_string_lossy().into_owned(), hash)
+        };
+        let files: serde_json::Map<_, _> = self.files.iter().map(named).collect();
+        [
+            ("driver", self.folder.as_str().into()),
+            ("driver_files", files.into()),
+        ]
+    }
+
     /// Looks at the device again on the host, after `podman create`: it is still the one that was
     /// checked. Blocking.
     ///

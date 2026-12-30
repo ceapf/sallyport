@@ -1,4 +1,4 @@
-//! The CPU inference launch (#123): GPU inference is refused first (TODO(#116), M3). An
+//! The inference launch (#123): one engine, on the processor or on the graphics card. An
 //! instance belongs to a live session and carries that session's id: `sp-infer-<id>`, its
 //! mount-link probe `sp-probe-infer-<id>`, and entries that name the session with role
 //! `inference`. The request carries the session's directories and no id of its own: the id is
@@ -21,12 +21,18 @@
 //! which the workspace launch wrote for every role, and its socket directory is a tmpfs inside
 //! its container. The model blob is pinned, re-checked on the host after `create` and compared
 //! inside the container after `init`.
+//!
+//! An engine on the card is given one device and five files of its driver besides (`card.rs`). They
+//! are found and checked once the slot is claimed, before `infer.load`, which names the driver; the
+//! device is looked at again after `create`, and the device and each file inside the container after
+//! `init`. A card that cannot be used refuses the launch: nothing goes on with the processor
+//! instead. No session asks for one yet (`session/model.rs`; TODO(#116)).
 
 use std::sync::Arc;
 
 use sally_core::manifest::{AuditLevel, ByteSize, Cpus, Duration};
 
-use super::error::{cpu_only, known_engine, labelled_engine, labelled_kind};
+use super::error::{known_engine, labelled_engine, labelled_kind};
 use super::parts::{HostPin, Subject, role_containers};
 use super::start::{Extra, Prepared, Recheck, Request, RoleRunning};
 use super::{LaunchError, Launcher, Progress, blocking};
@@ -58,7 +64,7 @@ pub struct InferenceRequest {
     pub model: VerifiedModel,
     /// The inference image, with the engine commit its lock names.
     pub image: EngineImage,
-    /// What the engine computes on: the card is refused `gpu-unsupported` until M3 (TODO(#116)).
+    /// What the engine computes on; the image must be that kind's.
     pub kind: EngineKind,
     /// `-c`, at least 1.
     pub context: u32,
@@ -75,17 +81,18 @@ pub struct InferenceRequest {
 }
 
 impl Launcher {
-    /// Launches the CPU inference container of a live session and starts it once every check
+    /// Launches the inference container of a live session and starts it once every check
     /// passed, through the one launch path. The work runs in its own task, like
     /// [`Launcher::launch_workspace`].
     ///
     /// # Errors
-    /// [`LaunchError`]: [`LaunchError::GpuUnsupported`] first for a GPU request, then
-    /// [`LaunchError::EngineMismatch`] for the lock's commit, then `no-session` for a session that
-    /// is not live and `model-busy` while the model slot is held. After the claim, `infer.load`
-    /// and the image's lookup come the image's own labels: [`LaunchError::ImageMismatch`] for the
-    /// contract, then [`LaunchError::EngineMismatch`], then [`LaunchError::EngineKind`]; otherwise
-    /// as for the harness.
+    /// [`LaunchError`]: [`LaunchError::EngineMismatch`] for the lock's commit first, then
+    /// `no-session` for a session that is not live and `model-busy` while the model slot is held.
+    /// After the claim, for an engine on the card, [`LaunchError::Card`] if there is none to use.
+    /// After `infer.load` and the image's lookup come the image's own labels:
+    /// [`LaunchError::ImageMismatch`] for the contract, then [`LaunchError::EngineMismatch`], then
+    /// [`LaunchError::EngineKind`]; otherwise as for the harness, and [`LaunchError::Card`] again
+    /// for a card or a driver that is no longer the one that was found.
     pub async fn launch_inference(
         self: &Arc<Self>,
         req: InferenceRequest,
@@ -97,15 +104,13 @@ impl Launcher {
         self.spawn_role(Request::Inference(req), work).await
     }
 
-    /// Step 0: CPU only, an engine the model checks know, the session's directories checked, then
-    /// the model slot claimed (only while the session is live). The claim comes last, with no
+    /// Step 0: an engine the model checks know, the session's directories checked, then the model slot claimed (only while the session is live). The claim comes last, with no
     /// await after it, so a launch task cut short here never holds the slot without the guard
     /// that frees it.
     pub(super) async fn admit_inference(
         &self,
         req: &InferenceRequest,
     ) -> Result<Chosen, LaunchError> {
-        cpu_only(req.kind)?;
         known_engine(req.image.commit())?;
         let paths = req.paths.clone();
         blocking(move || check_instance_dirs(&paths).map_err(LaunchError::NoSession)).await?;
@@ -113,11 +118,11 @@ impl Launcher {
         Ok(Chosen::bundled(req.image.image().clone()))
     }
 
-    /// `infer.load` for the model first (SI-4: before anything of the launch is made); then the
-    /// image found and its own labels checked, the contract's, the engine's and its kind's, the
-    /// model's bind taken from its hand-off, the argv built. The model's lease
-    /// goes with the launch, so the library refuses to remove the model until the container is
-    /// gone.
+    /// The card found, for an engine on it; then `infer.load` for the model (SI-4: before anything
+    /// of the launch is made); then the image found and its own labels checked, the contract's, the
+    /// engine's and its kind's, the model's bind taken from its hand-off, the argv built. The
+    /// model's lease goes with the launch, so the library refuses to remove the model until the
+    /// container is gone.
     pub(super) async fn prepare_inference(
         &self,
         req: &InferenceRequest,
@@ -130,21 +135,25 @@ impl Launcher {
         progress.lease = Some(req.model.lease());
         let sid = req.paths.id();
         let subject = Subject(sid.clone());
+        let engine = self.engine(req.kind).await?;
+        let mut loaded = load_args(req).to_vec();
+        if let Engine::Card(card) = &engine {
+            loaded.extend(card.load_args());
+        }
         self.audit(
-            subject.entry(LOAD_EVENT, Role::Inference, load_args(req)),
+            subject.entry(LOAD_EVENT, Role::Inference, loaded),
             req.level,
         )
         .await?;
         let present = self.image_present(image).await?;
         labelled_engine(present.config())?;
         labelled_kind(present.config(), req.kind)?;
-        let engine = match req.kind {
-            EngineKind::Processor => Engine::Processor,
-            // Refused at admission too (TODO(#116)).
-            EngineKind::Card => return Err(LaunchError::GpuUnsupported),
-        };
         let bind = req.model.bind();
         let model_pin = HostPin::model(&bind, MODEL_GUEST);
+        let recheck = match &engine {
+            Engine::Processor => Recheck::Pins(vec![model_pin]),
+            Engine::Card(card) => Recheck::Card(model_pin, card.clone()),
+        };
         let spec = InferenceSpec {
             session: sid.clone(),
             model: bind,
@@ -167,9 +176,22 @@ impl Launcher {
             floor: None,
             image: present,
             built,
-            recheck: Recheck::Pins(vec![model_pin]),
+            recheck,
         };
         Ok((prepared, Extra::Role(None)))
+    }
+
+    /// What an engine of `kind` computes on. The card is looked for and checked anew for each
+    /// launch, for as long as reading the driver's files takes.
+    async fn engine(&self, kind: EngineKind) -> Result<Engine, LaunchError> {
+        match kind {
+            EngineKind::Processor => Ok(Engine::Processor),
+            EngineKind::Card => {
+                let find = self.find_card;
+                let card = blocking(move || Ok(find()?)).await?;
+                Ok(Engine::Card(Box::new(card)))
+            }
+        }
     }
 }
 
@@ -218,7 +240,7 @@ impl RoleRunning {
     }
 }
 
-/// The args of a model's `infer.load` entry: what the hand-off checked, the image it is loaded
+/// The args of a model's `infer.load` entry, but for the card's (`Card::load_args`): what the hand-off checked, the image it is loaded
 /// into with the engine commit its lock names, and what the engine is given.
 fn load_args(req: &InferenceRequest) -> [(&'static str, serde_json::Value); 9] {
     let e = req.model.entry();
