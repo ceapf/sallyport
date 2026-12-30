@@ -488,9 +488,10 @@ redteam-joined:
 # leg at a time. Without MODEL, or without an inference image and its engine's commit in the
 # installed images.lock, every leg fails: none is skipped. IMAGES=<file>, an absolute path, names
 # another list of the same form, read by the same rules, for images that are built and not installed.
+# A test that passes prints too: the image it took, and from which list.
 engine-rows:
 	MODEL='$(MODEL)' IMAGES='$(IMAGES)' $(TEST_RUN) $(CARGO) nextest run -p sallyd --features engine-rows \
-	  --test engine_rows -j 1 --no-fail-fast --no-tests=fail
+	  --test engine_rows -j 1 --no-fail-fast --no-tests=fail --success-output immediate
 
 # RT-AG-09's bombs binary repeated under load (#141): LOADED_REPEATS loaded repeats of the whole
 # binary (so the fork-bomb test keeps its in-process neighbours), each its own test-run, while
@@ -513,11 +514,12 @@ loaded-repeat:
 # with its engine on the card. By hand only, on a WSL host with the card, one test at a time. MODEL
 # and IMAGES as for engine-rows; RT-GPU-10 needs a model that takes 2,140 MiB of the card or more with
 # a context of 8,192 (measured: 2,970 MiB for a file of 2.1 GiB). `make images-gpu` first, and `make
-# images-install` or a list in IMAGES. Without the card, the model or the image every test fails: none is skipped. CI neither runs
-# nor counts them.
+# images-install` or a list in IMAGES, which must name both engine images, since RT-GPU-02 starts the
+# processor's too, and their engine_commit. Without the card, the model or the image every test
+# fails: none is skipped. CI neither runs nor counts them.
 redteam-gpu:
 	MODEL='$(MODEL)' IMAGES='$(IMAGES)' ENGINE=card $(TEST_RUN) $(CARGO) nextest run -p sallyd --features engine-rows \
-	  --test card_rows --test engine_rows -j 1 --no-fail-fast --no-tests=fail
+	  --test card_rows --test engine_rows -j 1 --no-fail-fast --no-tests=fail --success-output immediate
 
 # Not built yet; it fails rather than pass vacuously.
 e2e-gpu:

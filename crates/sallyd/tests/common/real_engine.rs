@@ -6,8 +6,8 @@
 //! the model is named by its SHA-256 in `MODEL`, as `sally models list` shows it. Its file is copied
 //! out of the user's library, which is only read, and goes through the import and the hand-off of a
 //! library of the test's own. Without `MODEL`, or without the image and its engine's commit in the
-//! list and the same commit in the image's label `sallyport.engine-commit`, every test fails: none
-//! skips, and none falls back to the stand-in.
+//! list, every test fails: none skips, and none falls back to the stand-in. The same commit in the
+//! image's label `sallyport.engine-commit` is the launcher's to check, in the tests that use it.
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -16,6 +16,7 @@ use std::time::Duration;
 
 use sally_core::library::{Entry, HandOff, Library};
 use sally_core::manifest::Cpus;
+use sally_core::model::ENGINE_COMMIT;
 use sally_core::paths::Paths;
 use sally_core::trusted::read_trusted;
 use sallyd::daemon::bundled::{EngineImage, MAX_LOCK_BYTES, parse_lock, read_lock};
@@ -41,15 +42,21 @@ pub fn kind() -> EngineKind {
 }
 
 /// The bundled engine image of `kind`, with the engine commit its list names: the launch checks it.
-/// The list is the file that `IMAGES` names, or, without it, the user's own `images.lock`.
+/// The list is the file that `IMAGES` names, or, without it, the user's own `images.lock`. The
+/// test's output says which one, and the image.
 pub fn image(kind: EngineKind) -> EngineImage {
     let list = std::env::var_os("IMAGES").filter(|v| !v.is_empty());
-    image_in(kind, list.as_deref().map(Path::new)).unwrap_or_else(|e| panic!("{e}"))
+    let list = list.as_deref().map(Path::new);
+    let found = image_in(kind, list).unwrap_or_else(|e| panic!("{e}"));
+    let from = list.map_or("the installed images.lock".into(), Path::to_string_lossy);
+    eprintln!("{kind:?}: {} of {from}", found.image().as_str());
+    found
 }
 
 /// The image of `kind` that `list` names, or, without a list, the user's own `images.lock`. Both are
 /// read by [`read_lock`]'s rules, but a named list that does not exist is an error, and nothing
-/// falls back to the user's own.
+/// falls back to the user's own. The list must name [`ENGINE_COMMIT`], also for a row that starts
+/// the engine without the launcher, which checks it.
 pub fn image_in(kind: EngineKind, list: Option<&Path>) -> Result<EngineImage, String> {
     let (name, lock) = match list {
         None => {
@@ -70,7 +77,15 @@ pub fn image_in(kind: EngineKind, list: Option<&Path>) -> Result<EngineImage, St
         EngineKind::Processor => lock.engine(),
         EngineKind::Card => lock.card_engine(),
     };
-    image.ok_or_else(|| format!("{name}: names no image for {kind:?}: build it first"))
+    let image = image.ok_or_else(|| {
+        format!("{name}: names no image for {kind:?}: build it, then install it or name its list")
+    })?;
+    match image.commit() {
+        Some(commit) if commit.as_str() == ENGINE_COMMIT => Ok(image),
+        other => Err(format!(
+            "{name}: engine_commit must be {ENGINE_COMMIT}, and is {other:?}"
+        )),
+    }
 }
 
 /// What every run by hand needs, for a row that asks for neither: `MODEL` and the image of `kind`.

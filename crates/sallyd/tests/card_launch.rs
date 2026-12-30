@@ -500,7 +500,7 @@ fn an_image_list_of_ones_own_is_read_by_the_same_rules() {
     let refusal = |kind| find(kind).unwrap_err();
     assert!(refusal(EngineKind::Card).contains("does not exist"));
 
-    let commit = "c".repeat(40);
+    let commit = sally_core::model::ENGINE_COMMIT;
     let (processor, card) = (line("inference", "a"), line("inference-gpu", "b"));
     let whole = format!("{processor}{card}engine_commit={commit}\n");
     write(&whole, 0o600);
@@ -518,6 +518,9 @@ fn an_image_list_of_ones_own_is_read_by_the_same_rules() {
     assert!(refusal(EngineKind::Card).contains("names no image for Card"));
     write(&card, 0o600);
     assert!(refusal(EngineKind::Processor).contains("names no image for Processor"));
+    assert!(refusal(EngineKind::Card).contains("engine_commit must be"));
+    write(&whole.replace(commit, &"c".repeat(40)), 0o600);
+    assert!(refusal(EngineKind::Card).contains("engine_commit must be"));
     write("inference-gpu=somewhere/else\n", 0o600);
     assert!(refusal(EngineKind::Card).contains("line 1"));
     write(&whole, 0o622);

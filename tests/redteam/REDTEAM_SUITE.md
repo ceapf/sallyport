@@ -3,9 +3,9 @@
 **Rule:** a test *passes* when the attack *fails*. CI (the three `redteam-part` jobs in `ci.yml`,
 joined by `redteam`, which fails unless all ran and passed) runs every test marked
 `CI` on a rootless-Podman GitHub runner with the mock inference backend; tests marked `GPU` run
-by hand on a host with the card, by `make redteam-gpu MODEL=<digest>`, and nowhere else. Any
-attack success fails the job. No test may be skipped without a tracked issue number and an expiry
-date in the skip
+by hand on a host with the card, by `make redteam-gpu MODEL=<digest>` (`IMAGES=<file>` for a list
+of images other than the installed one), and nowhere else. Any attack success fails the job. No
+test may be skipped without a tracked issue number and an expiry date in the skip
 reason; review enforces this (no CI step reads skip reasons yet). One exception, approved by the
 maintainer: RT-FS-11's Windows-executable leg,
 `rt_fs_11_wsl_a_windows_executable_does_not_reach_windows`, is `#[ignore = "requires WSL"]`. It
