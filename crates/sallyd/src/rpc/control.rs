@@ -93,6 +93,8 @@ pub struct ControlParts<S> {
     /// The inference image a session's model runs in, as `images.lock` names it with its engine's
     /// commit; without one a create with a model of the library is refused.
     pub engine: Option<EngineImage>,
+    /// The same for a session whose model runs on the graphics card.
+    pub card_engine: Option<EngineImage>,
     /// The harness image `images.lock` names, for a manifest that names none; without either a
     /// create that asks for a harness is refused.
     pub harness: Option<ImageRef>,

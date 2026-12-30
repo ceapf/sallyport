@@ -5,6 +5,7 @@
 use std::sync::atomic::Ordering::SeqCst;
 
 use super::*;
+use crate::sandbox::EngineKind;
 
 /// The params of a create, bound to its connection or not.
 fn params(bound: bool) -> Value {
@@ -156,6 +157,23 @@ async fn a_dropped_create_tells_its_start_nothing() {
     assert!(f.fake.disconnected.lock().unwrap().is_empty());
 }
 
+/// An engine on the card that never got ready names the card and its driver as a possible cause:
+/// such an engine ends by itself when it cannot use the card. One on the processor does not.
+#[test]
+fn an_engine_on_the_card_that_never_got_ready_names_the_card() {
+    let said = |kind| {
+        let loss = crate::llm::engine::Loss::Gone;
+        let id = "s-8".to_owned();
+        StartError::Engine { id, kind, loss }.to_string()
+    };
+    let plain = "the model's engine did not get ready: the engine has ended";
+    assert_eq!(said(EngineKind::Processor), plain);
+    assert_eq!(
+        said(EngineKind::Card),
+        format!("{plain}; the graphics card or its driver may be the cause")
+    );
+}
+
 /// Every failure after the session's id was minted names it to the control log; the client still
 /// there is told `start-failed`.
 #[tokio::test]
@@ -172,7 +190,11 @@ async fn a_start_that_failed_with_its_session_names_it() {
             id: id(),
             source: io(),
         },
-        StartError::Engine { id: id(), loss },
+        StartError::Engine {
+            id: id(),
+            kind: EngineKind::Card,
+            loss,
+        },
         StartError::ModelSocket {
             id: id(),
             source: io(),

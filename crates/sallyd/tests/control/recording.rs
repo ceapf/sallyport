@@ -15,6 +15,7 @@ use sally_core::model::fit::EngineSize;
 use sally_core::recording::{End, Kind, open};
 use sallyd::llm::engine::Limits;
 use sallyd::recording::{RecordingStart, SessionKey};
+use sallyd::sandbox::EngineKind;
 use sallyd::session::{ModelStart, NotAlone, SessionInfo, StartError};
 
 use super::library_model::{engines, stored};
@@ -178,6 +179,7 @@ async fn started(c: &Cx) -> Result<SessionInfo, StartError> {
     let start = ModelStart {
         model: c.x.model(),
         image: as_engine(engine_image("valid")),
+        kind: EngineKind::Processor,
         size: EngineSize {
             context: CONTEXT,
             memory: 1 << 30,

@@ -20,7 +20,7 @@ use sally_core::manifest::Cpus;
 use sally_core::paths::Paths;
 use sallyd::daemon::bundled::{EngineImage, read_lock};
 use sallyd::llm::engine::Limits;
-use sallyd::sandbox::VerifiedModel;
+use sallyd::sandbox::{EngineKind, VerifiedModel};
 use sallyd::session::{ModelStart, Registry, SessionInfo, StopOutcome, StopReason};
 
 mod common;
@@ -77,6 +77,7 @@ async fn served_within(x: &Lx, context: u32) -> (Arc<Registry>, SessionInfo) {
     let bound = HOST_MEMORY.bytes() / 4 * 3;
     let m = ModelStart {
         image: image(&user),
+        kind: EngineKind::Processor,
         // As the estimate says: these rows also show that it holds the engine.
         size: model.needs().size(context, bound).unwrap(),
         cpus: Cpus::from_millis(4000),

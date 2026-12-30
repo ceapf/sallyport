@@ -17,7 +17,7 @@ use sally_core::model::fit::EngineSize;
 use sallyd::llm::engine::Limits;
 use sallyd::llm::scripted::Script;
 use sallyd::llm::server::{BURST, RATE};
-use sallyd::sandbox::{HARNESS_EXIT_EVENT, ImageRef};
+use sallyd::sandbox::{EngineKind, HARNESS_EXIT_EVENT, ImageRef};
 use sallyd::session::taking::OUT_SOCK;
 use sallyd::session::{
     AGENT_SOCK, ChatSource, ClientLeft, HarnessStart, LLM_SOCK, ModelStart, Registry, SessionInfo,
@@ -48,6 +48,7 @@ fn model(x: &Lx, mode: &str) -> ModelStart {
     ModelStart {
         model: x.model(),
         image: as_engine(engine_image(mode)),
+        kind: EngineKind::Processor,
         size: EngineSize {
             context: CONTEXT,
             memory: 1 << 30,

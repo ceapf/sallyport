@@ -365,15 +365,14 @@ pub struct RoleStopError {
 }
 
 /// Why an engine that computes on `kind` did not start: one on the card that is not running at the
-/// end of the launch's grace names the card as a possible cause, since such an engine ends by itself
-/// when it cannot use the card, and says why to nobody. One that ends later is not refused here: its
-/// session loses it, and that text does not name the card yet (TODO(#116)).
+/// end of the launch's grace names the card as a possible cause ([`EngineKind::possible_cause`]).
+/// One that ends later is not refused here: the start of its session fails, and says the same.
 pub(super) fn naming_the_card(e: LaunchError, kind: EngineKind) -> LaunchError {
-    match (e, kind) {
-        (LaunchError::NotRunning(why), EngineKind::Card) => LaunchError::NotRunning(format!(
-            "{why}; the graphics card or its driver may be the cause"
-        )),
-        (e, EngineKind::Card | EngineKind::Processor) => e,
+    match e {
+        LaunchError::NotRunning(why) => {
+            LaunchError::NotRunning(format!("{why}{}", kind.possible_cause()))
+        }
+        e => e,
     }
 }
 

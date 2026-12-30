@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use sally_core::manifest::Cpus;
 use sally_core::model::fit::EngineSize;
 use sallyd::llm::engine::Limits;
-use sallyd::sandbox::{HARNESS_EXIT_EVENT, ImageRef, Task, UNLOAD_EVENT};
+use sallyd::sandbox::{EngineKind, HARNESS_EXIT_EVENT, ImageRef, Task, UNLOAD_EVENT};
 use sallyd::session::taking::{OUT_SOCK, TAKING_TIMEOUT};
 use sallyd::session::{AGENT_SOCK, HarnessStart, ModelStart, StartError, StopOutcome, StopReason};
 use serde_json::{Value, json};
@@ -35,6 +35,7 @@ fn asked(x: &Lx, task: &str) -> ModelStart {
     ModelStart {
         model: x.model(),
         image: as_engine(engine_image("valid")),
+        kind: EngineKind::Processor,
         size: EngineSize {
             context: CONTEXT,
             memory: 1 << 30,

@@ -11,7 +11,7 @@ use sally_core::model::fit::EngineSize;
 use sallyd::approvals::hub::Hub;
 use sallyd::daemon::bundled::Bundled;
 use sallyd::llm::engine::Limits;
-use sallyd::sandbox::ImageRef;
+use sallyd::sandbox::{EngineKind, ImageRef};
 use sallyd::session::taking::OUT_SOCK;
 use sallyd::session::{AGENT_SOCK, HarnessStart, LLM_SOCK, ModelStart};
 
@@ -67,6 +67,7 @@ fn model_and_harness(x: &Lx) -> ModelStart {
     ModelStart {
         model: x.model(),
         image: as_engine(engine_image("valid")),
+        kind: EngineKind::Processor,
         size: EngineSize {
             context: CONTEXT,
             memory: 1 << 30,

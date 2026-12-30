@@ -29,8 +29,8 @@ use crate::approvals::Client;
 use crate::hf::SharedLibrary;
 use crate::llm::engine::Limits;
 use crate::recording::RecordingStart;
-use crate::sandbox::VerifiedModel;
 use crate::sandbox::budget::host_share;
+use crate::sandbox::{EngineKind, VerifiedModel};
 use crate::session::{ClientLeft, HarnessStart, ModelStart, StartError};
 
 /// The most processors an engine is given, on a host with more. Chosen, not measured.
@@ -39,9 +39,6 @@ const MAX_ENGINE_CPUS: u32 = 8;
 const LIBRARY_REF: &str = "library://";
 /// `model.ref` for whichever model the create names.
 const ANY_REF: &str = "any";
-/// The refusal of an engine that may run on the graphics card and fits there. TODO(#116): no
-/// engine runs there yet.
-const NOT_YET: &str = "model.gpu_layers: engines do not run on the graphics card yet";
 
 /// The engine's processors on a host with `nproc`: all but one, at least 1 and at most
 /// [`MAX_ENGINE_CPUS`].
@@ -59,6 +56,16 @@ pub(super) enum Place {
         /// The most of the card's memory, in bytes, that the engine may be estimated to need.
         memory: u64,
     },
+}
+
+impl Place {
+    /// What an engine there computes on.
+    fn kind(self) -> EngineKind {
+        match self {
+            Self::Processor => EngineKind::Processor,
+            Self::Card { .. } => EngineKind::Card,
+        }
+    }
 }
 
 /// Where a create whose manifest asks for `layers` runs its engine, by what the user's
@@ -217,8 +224,19 @@ impl<S: SessionSet> Control<S> {
         if let Some((reason, detail)) = unserved(m, digest) {
             return Err(self.refuse_create(reason, detail, client).await);
         }
-        let Some(image) = self.p.engine.clone() else {
-            let detail = "images.lock names no inference image: build and install the images";
+        // Each kind of engine has an image of its own; neither stands in for the other.
+        let (image, detail) = match place {
+            Place::Processor => (
+                &self.p.engine,
+                "images.lock names no inference image: build and install the images",
+            ),
+            Place::Card { .. } => (
+                &self.p.card_engine,
+                "images.lock names no inference-gpu image: run `make images-gpu`, then `make \
+                 images-install`, then restart sallyd",
+            ),
+        };
+        let Some(image) = image.clone() else {
             return Err(self.refuse_create("no-default-image", detail, client).await);
         };
         // The launcher's own check comes after the hash and the engine's loading: minutes.
@@ -243,22 +261,18 @@ impl<S: SessionSet> Control<S> {
             };
             Ok((size.map_err(|e| Failed::Library(e.into()))?, h))
         });
-        match (sized, place) {
-            // Every engine is started without the card: what was to run there is not started.
-            (Ok((_, model)), Place::Card { .. }) => {
-                drop(model);
-                Err(self.refuse_create("gpu-unsupported", NOT_YET, client).await)
-            }
-            (Ok((size, model)), Place::Processor) => Ok(ModelStart {
+        match sized {
+            Ok((size, model)) => Ok(ModelStart {
                 model: VerifiedModel::handed(model),
                 image,
+                kind: place.kind(),
                 size,
                 cpus: engine_cpus(self.p.env.nproc),
                 limits: Limits::default(),
                 harness,
                 recording,
             }),
-            (Err(f), _) => {
+            Err(f) => {
                 let method = method::SESSIONS_CREATE;
                 Err(self.model_refused(method, Some(digest), &f, client).await)
             }

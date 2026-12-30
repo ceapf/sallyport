@@ -19,7 +19,7 @@ use super::types::{ArgvError, Role};
 pub enum EngineKind {
     /// The processor.
     Processor,
-    /// The graphics card. No session asks for it yet (TODO(#116)).
+    /// The graphics card.
     Card,
 }
 
@@ -32,6 +32,15 @@ impl EngineKind {
         match self {
             Self::Processor => None,
             Self::Card => Some("card"),
+        }
+    }
+
+    /// What is added to the text about an engine that did not start or never got ready: one on the
+    /// card ends by itself when it cannot use the card, and says why to nobody.
+    pub(crate) const fn possible_cause(self) -> &'static str {
+        match self {
+            Self::Processor => "",
+            Self::Card => "; the graphics card or its driver may be the cause",
         }
     }
 }

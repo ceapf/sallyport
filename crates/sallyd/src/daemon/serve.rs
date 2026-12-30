@@ -552,7 +552,8 @@ async fn serve(
     let library = Arc::new(std::sync::Mutex::new(library));
     // The one approver: every session's desk tells it, control watchers hear it.
     let hub = Arc::new(Hub::default());
-    let (engine, harness) = (bundled.engine(), bundled.harness.clone());
+    let (engine, card_engine) = (bundled.engine(), bundled.card_engine());
+    let harness = bundled.harness.clone();
     let registry = Registry::new(RegistryParts {
         launcher: Arc::clone(&launcher),
         audit: Arc::clone(&audit),
@@ -583,6 +584,7 @@ async fn serve(
         library,
         puller: Arc::new(crate::hf::hub::SystemHub::system()),
         engine,
+        card_engine,
         harness,
         gpu: config.gpu.clone(),
     }))

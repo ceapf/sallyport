@@ -45,9 +45,11 @@ eight harmless acts in a session of its own, and the report says what stopped ea
 how fast where the audit log shows it. The images are built and installed on your
 machine: `make images`, then, once `sallyd` has been started for the first time,
 `make images-install`, and `sallyd` started again. There is no installer and no UI.
-`make images-gpu` builds those images and an engine image for the graphics card, which no session
-uses yet: it downloads 1 GB more from NVIDIA, under NVIDIA's licence, and the finished image is for
-your machine and not to be passed on.
+`make images-gpu` builds those images and an engine image for the graphics card: it downloads 1 GB
+more from NVIDIA, under NVIDIA's licence, and the finished image is for your machine and not to be
+passed on. No session uses the card unless you allow a model to in `config.toml` and its manifest
+asks for it ([`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) §3.1 and §3.3); that is an experiment, and
+no CI run has a card.
 [`docs/dev/TRY_IT.md`](docs/dev/TRY_IT.md) goes through it by hand, step by step.
 
 The first real model ran this way on 28 December 2026, by hand, on commit `98ed30b1`: the harness

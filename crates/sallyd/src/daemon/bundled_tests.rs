@@ -43,14 +43,16 @@ fn a_full_lock_names_every_default_and_the_engine_commit() {
 }
 
 /// The image for the graphics card has a line of its own, wherever it stands. The lock names its
-/// digest like the others', and it is no default of any role: the engine a launch gets is still
-/// the processor's, and without that one there is none.
+/// digest like the others', and it is no default of any role: the engine on the processor is still
+/// the other image's, and without that one there is none. The engine on the card is this image's
+/// alone, with the lock's one engine commit.
 #[test]
 fn the_card_s_image_is_named_and_is_no_role_s_default() {
     let card = format!("inference-gpu={}\n", img("inference-gpu", 'e'));
     let digest = format!("sha256:{}", hex('e', 64));
     let plain = parse_lock(full().as_bytes()).unwrap();
     assert!(!plain.names(&digest));
+    assert_eq!(plain.card_engine(), None);
     for text in [full() + &card, card.clone() + &full()] {
         let b = parse_lock(text.as_bytes()).unwrap();
         assert!(b.names(&digest));
@@ -59,10 +61,14 @@ fn the_card_s_image_is_named_and_is_no_role_s_default() {
             (&b.workspace, &b.harness),
             (&plain.workspace, &plain.harness)
         );
+        let engine = b.card_engine().unwrap();
+        assert_eq!(engine.image().as_str(), img("inference-gpu", 'e'));
+        assert_eq!(engine.commit().unwrap().as_str(), hex('d', 40));
     }
     let alone = parse_lock(card.as_bytes()).unwrap();
     assert!(alone.names(&digest));
     assert_eq!(alone.engine(), None);
+    assert_eq!(alone.card_engine().unwrap().commit(), None);
 }
 
 /// The inference image and its engine's commit are handed out together, as one lock names them:

@@ -387,8 +387,8 @@ images: shim
 
 # What `images` builds and the engine image for the graphics card besides (images/card.sh), with one
 # lock at the end that names all four. It downloads 1 GB more, under NVIDIA's licence, and CI does
-# not run it: whoever moves the compiler's pin or the engine's runs it. No session uses that image
-# yet, and an image built here is not to be passed on.
+# not run it: whoever moves the compiler's pin or the engine's runs it. An image built here is not
+# to be passed on.
 images-gpu: shim
 	$(CARGO) build -q -p sallyd --example build_podman
 	bash images/build.sh gpu

@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use sally_core::manifest::Cpus;
 use sally_core::model::fit::EngineSize;
 use sallyd::llm::engine::Limits;
-use sallyd::sandbox::{ImageRef, UNLOAD_EVENT};
+use sallyd::sandbox::{EngineKind, ImageRef, UNLOAD_EVENT};
 use sallyd::session::{
     ChatSource, ClientLeft, HarnessStart, ModelStart, Registry, SessionInfo, StartError,
     StopOutcome, StopReason,
@@ -45,6 +45,7 @@ fn model(x: &Lx, mode: &str) -> ModelStart {
     ModelStart {
         model: x.model(),
         image: as_engine(engine_image(mode)),
+        kind: EngineKind::Processor,
         size: EngineSize {
             context: CONTEXT,
             memory: ROOMY,

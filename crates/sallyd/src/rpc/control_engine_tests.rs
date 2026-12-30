@@ -12,6 +12,7 @@ use sally_proto::MAX_TASK_BYTES;
 use super::*;
 use crate::hf::testkit::{gguf, gguf_of, gguf_sized, sha};
 use crate::rpc::testkit::gpu;
+use crate::sandbox::EngineKind;
 
 /// Bytes of a model whose hash takes long enough for a client to leave during it. Twice as many
 /// bring the tests that store one near the mutation runs' slow limit on a busy machine.
@@ -298,7 +299,7 @@ async fn the_card_is_refused_by_the_settings_before_the_hash() {
     .enumerate()
     {
         let mut f = fx_card(&format!("engine-card-set-{n}"), set);
-        Arc::get_mut(&mut f.control).unwrap().p.engine = None;
+        Arc::get_mut(&mut f.control).unwrap().p.card_engine = None;
         let p = create(&m, reference, all);
         let r = f.connect().call("sessions.create", p).await;
         assert_eq!(reason(&r), why, "{n}: {r}");
@@ -311,22 +312,50 @@ async fn the_card_is_refused_by_the_settings_before_the_hash() {
         );
         assert!(f.fake.started.lock().unwrap().is_empty(), "{n}");
     }
-    for (image, why) in [(None, "no-default-image"), (engine(), "not_found")] {
+    for (image, why) in [(None, "no-default-image"), (card_engine(), "not_found")] {
         let mut f = fx_card("engine-card-set", gpu(Some(1), &[&other, &m.0]));
-        Arc::get_mut(&mut f.control).unwrap().p.engine = image;
+        Arc::get_mut(&mut f.control).unwrap().p.card_engine = image;
         let p = create(&m, "any", all);
         let r = f.connect().call("sessions.create", p).await;
         assert_eq!(reason(&r), why, "control: {r}");
     }
 }
 
-/// A listed model that needs a byte more than `[gpu] memory` is refused as unfit, naming that
-/// setting; one that needs exactly as much passes it, and is then refused because no engine runs on
-/// the card yet: it is not started on the processor instead. Above the host's share too, the text
-/// names no setting. Each is one entry, nothing starts, and the model is free again before the
-/// entry is written. Control: `auto` starts the same model, whatever the settings.
+/// Each kind of engine has an image of its own, and neither stands in for the other: without its
+/// own a create is refused before the model is looked at, and the text says what to run. Control:
+/// with its own alone, the library is asked.
 #[tokio::test]
-async fn a_listed_model_is_held_to_the_cards_memory_and_not_started() {
+async fn an_engine_never_gets_the_other_kinds_image() {
+    let m = (sha(b"absent"), sha(b"templates"));
+    for (layers, card, detail) in [
+        ("auto", false, "no inference image: build and install"),
+        ("all", true, "no inference-gpu image: run `make images-gpu`"),
+    ] {
+        for (own, why) in [(false, "no-default-image"), (true, "not_found")] {
+            let mut f = fx_card("engine-kinds", gpu(Some(1), &[&m.0]));
+            let p = &mut Arc::get_mut(&mut f.control).unwrap().p;
+            if card == own {
+                p.engine = None;
+            } else {
+                p.card_engine = None;
+            }
+            let more = format!("  gpu_layers: {layers}\n");
+            let asked = create(&m, "any", &more);
+            let r = f.connect().call("sessions.create", asked).await;
+            assert_eq!(reason(&r), why, "{layers}: {r}");
+            assert!(own || detail_of(&r).contains(detail), "{layers}: {r}");
+        }
+    }
+}
+
+/// A listed model that needs exactly `[gpu] memory` is started on the card, in the card's image,
+/// with what its engine on the processor would get. One that needs a byte more is refused as unfit,
+/// naming that setting: it is not started on the processor instead. Above the host's share too, the
+/// text names no setting. Each refusal is one entry, nothing starts, and the model is free again
+/// before the entry is written. Control: `auto` starts the same model on the processor, whatever
+/// the settings.
+#[tokio::test]
+async fn a_listed_model_is_started_on_the_card_within_its_memory() {
     let bytes = gguf("card");
     // A host's share is 12 GiB here, and this one needs 13.
     let large = gguf_sized(
@@ -343,18 +372,31 @@ async fn a_listed_model_is_held_to_the_cards_memory_and_not_started() {
     let p = create(&m, "any", "  gpu_layers: auto\n");
     let r = f.connect_storing().call("sessions.create", p).await;
     assert_eq!(r["result"]["id"], json!("s-new"), "control: {r}");
-    let estimate = f.fake.models.lock().unwrap().pop().unwrap().size.memory;
+    let plain = f.fake.models.lock().unwrap().pop().unwrap();
+    assert_eq!(plain.kind, EngineKind::Processor);
+    assert_eq!(plain.image.image().as_str(), ENGINE);
+    let estimate = plain.size.memory;
+
+    let f = fx_card("engine-card-start", gpu(Some(estimate), &[&m.0]));
+    let m = stored(&f, &bytes);
+    let p = create(&m, "any", "  gpu_layers: all\n");
+    let r = f.connect_storing().call("sessions.create", p).await;
+    assert_eq!(r["result"]["id"], json!("s-new"), "{r}");
+    assert_eq!(f.events(), ["rpc.request"]);
+    let start = f.fake.models.lock().unwrap().pop().unwrap();
+    assert_eq!(start.kind, EngineKind::Card);
+    assert_eq!(start.image.image().as_str(), CARD_ENGINE);
+    assert_eq!(start.model.entry().digest(), &m.0);
+    assert_eq!((start.size, start.cpus), (plain.size, plain.cpus));
 
     let above = format!(
         "model-unfit: the engine needs {estimate} bytes, above the {} of [gpu] memory in \
          config.toml",
         estimate - 1
     );
-    let not_yet = "model.gpu_layers: engines do not run on the graphics card yet";
-    for (n, (bytes, memory, why, detail)) in [
-        (&bytes, estimate - 1, "model-unfit", above.as_str()),
-        (&bytes, estimate, "gpu-unsupported", not_yet),
-        (&large, 1, "model-unfit", "above the bound of 12884901888"),
+    for (n, (bytes, memory, detail)) in [
+        (&bytes, estimate - 1, above.as_str()),
+        (&large, 1, "above the bound of 12884901888"),
     ]
     .into_iter()
     .enumerate()
@@ -368,19 +410,15 @@ async fn a_listed_model_is_held_to_the_cards_memory_and_not_started() {
         let free = free_at_refusals(&f, &m.0);
         let p = create(&m, "any", "  gpu_layers: all\n");
         let r = f.connect_storing().call("sessions.create", p).await;
-        assert_eq!(reason(&r), why, "{n}: {r}");
+        assert_eq!(reason(&r), "model-unfit", "{n}: {r}");
         assert!(detail_of(&r).ends_with(detail), "{n}: {r}");
-        let (event, args) = if why == "model-unfit" {
-            let args = json!({"method": "sessions.create", "reason": why,
-                              "digest": m.0.as_hex(), "client": client()});
-            ("model.refuse", args)
-        } else {
-            let args = json!({"method": "sessions.create", "reason": why, "detail": detail,
-                              "client": client()});
-            ("session.refuse", args)
-        };
-        assert_eq!(f.events(), ["rpc.request", event], "{n}");
-        assert_eq!(f.sink.last(event), args, "{n}");
+        assert_eq!(f.events(), ["rpc.request", "model.refuse"], "{n}");
+        assert_eq!(
+            f.sink.last("model.refuse"),
+            json!({"method": "sessions.create", "reason": "model-unfit",
+                   "digest": m.0.as_hex(), "client": client()}),
+            "{n}"
+        );
         assert!(f.fake.started.lock().unwrap().is_empty(), "{n}");
         assert!(f.fake.models.lock().unwrap().is_empty(), "{n}");
         assert_eq!(*free.lock().unwrap(), [true], "{n}: in use at the entry");
