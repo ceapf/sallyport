@@ -418,6 +418,12 @@ all three. The list was measured and is a constant. `find_card` finds and checks
   `gpu-unsupported`; another file, or other content in the same one, is `gpu-driver`. When the
   container has ended meanwhile, or its root cannot be opened, it is `mount-mismatch` instead. A
   change during the session is not seen.
+- Both looks at the files, the first and the one in the container, have a limit of 20 s each
+  (`sandbox/look.rs`; chosen, not measured), because a read on Windows' mounts can hang. Past it the
+  launch is refused `gpu-driver`, also when the container has ended meanwhile. The read itself cannot
+  be ended: its one thread stays, with what it holds open, until the read ends or `sallyd` does. For
+  as long every further launch on the card is refused `gpu-driver` at once and begins no look; an
+  engine on the processor is not held up.
 - The card's engine image may hold nothing at eight paths, where the engine, the loader or the
   driver's libraries would read it: the processor's two config files (below),
   `/etc/ld.so.preload`, `/etc/ld.so.cache`, `/.nv`, `/etc/nvidia`, `/usr/share/nvidia` and
@@ -755,8 +761,8 @@ refusal audits the real role.
   name, the header parsed again under today's rules and, when the caller gives it, the
   templates digest; the pin is that descriptor's identity. A request consumes its model, so
   every load has a hand-off of its own. For an engine on the graphics card the launch, once it
-  holds the slot, finds the card and checks it (§3.3), refused `gpu-unsupported` or `gpu-driver`
-  before any podman command and with no `infer.load`; it never goes on with the processor. The
+  holds the slot, finds the card and checks it within its limit (§3.3), refused `gpu-unsupported` or
+  `gpu-driver` before any podman command and with no `infer.load`; it never goes on with the processor. The
   launch writes `infer.load {image, engine_commit,
   digest, templates, size, format, context, cpus, memory}` before anything else of it
   (`engine_commit` is the lock's); for the card also `driver`, the name of the driver's folder, and

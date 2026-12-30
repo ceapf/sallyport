@@ -51,6 +51,7 @@ use crate::daemon::startup::check_core_pattern;
 use crate::egress::net::EgressHandle;
 use crate::egress::thread::Kept;
 use crate::llm::engine::Loss;
+use crate::sandbox::card::Looking;
 use crate::sandbox::cgroup::cgroup_root;
 use crate::sandbox::commands::container_id;
 use crate::sandbox::ending::{Ending, Stand};
@@ -792,7 +793,13 @@ impl Launcher {
             .await?;
         let pid = self.init_pid(&container).await?;
         let id = container.clone();
-        let opened = blocking(move || inside(pid, &id, &recheck, role)).await?;
+        // All of it within the limit of a look, when it reads the graphics driver's files.
+        let opened = if recheck.reads_the_driver() {
+            let look = move |l: &Looking| inside(pid, &id, &recheck, role, Some(l));
+            self.looks.look(look).await?
+        } else {
+            blocking(move || inside(pid, &id, &recheck, role, None)).await?
+        };
         let Inside {
             init_dir,
             observed,
@@ -1141,8 +1148,14 @@ struct Inside {
 /// Step 6, blocking: opens `/proc/<pid>`, and for an inference instance or a harness a pidfd of it
 /// (both then name the process whose mounts are checked next), compares what was pinned inside, a
 /// card too, and opens the cgroup event files, and the workspace's scope: that of the container
-/// `id`, or the launch is refused.
-fn inside(pid: u32, id: &str, recheck: &Recheck, role: Role) -> Result<Inside, LaunchError> {
+/// `id`, or the launch is refused. For a card it runs in a look (`looking`).
+fn inside(
+    pid: u32,
+    id: &str,
+    recheck: &Recheck,
+    role: Role,
+    looking: Option<&Looking>,
+) -> Result<Inside, LaunchError> {
     let failed = |msg| LaunchError::Command { verb: "init", msg };
     let dir = open_proc(pid).map_err(failed)?;
     let init = match role {
@@ -1153,7 +1166,7 @@ fn inside(pid: u32, id: &str, recheck: &Recheck, role: Role) -> Result<Inside, L
             Init::Harness(Arc::new(HarnessInit::of(pidfd)))
         }
     };
-    recheck.in_the_container(&dir)?;
+    recheck.in_the_container(looking, &dir)?;
     let observed = Observed::at_launch(&dir).map_err(LaunchError::CgroupEvents)?;
     let freezer = match role {
         Role::Workspace => Some(

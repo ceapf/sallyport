@@ -54,6 +54,7 @@ use super::disk::DiskFloor;
 use super::ending::{Ending, Endings, Handing, Heard, Stand};
 use super::floor_threads::Floor;
 use super::images::Chosen;
+use super::look::Looks;
 use super::oci::intent::Built;
 use super::overlap::{ModelRefusal, RoleWork, Sessions, claims};
 use super::podman::Podman;
@@ -129,7 +130,7 @@ pub trait AuditSink: Send + Sync {
 }
 
 /// Runs blocking work off the async runtime.
-async fn blocking<T: Send + 'static>(
+pub(super) async fn blocking<T: Send + 'static>(
     f: impl FnOnce() -> Result<T, LaunchError> + Send + 'static,
 ) -> Result<T, LaunchError> {
     tokio::task::spawn_blocking(f).await.map_err(join_err)?
@@ -441,6 +442,9 @@ pub struct LauncherParts {
     /// How a launch of an engine on the graphics card finds it: `sallyd` passes
     /// [`super::card::find_card`], tests an answer of their own, since few hosts have a card.
     pub find_card: FindCard,
+    /// How long each of such a launch's two looks at the driver's files may take: `sallyd` passes
+    /// [`super::card::LOOK_LIMIT`], tests a shorter one.
+    pub look_limit: Duration,
 }
 
 /// Launches and tears down sandboxes for one `sallyd`. Shared as `Arc<Launcher>`.
@@ -465,6 +469,8 @@ pub struct Launcher {
     spawner: Arc<dyn LaunchSpawner>,
     core_pattern: PathBuf,
     find_card: FindCard,
+    /// The looks at the graphics driver's files, one at a time and each within its limit.
+    looks: Looks,
     /// By role and id (every role's container has its session's id), the containers
     /// this launcher is removing and has not confirmed gone: a failed launch's probe or
     /// container (in before the first cleanup try, out once both are confirmed gone, never at
@@ -545,6 +551,7 @@ impl Launcher {
             spawner: p.spawner,
             core_pattern: p.core_pattern,
             find_card: p.find_card,
+            looks: Looks::within(p.look_limit),
             unfinished: Unconfirmed::default(),
             kept_leases: Mutex::new(BTreeMap::new()),
             walks: Arc::new(tokio::sync::Semaphore::new(1)),

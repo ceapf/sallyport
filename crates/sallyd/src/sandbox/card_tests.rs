@@ -8,6 +8,7 @@ use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
 
 use super::*;
 use crate::egress::scratch::{Scratch, scratch};
+use crate::sandbox::look::Looks;
 
 /// A fresh folder and its real path. Both folders made here are ours alone, whatever the umask;
 /// the ones above are the checkout's, and nobody else may write them.
@@ -138,6 +139,20 @@ fn each_refusal_has_its_reason_and_says_what_to_do_first() {
     assert_eq!(
         e.to_string(),
         "gpu: restart WSL after an update of the graphics driver: x"
+    );
+    let e = CardError::Late(Duration::from_secs(20));
+    assert_eq!(e.reason(), "gpu-driver");
+    assert_eq!(
+        e.to_string(),
+        "gpu: the graphics driver's files were not read within 20 s: try again, and restart WSL if \
+         it stays so"
+    );
+    let e = CardError::Unended;
+    assert_eq!(e.reason(), "gpu-driver");
+    assert_eq!(
+        e.to_string(),
+        "gpu: an earlier look at the graphics driver's files has not ended: restart WSL if it stays \
+         so"
     );
     let e = CardError::Container("x".to_owned());
     assert_eq!(e.reason(), "mount-mismatch");
@@ -732,14 +747,17 @@ fn another_device_than_the_one_checked_is_refused_on_the_host_and_in_the_contain
 }
 
 /// The two calls a launch makes ask for the card's own device, and compare it: this one is another.
-#[test]
-fn a_launch_asks_for_the_cards_own_device() {
+#[tokio::test]
+async fn a_launch_asks_for_the_cards_own_device() {
     let (_s, root) = place("device-own");
     host(&root);
     let card = card_at(&root);
     let said = unsupported_said(card.recheck_host());
     assert!(said.starts_with("/dev/dxg: "), "{said}");
-    let said = unsupported_said(card.check_in_container(held(Path::new("/proc/self"))));
+    let looks = Looks::within(Duration::from_secs(600));
+    let ours = held(Path::new("/proc/self"));
+    let checked = looks.look(move |looking| Ok(card.check_in_container(looking, ours)));
+    let said = unsupported_said(checked.await.unwrap());
     assert!(said.starts_with("/dev/dxg in the container: "), "{said}");
 }
 

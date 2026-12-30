@@ -10,7 +10,7 @@ use sally_core::manifest::ValidatedManifest;
 
 use super::LaunchError;
 use super::parts::HostPin;
-use crate::sandbox::card::Card;
+use crate::sandbox::card::{Card, Looking};
 use crate::sandbox::inside::{Expect, check_in_container};
 use crate::sandbox::scan::LaunchScan;
 
@@ -38,13 +38,28 @@ impl Recheck {
         }
     }
 
+    /// Whether [`in_the_container`](Self::in_the_container) reads the driver's files, so must run
+    /// in a look, which bounds that.
+    pub(super) fn reads_the_driver(&self) -> bool {
+        matches!(self, Self::Card(..))
+    }
+
     /// Step 6, blocking: the container whose init's `/proc/<pid>` is `init_dir` shows every bind
-    /// pin, and the card's device and its driver's files, each file hashed again.
-    pub(super) fn in_the_container(&self, init_dir: &OwnedFd) -> Result<(), LaunchError> {
+    /// pin, and the card's device and its driver's files, each file hashed again. A card is refused
+    /// outside a look (`looking`).
+    pub(super) fn in_the_container(
+        &self,
+        looking: Option<&Looking>,
+        init_dir: &OwnedFd,
+    ) -> Result<(), LaunchError> {
         check_in_container(init_dir, &self.expect()).map_err(LaunchError::MountMismatch)?;
-        match self {
-            Self::Scan(..) | Self::Pins(_) => Ok(()),
-            Self::Card(_, card) => Ok(card.check_in_container(init_dir)?),
+        match (self, looking) {
+            (Self::Scan(..) | Self::Pins(_), _) => Ok(()),
+            (Self::Card(_, card), Some(looking)) => Ok(card.check_in_container(looking, init_dir)?),
+            (Self::Card(..), None) => {
+                let why = "the graphics driver's files are read only within a limit";
+                Err(LaunchError::Internal(why.into()))
+            }
         }
     }
 

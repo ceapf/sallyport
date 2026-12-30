@@ -40,6 +40,13 @@
 //! | one of the five files: another one, other content, or refused as above | `gpu-driver` |
 //! | the container's root cannot be opened, before the comparison or once it has refused | `mount-mismatch` |
 //!
+//! And in both looks at the files, which are bounded (`look.rs`):
+//!
+//! | What | Reason |
+//! |---|---|
+//! | the look has not ended within its limit, whatever became of the container | `gpu-driver` |
+//! | an earlier look has not ended yet; this one does not begin | `gpu-driver` |
+//!
 //! A file that is written with the same length while it is read is not noticed: its hash is of what
 //! was read, and a later comparison finds the difference. Nor is what is mounted or put over a path
 //! afterwards; the identities are for that.
@@ -48,12 +55,15 @@
 use std::ffi::CStr;
 use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
 
 use rustix::fd::{AsFd, OwnedFd};
 use rustix::fs::{FileType, Mode, OFlags, RawDir, ResolveFlags, Stat};
 use rustix::io::Errno;
 use sally_core::manifest::{mount_id_of, mounted_fs_type};
 use sally_core::model::hash::{Digest, Hasher};
+
+pub use super::look::{LOOK_LIMIT, Looking};
 
 /// The device: it stands for every graphics adapter of the computer.
 pub const DEVICE: &str = "/dev/dxg";
@@ -91,6 +101,19 @@ pub enum CardError {
     /// The driver's folder, a folder above it or one of the files is not as it must be.
     #[error("gpu: restart WSL after an update of the graphics driver: {0}")]
     Driver(String),
+    /// A look at the driver's files took longer than this limit.
+    #[error(
+        "gpu: the graphics driver's files were not read within {} s: try again, and restart WSL if \
+         it stays so",
+        .0.as_secs()
+    )]
+    Late(Duration),
+    /// An earlier look at the driver's files, which took too long, still goes on.
+    #[error(
+        "gpu: an earlier look at the graphics driver's files has not ended: restart WSL if it stays \
+         so"
+    )]
+    Unended,
     /// The container cannot be looked into: its init has ended, say.
     #[error("the root of the engine's container cannot be opened: {0}")]
     Container(String),
@@ -102,7 +125,7 @@ impl CardError {
     pub const fn reason(&self) -> &'static str {
         match self {
             Self::Unsupported(_) => "gpu-unsupported",
-            Self::Driver(_) => "gpu-driver",
+            Self::Driver(_) | Self::Late(_) | Self::Unended => "gpu-driver",
             // The reason of every other thing in a container that is not what was pinned.
             Self::Container(_) => "mount-mismatch",
         }
@@ -178,14 +201,15 @@ fn wsl() -> Places<'static> {
 }
 
 /// How a launch finds the card: [`find_card`], or a test's own answer.
-pub type FindCard = fn() -> Result<Card, CardError>;
+pub type FindCard = fn(&Looking) -> Result<Card, CardError>;
 
 /// Finds the device and the driver's files on this host and checks them. Reads each file once,
-/// about 110 MB in all. Performs blocking I/O, on the `9p` mount for as long as Windows takes.
+/// about 110 MB in all. Blocking; on the `9p` mount a read can hang, so it runs only within the
+/// limit of a look ([`Looking`]).
 ///
 /// # Errors
 /// [`CardError`], by the table in the module's documentation.
-pub fn find_card() -> Result<Card, CardError> {
+pub fn find_card(_: &Looking) -> Result<Card, CardError> {
     find(wsl())
 }
 
@@ -294,13 +318,13 @@ impl Card {
     /// Compares the device and the five files with what the container has at their paths, after
     /// `podman init` and before anything runs in it: each is the object that was checked, and each
     /// file is hashed again. `proc_dir` is the held `/proc/<pid>` of the container's init. Blocking,
-    /// for as long as [`find_card`].
+    /// and only within the limit of a look, as [`find_card`].
     ///
     /// # Errors
     /// [`CardError::Unsupported`] for the device, [`CardError::Driver`] for the first file that is
     /// another one, has other content, or cannot be read; [`CardError::Container`] if the
     /// container's root cannot be opened, or no longer when one of these is found.
-    pub fn check_in_container(&self, proc_dir: impl AsFd) -> Result<(), CardError> {
+    pub fn check_in_container(&self, _: &Looking, proc_dir: impl AsFd) -> Result<(), CardError> {
         self.check_at(proc_dir, Path::new(DEVICE))
     }
 

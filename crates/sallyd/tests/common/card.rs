@@ -1,7 +1,7 @@
 //! A graphics card that no host has, for the tests that go as far as one can without a card.
 
 use sally_core::model::hash::Digest;
-use sallyd::sandbox::card::{Card, CardError, DevicePin, DriverFile};
+use sallyd::sandbox::card::{Card, CardError, DevicePin, DriverFile, Looking};
 
 /// The five files of the driver, by hand; `drv.1` is the driver's folder.
 pub const DRIVER: [&str; 5] = [
@@ -33,6 +33,6 @@ pub fn card_with(files: [&str; 5]) -> Card {
 
 /// Finds the card of [`DRIVER`], as a launcher's search does.
 #[allow(clippy::unnecessary_wraps)] // A `FindCard`.
-pub fn made_up() -> Result<Card, CardError> {
+pub fn made_up(_: &Looking) -> Result<Card, CardError> {
     Ok(card_with(DRIVER))
 }

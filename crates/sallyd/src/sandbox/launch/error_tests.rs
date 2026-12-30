@@ -1,6 +1,8 @@
 //! Each refusal's reason, event and text, and the checks that decide one.
 #![allow(clippy::unwrap_used)]
 
+use std::time::Duration;
+
 use serde_json::json;
 
 use super::*;
@@ -197,6 +199,12 @@ fn a_card_that_cannot_be_used_refuses_with_its_own_reason() {
             "gpu-unsupported",
         ),
         (CardError::Driver(text()), "sandbox.refuse", "gpu-driver"),
+        (
+            CardError::Late(Duration::from_secs(3)),
+            "sandbox.refuse",
+            "gpu-driver",
+        ),
+        (CardError::Unended, "sandbox.refuse", "gpu-driver"),
         (
             CardError::Container(text()),
             "sandbox.mount_mismatch",

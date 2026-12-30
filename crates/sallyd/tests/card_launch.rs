@@ -6,15 +6,18 @@
 //! So every launch here ends at the latest when the device is looked at again on the host. What
 //! comes after that needs a card, and no test does it yet (TODO(#116)): the comparison in the
 //! container, whose decision `sandbox/launch/recheck.rs` and `sandbox/card.rs` have unit tests of,
-//! the card's config, and an engine that ends as soon as it is started.
+//! and its limit there (`sandbox/look.rs`), which its type demands; the card's config; and an engine
+//! that ends as soon as it is started.
 //!
 //! The fixture is `common::container`; these tests never skip.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex};
+use std::time::{Duration, Instant};
 
-use sallyd::sandbox::card::{Card, CardError};
+use sallyd::sandbox::card::{Card, CardError, Looking};
 use sallyd::sandbox::{EngineKind, ImageRef, InstanceClaimError, LaunchError};
 
 mod common;
@@ -101,7 +104,7 @@ fn last(x: &Lx) -> (String, serde_json::Value) {
 static ASKED: AtomicUsize = AtomicUsize::new(0);
 
 /// A driver that is not as it must be; counts how often it was looked at.
-fn counted() -> Result<Card, CardError> {
+fn counted(_: &Looking) -> Result<Card, CardError> {
     ASKED.fetch_add(1, Ordering::SeqCst);
     Err(CardError::Driver("no folder holds libcuda.so.1.1".into()))
 }
@@ -148,6 +151,74 @@ fn a_card_that_cannot_be_used_is_refused_before_anything_is_made() {
         assert!(load.get("driver").is_none(), "{load}");
         assert!(load.get("driver_files").is_none(), "{load}");
         x.launcher.stop_role(i).await.unwrap();
+    });
+}
+
+/// Whether [`hangs`] still hangs, and how often it was asked.
+static HANGS: (Mutex<bool>, Condvar) = (Mutex::new(true), Condvar::new());
+static LOOKED: AtomicUsize = AtomicUsize::new(0);
+
+/// A read of the driver's files that does not end until [`LetGo`] is dropped.
+fn hangs(_: &Looking) -> Result<Card, CardError> {
+    LOOKED.fetch_add(1, Ordering::SeqCst);
+    let held = HANGS.1.wait_while(HANGS.0.lock().unwrap(), |held| *held);
+    drop(held.unwrap());
+    Err(CardError::Driver("looked at".into()))
+}
+
+/// Lets [`hangs`] end, at the latest when a failed test drops it: its runtime waits for the thread.
+struct LetGo;
+
+impl Drop for LetGo {
+    fn drop(&mut self) {
+        *HANGS.0.lock().unwrap() = false;
+        HANGS.1.notify_all();
+    }
+}
+
+/// A look at the driver's files that hangs refuses its launch once its limit is over, before the
+/// model is handed over in the log and before any podman command, and the model slot is free. While
+/// it hangs, the next launch on the card is refused at once and looks at nothing, and an engine on
+/// the processor launches all the same. Once it has ended, the next launch looks again.
+#[test]
+fn a_look_that_hangs_holds_neither_the_slot_nor_a_second_thread() {
+    let (dir, _cleanup) = scratch("hangs");
+    let limit = Duration::from_secs(2);
+    rt().block_on(async {
+        let let_go = LetGo;
+        let x = Lx::with_podman_and_look(|real| cardless_podman(&dir, real), hangs, limit);
+        x.live_session("card-hangs");
+        let looked = || LOOKED.load(Ordering::SeqCst);
+        for error in [CardError::Late(limit), CardError::Unended] {
+            let (e, calls) = refused(&x, &dir, "card-hangs", test_image()).await;
+            assert!(matches!(&e, LaunchError::Card(c) if *c == error), "{e:?}");
+            assert_eq!(looked(), 1, "{error}");
+            assert_eq!(calls, Vec::<String>::new(), "no podman command ran");
+            assert!(x.events.args("infer.load").is_none(), "{error}");
+            let (event, args) = last(&x);
+            assert_eq!(event, "sandbox.refuse");
+            assert_eq!(args["reason"], "gpu-driver", "{args}");
+        }
+        let processor = x.inference(x.model(), "card-hangs");
+        let i = x.launcher.launch_inference(processor).await;
+        let i = i.expect("the processor's engine launches meanwhile");
+        x.launcher.stop_role(i).await.unwrap();
+
+        drop(let_go);
+        let end = Instant::now() + Duration::from_secs(10);
+        let e = loop {
+            let (e, _) = refused(&x, &dir, "card-hangs", test_image()).await;
+            // The thread is let go, and may not have ended yet.
+            if !matches!(e, LaunchError::Card(CardError::Unended)) || Instant::now() > end {
+                break e;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert!(
+            matches!(&e, LaunchError::Card(CardError::Driver(why)) if why == "looked at"),
+            "{e:?}"
+        );
+        assert_eq!(looked(), 2);
     });
 }
 

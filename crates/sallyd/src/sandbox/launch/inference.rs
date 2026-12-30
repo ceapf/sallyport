@@ -183,13 +183,13 @@ impl Launcher {
     }
 
     /// What an engine of `kind` computes on. The card is looked for and checked anew for each
-    /// launch, for as long as reading the driver's files takes.
+    /// launch, within the limit of a look at the driver's files (`look.rs`).
     async fn engine(&self, kind: EngineKind) -> Result<Engine, LaunchError> {
         match kind {
             EngineKind::Processor => Ok(Engine::Processor),
             EngineKind::Card => {
                 let find = self.find_card;
-                let card = blocking(move || Ok(find()?)).await?;
+                let card = self.looks.look(move |looking| Ok(find(looking)?)).await?;
                 Ok(Engine::Card(Box::new(card)))
             }
         }

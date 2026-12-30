@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use sally_core::audit::{AuditError, NewEntry};
 use sally_core::manifest::{AuditLevel, ByteSize, Cpus, Duration, ValidatedManifest};
 use sallyd::daemon::bundled::{Bundled, EngineImage, parse_lock};
-use sallyd::sandbox::card::{Card, CardError, FindCard};
+use sallyd::sandbox::card::{Card, CardError, FindCard, LOOK_LIMIT, Looking};
 use sallyd::sandbox::{
     AuditSink, CheckedRuntime, CleanupSchedule, CommonArgs, DiskFloor, Engine, EngineKind,
     HARNESS_EXIT_EVENT, HarnessRequest, ImageRef, InferenceRequest, InferenceSpec, Installation,
@@ -783,10 +783,12 @@ struct Knobs {
     /// How a launch finds the graphics card. Never the host's own: no test here starts anything on
     /// a card.
     find_card: FindCard,
+    /// How long that may take.
+    look_limit: std::time::Duration,
 }
 
 /// The answer of a host without a graphics card.
-pub fn no_card() -> Result<Card, CardError> {
+pub fn no_card(_: &Looking) -> Result<Card, CardError> {
     Err(CardError::Unsupported("the test's host has none".into()))
 }
 
@@ -803,6 +805,7 @@ impl Knobs {
         },
         core_pattern: None,
         find_card: no_card,
+        look_limit: LOOK_LIMIT,
     };
 }
 
@@ -970,6 +973,17 @@ impl Lx {
     /// it looks for the graphics card.
     #[allow(dead_code)] // Only the tests of a launch on the card.
     pub fn with_podman_and_card(wrap: impl FnOnce(&Path) -> PathBuf, find_card: FindCard) -> Self {
+        Self::with_podman_and_look(wrap, find_card, LOOK_LIMIT)
+    }
+
+    /// [`with_podman_and_card`](Self::with_podman_and_card), where each look at the driver's files
+    /// may take `look_limit`.
+    #[allow(dead_code)] // Only the tests of a launch on the card.
+    pub fn with_podman_and_look(
+        wrap: impl FnOnce(&Path) -> PathBuf,
+        find_card: FindCard,
+        look_limit: std::time::Duration,
+    ) -> Self {
         let real = resolve_podman(None).unwrap().path().to_owned();
         Self::build_as(
             None,
@@ -980,6 +994,7 @@ impl Lx {
             None,
             Knobs {
                 find_card,
+                look_limit,
                 ..Knobs::PRODUCTION
             },
         )
@@ -1198,6 +1213,7 @@ impl Lx {
                 .core_pattern
                 .unwrap_or_else(|| "/proc/sys/kernel/core_pattern".into()),
             find_card: knobs.find_card,
+            look_limit: knobs.look_limit,
         });
         static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

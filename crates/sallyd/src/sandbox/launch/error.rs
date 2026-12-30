@@ -263,7 +263,12 @@ impl LaunchError {
             | Self::Harness(_)
             | Self::Instance(_)
             | Self::NoSession(_)
-            | Self::Card(CardError::Unsupported(_) | CardError::Driver(_))
+            | Self::Card(
+                CardError::Unsupported(_)
+                | CardError::Driver(_)
+                | CardError::Late(_)
+                | CardError::Unended,
+            )
             | Self::ImageMismatch { .. }
             | Self::EngineMismatch(_)
             | Self::EngineKind(_)
