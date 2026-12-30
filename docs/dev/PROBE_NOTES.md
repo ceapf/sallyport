@@ -1469,6 +1469,58 @@ By listing only; no program of the card was run (2026-12-29, WSL2, kernel 6.18).
   the kernel passes on. So the number of a call says neither which adapter it is for nor what it
   carries.
 
+## The engine's image for the graphics card, started under WSL
+
+Its first start (2026-12-29): one NVIDIA card of the 50 series, driver 621.01, kernel 6.18, Podman
+4.9.3 rootless, crun. The container had the processor engine's limits and settings
+(`--network=none`, read-only root, no capability, `no-new-privileges`, 64 processes, 512
+descriptors, two small tmpfs), 8 processors and 6 GiB, a model of 2.1 GiB, a context of 8192,
+`/dev/dxg` by `--device`, and the driver's files each bound by itself `ro,nosuid,nodev`. NVIDIA's
+helper for containers was not used.
+- **It works.** Ready in 1.5 to 3.5 s, three prompts answered. The most tasks seen: 20 of 64. The
+  container's memory peaked at 0.4 to 2.6 GiB, the most when the model's file was not in the page
+  cache.
+- **How podman writes the device:** no entry in `linux.devices`, nothing in `resources.devices`, no
+  hook. One mount: `/dev/dxg` from `/dev/dxg`, type `bind`, options `slave`, `nosuid`, `noexec`,
+  `rw`, `rbind`; no `nodev`. Outside and inside it has the same device, inode and number (10:258),
+  and mode 666.
+- **The smallest list is five files:** `libdxcore.so` and `libcuda.so.1` from `/usr/lib/wsl/lib`;
+  `libcuda.so.1.1`, `nvcubins.bin` and `libnvdxgdmal.so.1` from the driver's folder. Without
+  `libnvdxgdmal.so.1` no card is found. `libcuda_loader.so` is never opened: the engine answers
+  without it, and with an empty file in its place.
+- **One file missing or empty** (each of the five, both ways), or no device: with `--device CUDA0`
+  the engine ends before it is ready (status 1 or 127; without `nvcubins.bin` it crashes, 139) and
+  answers nothing. Without `--device CUDA0`, the same start with no device or an empty
+  `libcuda.so.1.1` becomes ready and answers on the processor. So that option is what holds it.
+- **The calls to the device,** from start to end over three prompts, two runs with the same set: 19
+  numbers, all with the upper 32 bits zero:
+  `0xc0404702 0xc0284704 0xc0044705 0xc0484706 0xc0204707 0xc0484708 0xc0184709 0xc038470a
+  0xc030470b 0xc068470c 0xc020470d 0xc0604710 0xc0184713 0xc0304718 0xc0184720 0xc0384734
+  0xc0184736 0xc018473e 0xc00c4749`. One of them (0x3e) lists every adapter of the computer; one
+  (0x0d) carries the maker's own data.
+- **Other calls of `ioctl` in the container:** 0x5401 on its two outputs; 0x30000002 on the
+  descriptor -2, which fails; and, by the container's init, 0x5410 on `/dev/null`, answered "not a
+  terminal" (25). If a filter answers that last one with 38, the init ends and nothing starts. A
+  rule that answers 25 is enough; the call itself need not pass. The other two may be refused.
+- **With a filter that lets only the 19 through** (argument 1, masked to 32 bits) and answers 0x5410
+  with 25: the same three answers, byte for byte, as without it. Calls that the driver knows and
+  answers with 14 when they carry no argument (`LX_DXQUERYCLOCKCALIBRATION`, `LX_DXENUMADAPTERS2`)
+  get 38 under it. A listed number with the upper 32 bits set still passes, as in the kernel.
+- **What the driver's libraries look for and did not find in the image:** `/.nv/` (settings and a
+  compute cache, below `HOME`, which is `/`),
+  `/etc/nvidia/nvidia-application-profiles-rc` and `.d`,
+  `/usr/share/nvidia/nvidia-application-profiles-*`, `/dev/shm/cuda_injection_path_shm`,
+  `libnvdiagclt.so.1` in the driver's folder, `/etc/ld.so.cache`. They read `/proc/devices`,
+  `/proc/cpuinfo` and `/dev/tty` too.
+- **The card's memory:** 2,970 MiB more while the engine runs, 2,980 after a prompt, three runs.
+  After a kill it was back at its first value by the first reading, 0.3 s. Not measured from Linux:
+  the memory of the computer that Windows lends to the card.
+- **The speed,** 8 processors and 6 GiB in both, prompts of about 1,660 tokens, 200 tokens written,
+  two starts on the card with three prompts each: it reads about 8,800 tokens a second (the first
+  prompt after a start 1,300 to 1,600) and writes 155 to 166. The processor, measured on a quiet
+  machine: 231 and 20.9; beside these runs, with other work going on, about 120 and 18. Ready after
+  2.0 to 3.5 s on the card, 1.4 s on the processor.
+
 ## Hugging Face Hub API shapes (for the HF client)
 
 Read 2026-11-18 from the `huggingface_hub` Python client's source (client code only; nothing
