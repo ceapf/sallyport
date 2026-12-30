@@ -71,6 +71,13 @@ echo 'fuzz_target!(|data: &[u8]| {});' >"$fuzz/fuzz_targets/lost.rs"
 for part in 1 2 3; do
   expect 1 "a target without its [[bin]], part $part" "fuzz/Cargo.toml has no target lost" list "$part"
 done
+# One in a folder of its own, also under the name of a target that Cargo.toml has.
+for name in lost a; do
+  crate a b c
+  mkdir "$fuzz/fuzz_targets/more"
+  echo 'fuzz_target!(|data: &[u8]| {});' >"$fuzz/fuzz_targets/more/$name.rs"
+  expect 1 "a target in a folder, $name" "fuzz/Cargo.toml has no target more/$name" list 1
+done
 crate a b c
 rm "$fuzz/fuzz_targets/b.rs"
 expect 1 "a target without its file" "fuzz_targets/b.rs is no fuzz target" list 1

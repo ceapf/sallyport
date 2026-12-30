@@ -10,8 +10,8 @@
 #                      $RAN_1, $RAN_2 and $RAN_3, what `run` wrote in each part, name every target once
 #
 # The targets are the [[bin]] entries of fuzz/Cargo.toml, and each must be a file of
-# fuzz/fuzz_targets/ that has a fuzz_target!, and each such file an entry: a target that only one of
-# the two knows fails every command here. Names every problem on stderr, then exits 1; exit 2 is a
+# fuzz/fuzz_targets/ that has a fuzz_target!, and each such file, in a folder there too, an entry: a
+# target that only one of the two knows fails every command here. Names every problem on stderr, then exits 1; exit 2 is a
 # usage error. Tested by tests/scripts/fuzz_parts_test.sh, which also checks ci.yml.
 export LC_ALL=C
 set -euo pipefail
@@ -50,7 +50,7 @@ targets() {
   }
   once="$(uniq <<<"$listed")" || exit 1
   twice="$(uniq -d <<<"$listed")" || exit 1
-  files="$(grep -l 'fuzz_target!' "$dir"/fuzz_targets/*.rs | sed 's|^.*/||; s|\.rs$||' | sort)" || exit 1
+  files="$(cd "$dir/fuzz_targets" && grep -rl --include='*.rs' 'fuzz_target!' . | sed 's|^\./||; s|\.rs$||' | sort)" || exit 1
   foreign="$(comm -23 <(echo "$once") <(echo "$files"))" || exit 1
   lost="$(comm -13 <(echo "$once") <(echo "$files"))" || exit 1
   each "fuzz/Cargo.toml has " "$twice" " twice"
