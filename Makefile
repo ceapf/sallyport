@@ -2,7 +2,7 @@
 CARGO ?= cargo --locked
 MUSL  := x86_64-unknown-linux-musl
 
-.PHONY: lint fmt clippy fuzz-check deny forbid-unsafe test test-scripts test-harness nextest nextest-rest coverage mutants mutants-wide-core mutants-wide-sallyd mutants-wide-shim mutants-wide-cli mutants-wide-keys mutants-paths zizmor shim shim-check images images-gpu images-install fuzz fuzz-part fuzz-joined redteam redteam-lists redteam-part redteam-joined engine-rows engine-rows-lint loaded-repeat redteam-gpu e2e-gpu doctor
+.PHONY: lint fmt clippy fuzz-check deny forbid-unsafe test test-scripts test-harness nextest nextest-rest coverage mutants mutants-wide-core mutants-wide-sallyd mutants-wide-shim mutants-wide-cli mutants-wide-keys mutants-diff mutants-diff-plan mutants-paths zizmor shim shim-check images images-gpu images-install fuzz fuzz-part fuzz-joined redteam redteam-lists redteam-part redteam-joined engine-rows engine-rows-lint loaded-repeat redteam-gpu e2e-gpu doctor
 
 lint: fmt clippy engine-rows-lint fuzz-check forbid-unsafe deny mutants-paths
 
@@ -57,11 +57,12 @@ test: test-scripts shim-check
 
 # Shell-script tests (doctor's --redact filter, the commit trailer check, the check that a change
 # to an image raises its contract number or says why not, the mutation and coverage gates, the
-# mutation lists' path and reach checks, the nightly's shard matrix, the test-run sweep, the CI
-# disk check, CI's install of cargo-nextest and cargo-fuzz, the red-team guard, the checks that CI's
-# divided test runs lose no test and its divided fuzz run no target, the question whether a merge's
-# tree was tested already, the loaded repeat's verdicts, the image build's Containerfile check and
-# pins reader, its fetcher, its context checks and lock install, its engine build, its checks of the
+# mutation lists' path and reach checks, the choice of a branch's own mutants, the nightly's shard
+# matrix, the test-run sweep, the CI disk check, CI's install of cargo-nextest and cargo-fuzz, the
+# red-team guard, the checks that CI's divided test runs lose no test and its divided fuzz run no
+# target, the question whether a merge's tree was tested already, the loaded repeat's verdicts, the
+# image build's Containerfile check and pins reader, its fetcher, its context checks and lock
+# install, its engine build, its checks of the
 # inference image, and the image job's rows), and the check that the red-team tests, the suite
 # document and the threat model name each other (scripts/suite_names.py, python3 >= 3.12).
 test-scripts:
@@ -71,6 +72,7 @@ test-scripts:
 	bash tests/scripts/mutants_gate_test.sh
 	bash tests/scripts/mutants_paths_test.sh
 	bash tests/scripts/mutants_reach_test.sh
+	bash tests/scripts/mutants_diff_test.sh
 	bash tests/scripts/nightly_shards_test.sh
 	bash tests/scripts/coverage_gate_test.sh
 	bash tests/scripts/test_run_test.sh
@@ -191,12 +193,13 @@ MUTANTS_ENV := TMPDIR=$(MUTANTS_TMP) NEXTEST_PROFILE=mutants \
 # never tested.
 # MUTANTS_SHARD=k/n runs one round-robin shard, as for the wider scope below (the nightly shards
 # this job too); unset, the whole set runs. MUTANTS_OUT=<dir> moves mutants.out, as below; unset,
-# it stays in the root.
+# it stays in the root. MUTANTS_IN_DIFF=<diff file> runs only the mutants in what that diff changes:
+# it is `mutants-diff`'s, below, and the nightly never sets it.
 mutants:
 	$(call mutants_reach,$(MUTANTS_PACKAGE),$(MUTANTS_FILES))
 	$(mutants_host_check)mkdir -p $(MUTANTS_TMP)
 	$(MUTANTS_ENV) $(DISK_LOCK) cargo mutants --package $(MUTANTS_PACKAGE) --no-shuffle \
-	  $(if $(MUTANTS_SHARD),--shard $(MUTANTS_SHARD) --sharding round-robin) \
+	  $(if $(MUTANTS_SHARD),--shard $(MUTANTS_SHARD) --sharding round-robin) $(mutants_in_diff) \
 	  $(if $(MUTANTS_OUT),--output $(MUTANTS_OUT)) $(foreach f,$(MUTANTS_FILES),--file '$(f)'); \
 	  bash scripts/mutants-gate.sh $$? $(if $(MUTANTS_OUT),$(MUTANTS_OUT)/mutants.out,mutants.out)
 
@@ -286,9 +289,11 @@ MUTANTS_WIDE_TESTS_CLI := --lib --test=cli --test=secrets_argv --test=harden --t
 MUTANTS_WIDE_TESTS_KEYS := --lib --test=program
 MUTANTS_SHARD ?=
 MUTANTS_OUT ?=
+MUTANTS_IN_DIFF ?=
+mutants_in_diff = $(if $(MUTANTS_IN_DIFF),--in-diff '$(MUTANTS_IN_DIFF)')
 # $(1) package, $(2) files, $(3) cargo test args
 mutants_wide = $(mutants_host_check)mkdir -p $(MUTANTS_TMP) && $(MUTANTS_ENV) $(DISK_LOCK) cargo mutants --package $(1) \
-  --no-shuffle $(if $(MUTANTS_SHARD),--shard $(MUTANTS_SHARD) --sharding round-robin) \
+  --no-shuffle $(if $(MUTANTS_SHARD),--shard $(MUTANTS_SHARD) --sharding round-robin) $(mutants_in_diff) \
   $(if $(MUTANTS_OUT),--output $(MUTANTS_OUT)) $(foreach f,$(2),--file '$(f)') \
   $(foreach a,$(3),--cargo-test-arg=$(a)); \
   bash scripts/mutants-gate.sh $$? $(if $(MUTANTS_OUT),$(MUTANTS_OUT)/mutants.out,mutants.out)
@@ -307,6 +312,18 @@ mutants-wide-cli:
 mutants-wide-keys:
 	$(call mutants_reach,$(MUTANTS_WIDE_PACKAGE_KEYS),$(MUTANTS_WIDE_KEYS))
 	$(call mutants_wide,$(MUTANTS_WIDE_PACKAGE_KEYS),$(MUTANTS_WIDE_KEYS),$(MUTANTS_WIDE_TESTS_KEYS))
+
+# The run before a merge: the mutants of what this branch changes against its merge base with
+# origin/main (MUTANTS_DIFF_BASE=<commit> for another), by the lists above, one file at a time and
+# one run for each through the target of its list. A listed file of which only the tests changed
+# runs whole; what changed and does not run is named (scripts/mutants_diff.py says which).
+# `make mutants-diff-plan` prints what would run; MUTANTS_DIFF_ONLY=<file> takes one file of it. The
+# output is under target/mutants-diff. The nightly runs every list whole.
+MUTANTS_DIFF_BASE ?=
+mutants-diff:
+	python3 -I scripts/mutants_diff.py $(MUTANTS_DIFF_BASE)
+mutants-diff-plan:
+	@python3 -I scripts/mutants_diff.py --list $(MUTANTS_DIFF_BASE)
 
 # Every entry of every mutation list names Rust source that exists, in the package the list's run
 # mutates; a glob matches at least one file; no list is empty (scripts/mutants-paths.sh). Entries
