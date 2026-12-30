@@ -237,12 +237,14 @@ sally sandbox run --manifest m.yaml -- printf '\033[31mred\033]52;c;eA==\007\r\n
 ```
 
 A marked row that looks like a prompt, or like a `sally:` line, is the command's output. Off a
-terminal nothing is marked, and pressing Enter while a row is open can leave the text after it
-without the mark (#581). The exit status and `sally audit tail` are what to trust: the session's log holds `sandbox.exec`
-(the command, actor `user`) and `sandbox.exec_result` (how it ended and the byte counts, never
-the bytes). A command that `sallyd` killed exits 137 with one `sally: the command was killed: …`
-line. Stdin that is not UTF-8 ends the run (`sally: stdin is not UTF-8 text; the command was
-ended`). There is no terminal mode yet (`--tty` is refused as an unknown flag).
+terminal nothing is marked. On one a row can lack the mark where anything but `sally` moves the
+cursor (a key typed there included, #581), on a terminal made narrower, and on one that does not
+tell its width and has under 40 columns (THREAT_MODEL §6). The exit status and `sally audit tail`
+are what to trust: the session's log holds `sandbox.exec` (the command, actor `user`) and
+`sandbox.exec_result` (how it ended and the byte counts, never the bytes). A command that `sallyd`
+killed exits 137 with one `sally: the command was killed: …` line. Stdin that is not UTF-8 ends the
+run (`sally: stdin is not UTF-8 text; the command was ended`). There is no terminal mode yet (`--tty`
+is refused as an unknown flag).
 
 ## 9. A task for an agent
 

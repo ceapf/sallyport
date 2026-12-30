@@ -1,7 +1,7 @@
 //! Text of a model or a sandbox on the user's terminal, drawn to be told from `sally`'s own: each
 //! row is printed with [`GUTTER`] before it, which none of `sally`'s lines starts with, and is
-//! broken here before the terminal would break it, so a long line cannot put a row without the mark
-//! on the screen. What the terminal does by itself is not covered ([`crate::streams`]).
+//! broken here before a terminal that tells its width would break it, so a long line puts no row
+//! without the mark on its screen. [`crate::streams`] says where a row can lack it all the same.
 
 use std::io::{self, Write};
 
