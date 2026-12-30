@@ -125,9 +125,14 @@ A local mutation run (through the `make mutants*` targets, never bare `cargo mut
 the per-user `disk-free` lock (shared); the disk-floor writer tests take it exclusively, so
 they wait for a mutation run in either worktree to end (at most 20 minutes).
 One that times out has not run, which is not a failure: `scripts/test-run.sh` re-runs it once
-at the end of the suite and exits 6 if it still cannot run. Local mutation runs cover only the
-files a branch touches; full runs belong to the nightly. They go one file at a time, one run
-per file, so the lock is released between files.
+at the end of the suite and exits 6 if it still cannot run. Before a merge a branch runs the
+mutants of its own change, `make mutants-diff` (`make mutants-diff-plan` prints what that is):
+the same lists, limits, lock and gate, one file at a time and one run per file, so the lock is
+released between files. A listed file runs whole if only its tests changed, or if no line of its
+change has a mutant; its tests are the modules it declares and `<name>_tests.rs` beside it. What
+else changed in those crates, such as a file under `tests/`, is named there and does not run: if it
+holds tests of a listed file, run that file whole. Full runs belong to the nightly, which stays the
+rule for zero survivors.
 
 Container tests are run-scoped (`scripts/test-run.sh`), so two worktrees may run
 `make test`/`make redteam` side by side.

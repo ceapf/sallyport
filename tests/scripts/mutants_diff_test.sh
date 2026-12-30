@@ -1,0 +1,365 @@
+#!/usr/bin/env bash
+# tests/scripts/mutants_diff_test.sh — scripts/mutants_diff.py picks what a branch's mutation run
+# before a merge holds: the mutants of its change, a file whole where only its tests changed, and
+# never less than that without a word. Each case is one commit on a small repository, with a
+# stand-in for cargo-mutants (a mutant is a line with `MUT`) and mutation targets that note how they
+# were called. The Makefile's own targets, the nightly and the real tree are checked at the end.
+# Runs via `make test-scripts`.
+set -euo pipefail
+
+root="$(cd "$(dirname "$0")/../.." && pwd)"
+script="$root/scripts/mutants_diff.py"
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null LC_ALL=C
+unset MUTANTS_DIFF_ONLY MUTANTS_IN_DIFF MUTANTS_SHARD MAKEFLAGS MAKELEVEL MFLAGS
+
+fail=0
+bad() {
+  echo "FAIL: $1" >&2
+  fail=1
+}
+
+# The stand-in for `cargo mutants --list … --file F [--in-diff D]`: F's lines with MUT, or those of
+# them that D adds. FAKE_CARGO=broken fails.
+mkdir -p "$tmp/bin"
+cat >"$tmp/bin/cargo" <<'EOF'
+#!/usr/bin/env bash
+[ "${FAKE_CARGO:-}" != broken ] || { echo "no such crate" >&2; exit 1; }
+[ "$1 $2" = "mutants --list" ] || { echo "called with $*" >&2; exit 1; }
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --file) file="$2" ;;
+    --in-diff) diff="$2" ;;
+  esac
+  shift
+done
+if [ -n "${diff:-}" ]; then
+  awk -v f="+++ b/$file" '/^\+\+\+ /{on = ($0 == f); next} on && /^\+.*MUT/' "$diff"
+else
+  grep MUT "$file" || true
+fi | sed "s|^|$file:1:1: |"
+EOF
+# What a mutation target does: notes its call, then writes the lists that RESULT names. RED=<file>
+# misses a mutant of that file alone.
+cat >"$tmp/bin/one-run" <<'EOF'
+#!/usr/bin/env bash
+echo "$1 $2 ${4:-whole}${5:+ shard $5}" >>"$CALLS"
+mkdir -p "$3/mutants.out"
+cd "$3/mutants.out"
+: >caught.txt; : >missed.txt; : >timeout.txt; : >unviable.txt
+[ "$2" != "${RED:-}" ] || { echo m >missed.txt; exit 1; }
+case "${RESULT:-green}" in
+  green) echo m >caught.txt ;;
+  unviable) echo m >unviable.txt; [ -z "${4:-}" ] || exit 1; echo m >caught.txt ;;
+  never) echo m >unviable.txt; exit 1 ;;
+  broken) exit 1 ;;
+esac
+EOF
+chmod +x "$tmp/bin/cargo" "$tmp/bin/one-run"
+export PATH="$tmp/bin:$PATH" CALLS="$tmp/calls" SCRIPT="$script"
+
+repo="$tmp/repo"
+C=crates/core/src
+D=crates/daemon/src
+mkdir -p "$repo/$C/deny" "$repo/$D/part" "$repo/$D/sub" "$repo/$D/kit" "$repo/crates/daemon/tests" "$repo/crates/other/src" "$repo/.cargo" "$repo/.config"
+cd "$repo"
+git init -q -b main .
+git config user.name t
+git config user.email t@example.invalid
+# Somebody's own settings, under which git's plain diff is one that cargo-mutants cannot read.
+git config diff.noprefix true
+git config color.ui always
+git config diff.external false
+git config diff.context 0
+echo /target >.gitignore
+cat >Makefile <<'EOF'
+MUTANTS_FILES := crates/core/src/deny/*.rs
+MUTANTS_PACKAGE := core
+MUTANTS_WIDE_DAEMON := $(addprefix crates/daemon/src/,part.rs lib.rs bare.rs side.rs sub/mod.rs sub/x.rs sub/y.rs kit.rs kit/x.rs)
+MUTANTS_WIDE_PACKAGE_DAEMON := daemon
+MUTANTS_WIDE_TESTS_DAEMON := --lib
+MUTANTS_SHARD ?=
+mutants-paths:
+mutants:
+	one-run $@ '$(MUTANTS_FILES)' $(MUTANTS_OUT) '$(MUTANTS_IN_DIFF)' $(MUTANTS_SHARD)
+mutants-wide-daemon:
+	one-run $@ '$(MUTANTS_WIDE_DAEMON)' $(MUTANTS_OUT) '$(MUTANTS_IN_DIFF)' $(MUTANTS_SHARD)
+mutants-diff:
+	@/usr/bin/python3 -I $(SCRIPT) $(MUTANTS_DIFF_BASE)
+EOF
+printf 'fn a() {} // MUT\n#[cfg(test)]\nmod tests {\n    fn t() {}\n}\n' >"$C/deny/a.rs"
+printf 'fn b() {} // MUT\n' >"$C/deny/b.rs"
+# part.rs: a test module beside it by #[path], which declares one more; and one in its own folder.
+printf 'fn p() {} // MUT\nfn q() {} // MUT\nmod inner;\n#[cfg(test)]\n#[path = "part_tests.rs"]\nmod tests;\n#[cfg(all(test, unix))]\n// Words.\n#[allow(dead_code)]\nmod more;\n' >"$D/part.rs"
+printf 'mod deep;\nfn t() {}\n' >"$D/part_tests.rs"
+echo 'fn t() {}' | tee "$D/deep.rs" "$D/part/more.rs" "$D/loose.rs" "$D/own.rs" "$D/side_tests.rs" \
+  "$D/sub/both.rs" "$D/kit/tests.rs" crates/daemon/tests/whole.rs crates/other/src/lib.rs >/dev/null
+echo 'fn i() {}' >"$D/part/inner.rs"
+printf 'fn m() {} // MUT\n#[cfg(test)]\nmod own;\n#[cfg(test)]\nmod side_tests;\n' >"$D/lib.rs"
+printf '// Words.\nfn c() {} // MUT\nconst K: u8 = 1;\n' >"$D/bare.rs"
+printf 'fn s() {} // MUT\n' >"$D/side.rs"
+# sub/mod.rs declares the tests of its folder; x.rs has none of its own, y.rs has.
+printf 'fn f() {} // MUT\n#[cfg(test)]\nmod both;\n' >"$D/sub/mod.rs"
+printf 'fn x() {} // MUT\n' >"$D/sub/x.rs"
+printf 'fn y() {} // MUT\n#[cfg(test)]\nmod tests {}\n' >"$D/sub/y.rs"
+# kit.rs declares its tests and those of the folder kit/, by a comment that ends as an attribute does.
+printf 'fn k() {} // MUT\n#[cfg(test)]\n/// See [`k`]\nmod tests;\n' >"$D/kit.rs"
+printf '#[cfg(test)]\nfn helper() {}\nfn z() {} // MUT\n' >"$D/kit/x.rs"
+echo 'profile = "mutants"' | tee .cargo/mutants.toml .config/nextest.toml >/dev/null
+git add -A
+git commit -q -m base
+base="$(git rev-parse HEAD)"
+
+commit() {
+  git add -A
+  git commit -q --allow-empty -m "$1"
+}
+# plan <label> <want exit> <want stdout>: the plan of what the tree holds now, as one commit on the
+# base; the tree then goes back to the base.
+plan() {
+  local label="$1" want="$2" rc=0
+  commit "$label"
+  /usr/bin/python3 -I "$script" --list "$base" >"$tmp/out" 2>"$tmp/err" || rc=$?
+  [ "$rc" -eq "$want" ] || bad "$label: exit $rc, want $want ($(cat "$tmp/err"))"
+  if [ "$(cat "$tmp/out")" != "$3" ]; then
+    bad "$label: printed:"
+    diff <(echo "$3") "$tmp/out" >&2 || true
+  fi
+  git reset -q --hard "$base"
+}
+# runs <label> <want exit> <want calls> [<make variable>...]: the same, but the plan is run, through make.
+runs() {
+  local label="$1" want="$2" calls="$3" rc=0
+  shift 3
+  commit "$label"
+  : >"$CALLS"
+  make -s mutants-diff MUTANTS_DIFF_BASE="$base" "$@" >"$tmp/out" 2>"$tmp/err" || rc=1
+  [ "$rc" -eq "$want" ] || bad "$label: exit $rc, want $want ($(cat "$tmp/err"))"
+  [ "$(cat "$CALLS")" = "$calls" ] || bad "$label: called '$(cat "$CALLS")', want '$calls'"
+  git reset -q --hard "$base"
+}
+in_change() { printf '%s: %s mutants, in the change (the change)' "$1" "$2"; }
+tests_of() { printf '%s: %s mutants, the whole file (its tests changed: %s)' "$1" "$2" "$3"; }
+no_line() { printf '%s: %s mutants, the whole file (it changed, by no line that has a mutant)' "$1" "$2"; }
+unlisted() { printf "%s: changed, but in no list and no listed file's test: no run" "$1"; }
+beside() { printf '%s: has no tests of its own, and tests beside it changed: no run' "$1"; }
+nothing="no listed file and no test of one changed since $base"
+
+plan "nothing changed" 0 "$nothing"
+echo 'fn n() {} // MUT' >>"$D/part.rs"
+plan "a mutant in the change" 0 "$(in_change "$D/part.rs" 1)"
+echo 'fn n() {} // MUT' >>"$C/deny/b.rs"
+plan "a file that a glob names" 0 "$(in_change "$C/deny/b.rs" 1)"
+echo 'fn n() {} // MUT' >"$C/deny/c.rs"
+plan "a new file that a glob names" 0 "$C/deny/c.rs: 1 mutants, the whole file (it is new in its list)"
+
+# Only the tests changed: beside the file, one deeper, in its own folder. The listed files beside
+# them that have no tests are named.
+for changed in "$D/part_tests.rs" "$D/deep.rs" "$D/part/more.rs"; do
+  echo 'fn u() {}' >>"$changed"
+  want="$(tests_of "$D/part.rs" 2 "$changed")"
+  [ "$changed" = "$D/part/more.rs" ] || want="$(beside "$D/bare.rs")"$'\n'"$want"
+  plan "only $changed changed" 0 "$want"
+done
+echo 'fn u() {}' >>"$D/own.rs"
+# not_own <file>...: a line for each listed file of a module whose tests changed, that has its own.
+not_own() { printf "$D/%s: tests of its module changed, none of its own: no run\n" "$@"; }
+plan "tests that lib.rs declares" 0 "$(not_own part.rs side.rs sub/mod.rs sub/y.rs kit.rs)
+$(for f in lib.rs bare.rs sub/x.rs kit/x.rs; do tests_of "$D/$f" 1 "$D/own.rs"; echo; done)"
+# Tests of another listed file by their name, whoever declares them.
+echo 'fn u() {}' >>"$D/side_tests.rs"
+plan "tests named after a file" 0 "$(not_own part.rs sub/mod.rs sub/y.rs kit.rs)
+$(for f in lib.rs bare.rs side.rs sub/x.rs kit/x.rs; do tests_of "$D/$f" 1 "$D/side_tests.rs"; echo; done)"
+# Tests that a module declares stand for the files of its folder that have none; one that has some is
+# named.
+echo 'fn u() {}' >>"$D/sub/both.rs"
+plan "tests of a mod.rs" 0 "$D/sub/y.rs: tests of its module changed, none of its own: no run
+$(tests_of "$D/sub/mod.rs" 1 "$D/sub/both.rs")
+$(tests_of "$D/sub/x.rs" 1 "$D/sub/both.rs")"
+echo 'fn u() {}' >>"$D/kit/tests.rs"
+plan "tests of a file with a folder" 0 "$(tests_of "$D/kit.rs" 1 "$D/kit/tests.rs")
+$(tests_of "$D/kit/x.rs" 1 "$D/kit/tests.rs")"
+# Tests inside the file: gone, and changed beside a comment that cargo-mutants takes for a change.
+printf 'fn a() {} // MUT\n#[cfg(test)]\nmod tests {\n}\n' >"$C/deny/a.rs"
+plan "a test inside the file is gone" 0 "$(tests_of "$C/deny/a.rs" 1 "$C/deny/a.rs")"
+printf '//\n//\n//\n//\nfn a() {} // MUT\n#[cfg(test)]\nmod tests {\n}\n' >"$C/deny/a.rs"
+plan "a test inside the file is gone, and the file is longer" 0 "$(tests_of "$C/deny/a.rs" 1 "$C/deny/a.rs")"
+printf 'fn a() {} // MUT\n// Words. MUT\n#[cfg(test)]\nmod tests {\n    fn u() {}\n}\n' >"$C/deny/a.rs"
+plan "a test inside the file, and a comment" 0 "$(tests_of "$C/deny/a.rs" 2 "$C/deny/a.rs")"
+printf 'fn a() {} // MUT\n#[cfg(test)]\nmod tests {\n    fn t() {}\n}\nconst K: u8 = 1;\n' >"$C/deny/a.rs"
+plan "a line after the tests" 0 "$(no_line "$C/deny/a.rs" 1)"
+printf 'fn a() {} // MUT\n' >"$C/deny/a.rs"
+plan "the whole module of tests is gone" 0 "$(tests_of "$C/deny/a.rs" 1 "$C/deny/a.rs")"
+rm "$D/own.rs"
+printf 'fn m() {} // MUT\n#[cfg(test)]\nmod side_tests;\n' >"$D/lib.rs"
+plan "the test file is gone" 0 "$(unlisted "$D/own.rs")
+$(no_line "$D/lib.rs" 1)"
+printf '// Words.\nfn c() {} // MUT\nconst K: u8 = 2;\n' >"$D/bare.rs"
+plan "a line with no mutant" 0 "$(no_line "$D/bare.rs" 1)"
+echo 'fn u() {}' >>"$D/part/more.rs"
+echo 'fn n() {} // MUT' >>"$D/part.rs"
+plan "the file and its tests" 0 "$(in_change "$D/part.rs" 1)"
+# cargo-mutants takes a comment inside a function for a change of it.
+echo '// Words in a function. MUT' >>"$D/part.rs"
+plan "only a comment, in a function" 0 "$D/part.rs: only comments changed, no run
+$nothing"
+echo '// Words in a function. MUT' >>"$D/part.rs"
+echo 'fn u() {}' >>"$D/part/more.rs"
+plan "a comment in a function, and the tests" 0 "$(tests_of "$D/part.rs" 3 "$D/part/more.rs")"
+printf '// Other words.\n\nfn c() {} // MUT\nconst K: u8 = 1;\n' >"$D/bare.rs"
+plan "only a comment" 0 "$D/bare.rs: only comments changed, no run
+$nothing"
+
+# In no list and nobody's test: named, never passed over in silence; gone, or no Rust, too.
+echo 'fn u() {}' | tee -a "$D/loose.rs" "$D/part/inner.rs" crates/other/src/lib.rs >/dev/null
+rm crates/daemon/tests/whole.rs
+echo '{}' >crates/daemon/tests/data.json
+plan "in no list" 0 "$(unlisted "$D/loose.rs")
+$(unlisted "$D/part/inner.rs")
+$(unlisted crates/daemon/tests/data.json)
+$(unlisted crates/daemon/tests/whole.rs)
+$nothing"
+echo '# more' | tee -a .cargo/mutants.toml .config/nextest.toml >/dev/null
+sed 's/:= --lib/:= --lib --test=whole/' Makefile >"$tmp/Makefile" && cp "$tmp/Makefile" Makefile
+plan "the settings of the runs" 0 ".cargo/mutants.toml: changed, and every mutation run reads it: no run
+.config/nextest.toml: changed, and every mutation run reads it: no run
+MUTANTS_WIDE_TESTS_DAEMON: changed, so its list runs with other tests: no run
+$nothing"
+
+# A file that enters a list runs whole, though none of its lines changed; so does a new list.
+printf 'fn t() {} // MUT\n' >"$D/loose.rs"
+commit "a mutant in no list"
+old="$base" base="$(git rev-parse HEAD)"
+sed 's/bare\.rs/bare.rs loose.rs/' Makefile >"$tmp/Makefile" && cp "$tmp/Makefile" Makefile
+plan "a file enters a list" 0 "$D/loose.rs: 1 mutants, the whole file (it is new in its list)"
+printf 'MUTANTS_WIDE_NEW_2 = %s/loose.rs\nMUTANTS_WIDE_PACKAGE_NEW_2 = daemon\nmutants-wide-new-2:\n' "$D" >>Makefile
+plan "a new list" 0 "$D/loose.rs: 1 mutants, the whole file (it is new in its list)"
+sed 's/bare\.rs //' Makefile >"$tmp/Makefile" && cp "$tmp/Makefile" Makefile
+plan "a file leaves its list" 0 "$D/bare.rs: taken off its list: no run
+no listed file and no test of one changed since $base"
+base="$old"
+git reset -q --hard "$base"
+
+# What it cannot answer is an error, never an empty plan. refused <label> <words of the error>
+refused() {
+  plan "$1" 2 ""
+  grep -qF -- "$2" "$tmp/err" || bad "$1: not told why: $(cat "$tmp/err")"
+}
+printf 'fn b() {} // MUT\n#[cfg(test)]\nmod gone;\n' >"$C/deny/b.rs"
+refused "a test module with no file" "deny/b.rs:3: the file of the test module \`gone\` is not found"
+printf '#[cfg(test)]\nmod tests {\n    mod within;\n}\n' >"$C/deny/b.rs"
+refused "a module inside another" "deny/b.rs:3: a module declared inside another one"
+printf '#[cfg(test)]\n#[allow(\n    dead_code\n)]\nmod gone;\n' >"$C/deny/b.rs"
+refused "an attribute over several lines" "deny/b.rs:5: an attribute over several lines"
+echo 'fn n() {} // MUT' >>"$D/part.rs"
+FAKE_CARGO=broken refused "cargo-mutants fails" "no such crate"
+echo 'x := 1' >Makefile
+refused "no list" "gives no mutation list"
+sed '/^MUTANTS_WIDE_PACKAGE_DAEMON/d' Makefile >"$tmp/Makefile" && cp "$tmp/Makefile" Makefile
+refused "a list with no package" "gives MUTANTS_WIDE_DAEMON no package"
+printf 'mutants-wide-shim:\n' >>Makefile
+refused "a target with no list" "no list and target together: mutants-wide-shim"
+echo 'fn u() {}' >"$D/untracked.rs"
+rc=0
+/usr/bin/python3 -I "$script" --list "$base" >"$tmp/out" 2>&1 || rc=$?
+[ "$rc" -eq 2 ] && grep -q "not committed" "$tmp/out" || bad "a tree that is not committed: exit $rc, $(cat "$tmp/out")"
+rm "$D/untracked.rs"
+for args in "--lists" "--list $base HEAD" "nosuchcommit"; do
+  rc=0
+  # Words of one string on purpose.
+  # shellcheck disable=SC2086
+  /usr/bin/python3 -I "$script" $args >"$tmp/out" 2>&1 || rc=$?
+  [ "$rc" -eq 2 ] || bad "arguments '$args': exit $rc, want 2"
+done
+
+# The runs: each file through the target of its own list, one at a time, the diff given or not.
+diff_file=target/mutants-diff/change.diff
+B="mutants $C/deny/b.rs $diff_file"
+P="mutants-wide-daemon $D/part.rs $diff_file"
+two_files() { echo 'fn n() {} // MUT' | tee -a "$C/deny/b.rs" "$D/part.rs" >/dev/null; }
+two_files
+echo 'const N: u8 = 1;' >>"$D/sub/y.rs"
+runs "three files" 0 "$B
+$P
+mutants-wide-daemon $D/sub/y.rs whole"
+grep -q '^+fn n() {} // MUT' "$diff_file" || bad "the diff does not hold the change"
+grep -q '^ fn b() {} // MUT' "$diff_file" || bad "the diff has no lines around the change"
+# Nothing outside narrows a run or the plan: not the environment, not the outer make's own words.
+two_files
+echo 'const N: u8 = 1;' >>"$D/sub/y.rs"
+MUTANTS_IN_DIFF=stray MUTANTS_SHARD=0/8 runs "variables left in the environment" 0 "$B
+$P
+mutants-wide-daemon $D/sub/y.rs whole"
+two_files
+runs "variables of the outer make" 0 "$B
+$P" MUTANTS_WIDE_DAEMON="$D/bare.rs" MUTANTS_SHARD=0/8
+# A red run is red wherever it stands.
+for red in "$C/deny/b.rs" "$D/part.rs"; do
+  two_files
+  RED="$red" runs "a missed mutant in $red" 1 "$B
+$P"
+  [ "$(grep -c RED "$tmp/out")" -eq 1 ] && grep -q "^$red: .*RED" "$tmp/out" || bad "red $red is not named alone: $(cat "$tmp/out")"
+done
+# No mutant of the change builds: the whole file decides. None of the file's builds: red, and once.
+echo 'fn n() {} // MUT' >>"$D/part.rs"
+RESULT=unviable runs "no mutant builds" 0 "$P
+mutants-wide-daemon $D/part.rs whole"
+echo 'fn n() {} // MUT' >>"$D/part.rs"
+RESULT=never runs "no mutant of the file builds" 1 "$P
+mutants-wide-daemon $D/part.rs whole"
+echo 'fn n() {} // MUT' >>"$D/part.rs"
+RESULT=broken runs "a run that failed before its first mutant" 1 "$P"
+two_files
+MUTANTS_DIFF_ONLY="$D/part.rs" runs "one file alone" 0 "$P"
+grep -qxF "$C/deny/b.rs: in the plan, left out by MUTANTS_DIFF_ONLY" "$tmp/out" || bad "what is left out is not named"
+echo 'fn n() {} // MUT' >>"$D/part.rs"
+MUTANTS_DIFF_ONLY="$D/bare.rs" runs "a file that is not in the plan" 1 ""
+runs "nothing to run" 0 ""
+
+# The base is the merge base, with origin/main if none is named: what main has since is not the
+# branch's change.
+echo 'fn n() {} // MUT' >>"$C/deny/b.rs"
+commit "main went on"
+git update-ref refs/remotes/origin/main HEAD
+git reset -q --hard "$base"
+echo 'fn n() {} // MUT' >>"$D/part.rs"
+commit "the branch"
+[ "$(/usr/bin/python3 -I "$script" --list)" = "$(in_change "$D/part.rs" 1)" ] || bad "the plan is not the branch's own change"
+git reset -q --hard "$base"
+
+# The Makefile's own targets: the diff reaches cargo-mutants in every one, and only when it is given.
+cd "$root"
+mapfile -t targets < <(grep -oE '^mutants(-wide-[a-z]+)?:' Makefile | tr -d :)
+[ "${#targets[@]}" -ge 6 ] || bad "only ${#targets[@]} mutation targets found"
+for target in "${targets[@]}"; do
+  make -n "$target" MUTANTS_IN_DIFF=some.diff | tr '\n' ' ' | grep -qE "cargo mutants --package.* --in-diff 'some.diff' .*mutants-gate.sh" ||
+    bad "make $target does not hand the diff on"
+  ! make -n "$target" | grep -q -e --in-diff || bad "make $target narrows its run without being asked"
+done
+! grep -qiE 'in.diff|mutants-diff' .github/workflows/nightly.yml || bad "the nightly narrows a run"
+# The real tree: every list is read, and every test module of a listed file is found.
+/usr/bin/python3 -I -B - "$script" <<'EOF' || bad "the real tree is not read whole"
+import importlib.util
+import sys
+
+spec = importlib.util.spec_from_file_location("mutants_diff", sys.argv[1])
+module = importlib.util.module_from_spec(spec)
+sys.modules["mutants_diff"] = module
+spec.loader.exec_module(module)
+files = module.lists_of("Makefile").files
+lists = {listed.variable for listed in files.values()}
+tests, _ = module.tests_of(files)
+assert len(lists) == 6 and len(files) > 250
+src = "crates/sallyd/src"
+for file, test in [
+    (f"{src}/approvals/queue.rs", f"{src}/approvals/queue_tests.rs"),
+    (f"{src}/approvals/queue/decide.rs", f"{src}/approvals/queue_tests.rs"),
+    (f"{src}/sandbox/oci/linux.rs", f"{src}/sandbox/oci/tests.rs"),
+    (f"{src}/rpc/control_pull.rs", f"{src}/rpc/control_pull_tests.rs"),
+]:
+    assert test in tests[file], f"{file} has not {test}"
+EOF
+
+[ "$fail" -eq 0 ] && echo "mutants_diff_test: ok"
+exit "$fail"

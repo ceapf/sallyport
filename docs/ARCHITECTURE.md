@@ -3361,6 +3361,13 @@ list matches no Rust file or lies outside the package its run mutates, or a list
 mutation target first runs `scripts/mutants-reach.sh`, which fails unless cargo-mutants, asked with
 the run's own package and files, reaches exactly the files of the list (#193).
 
+Before a merge, `make mutants-diff` (`scripts/mutants_diff.py`) runs only the mutants of the lines
+that the branch changes, through the same targets, so by the same lists, limits and gate. A listed
+file runs whole if only its tests changed, if no line of its change has a mutant, if it is new in
+its list, or if no mutant of its change could be built. What else changed in the crates of the lists
+or in the settings of the runs is named and does not run. A mutant in an unchanged line that a changed function no longer catches shows only
+in the nightly, which runs every list whole.
+
 The nightly also runs `loaded-repeat` (#141): RT-AG-09's bombs binary, 10 repeats beside one
 `make test` pass (`make loaded-repeat`, `scripts/loaded-repeat.sh`). It reports and does not gate:
 the job fails on a red repeat, on a load pass that fails the fork-bomb test, or on fewer than 10
