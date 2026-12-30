@@ -62,10 +62,11 @@ esac
 EOF
 chmod +x "$tmp/bin/gh"
 
-# run_ <id> <number> <conclusion> [status] [event] [path] [head]: one run, as GitHub tells it.
+# run_ <id> <number> <conclusion> [status] [event] [path] [head] [title]: one run, as GitHub tells it.
 run_() {
-  printf '{"id":%s,"run_number":%s,"conclusion":%s,"status":"%s","event":"%s","path":"%s","head_sha":"%s"}' \
-    "$1" "$2" "$3" "${4:-completed}" "${5:-pull_request}" "${6:-.github/workflows/ci.yml}" "${7:-$tip}"
+  printf '{"id":%s,"run_number":%s,"conclusion":%s,"status":"%s","event":"%s","path":"%s","head_sha":"%s","display_title":"%s"}' \
+    "$1" "$2" "$3" "${4:-completed}" "${5:-pull_request}" "${6:-.github/workflows/ci.yml}" "${7:-$tip}" \
+    "${8:-pull request 5 into main}"
 }
 # runs <count> <run>...
 runs() {
@@ -122,8 +123,20 @@ runs 1 "$(run_ 7 3 '"success"' completed pull_request .github/workflows/other.ym
 says no "a run of another workflow" "no run" "$good"
 runs 1 "$(run_ 7 3 '"success"' completed pull_request .github/workflows/ci.yml "$other")"
 says no "a run of another commit" "no run" "$good"
-runs 101 "$(run_ 7 3 '"success"')"
-says no "more runs than were read" "101 runs" "$good"
+runs 2 "$(run_ 7 3 '"success"')"
+says no "a run that was not read" "2 runs" "$good"
+# Which branch it was into. The title is this repository's own `run-name`; any other says nothing.
+for title in "pull request 5 into other" "pull request 5 into main2" "pull request 5 into other/main" \
+  "x pull request 5 into main" 'pull request 5 into other\npull request 5 into main' \
+  'pull request 5 into main\n' "Fix the thing"; do
+  runs 1 "$(run_ 7 3 '"success"' completed pull_request .github/workflows/ci.yml "$tip" "$title")"
+  says no "a run with the title '$title'" "into main" "$good"
+done
+runs 2 "$(run_ 7 3 '"success"')" \
+  "$(run_ 8 4 '"success"' completed pull_request .github/workflows/ci.yml "$tip" "pull request 6 into other")"
+says no "a later run into another branch" "run 8 does not say" "$good"
+echo '{"total_count":1,"workflow_runs":[{"id":7,"run_number":3,"conclusion":"success","status":"completed","event":"pull_request","path":".github/workflows/ci.yml","head_sha":"'"$tip"'"}]}' >"$tmp/runs"
+says no "a run without a title" "cannot be read" "$good"
 runs 2 "$(run_ 7 3 '"success"')" "$(run_ 8 4 '"failure"')"
 says no "a later run that failed" "run 8 ended with failure" "$good"
 runs 2 "$(run_ 8 2 '"failure"')" "$(run_ 7 3 '"success"')"
@@ -174,14 +187,25 @@ done
 # The workflows. Each asks for its own file, on a push alone; every other job runs unless the event is
 # a push and the answer is "yes", also when the job that asks was skipped or failed.
 # job <file> <name>: the lines of that job.
-job() { awk -v j="  $2:" '/^jobs:/ { in_jobs = 1; next } in_jobs && /^  [a-z]/ { on = ($0 == j) } on' "$1"; }
+job() { awk -v j="  $2:" '/^jobs:/ { in_jobs = 1; next } in_jobs && /^  [A-Za-z_"]/ { on = ($0 == j) } on' "$1"; }
 # The expressions are GitHub's, not the shell's.
 # shellcheck disable=SC2016
 {
   runs_if="github.event_name != 'push' || needs.merged.outputs.same != 'yes'"
   plain="    if: \${{ !cancelled() && ($runs_if) }}"
   last="    if: \${{ always() && ($runs_if) }}"
+  title='run-name: "${{ github.event_name == '"'pull_request'"' && format('"'pull request {0} into {1}'"', github.event.pull_request.number, github.base_ref) || '"''"' }}"'
 }
+# A push must not end the weekly run, which it then may not replace.
+# shellcheck disable=SC2016 # the expression is GitHub's
+grep -qxF -- '  group: images-${{ github.event_name }}-${{ github.ref }}' "$root/.github/workflows/images.yml" ||
+  bad "images.yml: runs of two events are in one group"
+# A target that is no phony one does nothing once a file has its name.
+phony="$(grep '^\.PHONY:' "$root/Makefile")"
+for target in redteam redteam-lists redteam-part redteam-joined shim fuzz fuzz-part fuzz-joined nextest nextest-rest coverage deny zizmor \
+  test-scripts test-harness fmt clippy forbid-unsafe mutants-paths shim-check images engine-rows; do
+  [[ " ${phony#*:} " == *" $target "* ]] || bad "Makefile: $target is not phony"
+done
 for name in ci images; do
   file="$root/.github/workflows/$name.yml"
   asks="$(job "$file" merged)"
@@ -190,8 +214,13 @@ for name in ci images; do
     "        run: bash scripts/tested-tree.sh \"\$GITHUB_SHA\" $name.yml >>\"\$GITHUB_OUTPUT\""; do
     grep -qxF -- "$line" <<<"$asks" || bad "$name.yml, job merged: no line '$line'"
   done
+  may="$(awk '/^    permissions:/ { on = 1; print; next } on && /^      / { print; next } { on = 0 }' <<<"$asks")"
+  [ "$may" = $'    permissions:\n      contents: read\n      actions: read' ] ||
+    bad "$name.yml, job merged: it may do other than read the runs: $may"
   [ "$(grep -c ': write' "$file")" -eq 0 ] || bad "$name.yml: a job may write"
-  names="$(awk '/^jobs:/ { on = 1; next } on && /^  [a-z][a-z-]*:$/ { gsub(/[ :]/, ""); print }' "$file")"
+  grep -qxF -- "$title" "$file" || bad "$name.yml: a run's title does not say which branch it is into"
+  # Every key of the jobs, in whatever form, so none is passed over.
+  names="$(awk '/^jobs:/ { on = 1; next } on && /^  [^ #]/ { sub(/^  /, ""); sub(/:.*$/, ""); print }' "$file")"
   [ "$(wc -l <<<"$names")" -ge 2 ] || bad "$name.yml: the jobs are not found"
   while IFS= read -r n; do
     [ "$n" != merged ] || continue

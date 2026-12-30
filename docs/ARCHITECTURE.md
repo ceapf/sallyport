@@ -3191,17 +3191,17 @@ binary, once its archive has the SHA-256 that `ci.yml` commits, and fails on any
 | `coverage` | `make coverage`: cargo-llvm-cov, `sally-core` ≥ 90 % lines; each of `sallyd/src/{egress,rpc,llm,approvals,tools}/` ≥ 85 % over its files together (lib tests, `scripts/coverage-gate.sh`) |
 | `fuzz` | 60 s per cargo-fuzz target on a pinned nightly, run by `fuzz-part` in three jobs with every third target each (`make fuzz-part`). This job always runs on a pull request, and is green only if all parts succeeded and together ran every target of `fuzz/` once (`scripts/fuzz-parts.sh`); a part that failed, was cancelled or was skipped makes it red |
 | `zizmor` | GitHub Actions static analysis, offline, no findings at `low` or above |
-| `doctor-syntax` | `bash -n` over every script; `make test-scripts`; the pull request's commit trailers; that a pull request which changes what goes into an image raises `images/contract` or says in its description why not (`scripts/image-contract.sh`); `make test-harness`: the reference harness's tests, lint and type check, with the packages its image holds |
+| `doctor-syntax` | `bash -n` over every script; `make test-scripts`; the pull request's commit trailers; that a pull request which changes what goes into an image, or the helper that decides how one is built, raises `images/contract` or says in its description why not (`scripts/image-contract.sh`); `make test-harness`: the reference harness's tests, lint and type check, with the packages its image holds |
 
 A merge into `main` is not tested twice. On a push to `main`, the first job of `ci.yml` and of
 `images.yml`, `merged`, asks whether exactly this tree was tested already
 (`scripts/tested-tree.sh`). It says so only if the commit is a merge of two whose tree is its second
 parent's, that parent holds the first, and the newest run of the same workflow for a pull request on
-that parent ended with success in every job, read from GitHub with the job's read-only token. Then
-the other jobs are skipped. After any other answer, an error in reading too, every job runs. On a
-pull request none is ever skipped for it, since a skipped required check would count as passed. The
-nightly asks nothing and runs whole. What it does not see: a pull request whose target branch was
-changed after its run.
+that parent was for one into `main` (the run's title says so, by the workflow's `run-name`) and ended
+with success in every job, read from GitHub with the job's read-only token. Then the other jobs are
+skipped. After any other answer, an error in reading too, every job runs. On a pull request none is
+ever skipped for it, since a skipped required check would count as passed. The nightly asks nothing
+and runs whole.
 
 Nightly (`nightly.yml`): `make mutants`, cargo-mutants over the deny paths
 (`manifest::validate`, `paths`, `links`, `location`, `host`, `mountinfo`, `config`, `trusted` today;

@@ -2,7 +2,7 @@
 CARGO ?= cargo --locked
 MUSL  := x86_64-unknown-linux-musl
 
-.PHONY: lint fmt clippy fuzz-check deny forbid-unsafe test test-scripts test-harness nextest nextest-rest coverage mutants mutants-wide-core mutants-wide-sallyd mutants-wide-shim mutants-wide-cli mutants-wide-keys mutants-paths zizmor shim shim-check images images-install fuzz fuzz-part fuzz-joined redteam redteam-lists redteam-part redteam-joinedengine-rows engine-rows-lint loaded-repeat redteam-gpu e2e-gpu doctor
+.PHONY: lint fmt clippy fuzz-check deny forbid-unsafe test test-scripts test-harness nextest nextest-rest coverage mutants mutants-wide-core mutants-wide-sallyd mutants-wide-shim mutants-wide-cli mutants-wide-keys mutants-paths zizmor shim shim-check images images-install fuzz fuzz-part fuzz-joined redteam redteam-lists redteam-part redteam-joined engine-rows engine-rows-lint loaded-repeat redteam-gpu e2e-gpu doctor
 
 lint: fmt clippy engine-rows-lint fuzz-check forbid-unsafe deny mutants-paths
 

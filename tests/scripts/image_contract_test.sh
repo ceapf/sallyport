@@ -313,9 +313,18 @@ STEP
 )"
 got="$(awk '/^      [-#]/ { on = /- name: the images. contract number/ } on' <<<"$job")"
 [ "$got" = "$want" ] || bad "ci.yml's step is another one: $(diff <(echo "$want") <(echo "$got"))"
-if grep -E '^    (if|continue-on-error):' <<<"$job"; then bad "the job doctor-syntax has a condition"; fi
-[ "$(grep -cE 'pull-requests:|github\.token|secrets\.' "$wf")" -eq 2 ] ||
-  bad "ci.yml gives a token or a right to more than the one step"
+# Its one condition is true on every pull request, whatever the job `merged` says.
+# shellcheck disable=SC2016 # the expression is GitHub's
+[ "$(grep -E '^    (if|continue-on-error):' <<<"$job")" = \
+  '    if: ${{ !cancelled() && (github.event_name != '"'push' || needs.merged.outputs.same != 'yes') }}" ] ||
+  bad "the job doctor-syntax has another condition"
+# The token goes to that step, and to the one of the job `merged`, which runs on a push alone.
+right='pull-requests:|github\.token|secrets\.'
+[ "$(grep -cE "$right" <<<"$job")" -eq 2 ] || bad "doctor-syntax gives a token or a right to another step"
+merged="$(awk '/^  [a-z]/ { on = ($0 == "  merged:") } on' "$wf")"
+[ "$(grep -E "$right" <<<"$merged")" = '          GH_TOKEN: ${{ github.token }}' ] ||
+  bad "the job merged has another token or right"
+[ "$(grep -cE "$right" "$wf")" -eq 3 ] || bad "ci.yml gives a token or a right to a third step"
 step="$(grep -n 'image-contract.sh check' <<<"$job" | cut -d: -f1)"
 harness="$(grep -n 'make test-harness' <<<"$job" | cut -d: -f1)"
 [ "${step:-0}" -gt 0 ] && [ "$step" -lt "${harness:-0}" ] ||

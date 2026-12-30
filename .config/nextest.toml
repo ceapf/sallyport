@@ -1,6 +1,6 @@
 # cargo-nextest configuration. Mutation runs use a profile of their own; `make nextest`,
 # `make redteam` and CI run the default profile, which this file leaves unchanged (#82) but for
-# the two overrides below. CI's two red-team parts run it with a report added.
+# the two overrides below. CI's three red-team parts run it with a report added.
 
 # #372: RT-AG-09's both-limits leg prints its memory figures per cgroup level; CI shows them for a
 # passing run too, so each run's figures can be read. Output only: no timing or retry changes.

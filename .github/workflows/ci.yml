@@ -1,4 +1,7 @@
 name: ci
+# scripts/tested-tree.sh reads which branch a pull request's run was into. Other runs keep GitHub's
+# own title.
+run-name: "${{ github.event_name == 'pull_request' && format('pull request {0} into {1}', github.event.pull_request.number, github.base_ref) || '' }}"
 on:
   pull_request:
   push:
@@ -24,8 +27,9 @@ jobs:
   # A merge that left exactly the tree its pull request was tested on, whole and with success, is not
   # tested again (scripts/tested-tree.sh). On a push to main this job asks; after a "yes" every other
   # job is skipped. After any other answer, and when this job fails or gives none, each runs. On a
-  # pull request it is skipped and nothing reads it: each `if` below is true there whatever it says,
-  # because a skipped required check would count as passed.
+  # pull request it is skipped and nothing reads it: no answer can leave a job out there, because a
+  # skipped required check would count as passed. A pull request's run that is cancelled may still
+  # skip a job that had not begun; `redteam` and `fuzz` run then too, and are red.
   merged:
     if: github.event_name == 'push'
     runs-on: ubuntu-24.04
@@ -334,7 +338,8 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: bash scripts/check-trailers.sh "$BASE_SHA" "$HEAD_SHA"
-      # A change to what goes into an image raises images/contract, or the description says why not.
+      # A change to what goes into an image, or to the helper that decides how one is built, raises
+      # images/contract, or the description says why not.
       # The description is read as it is now, not as the event had it, so after a correction it is
       # enough to run the job again. The base is the target branch as the checkout fetched it: the
       # event's own copy may be older than what the pull request already holds of it.

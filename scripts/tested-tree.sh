@@ -7,15 +7,15 @@
 #   - the commit is a merge of two, its tree is its second parent's, and the second parent holds the
 #     first. A pull request's run tests the branch merged with main as main is then; a branch that
 #     holds the main it was merged into gives its own tree with every earlier main too.
-#   - the newest run of this same workflow file for a pull request on that second parent has ended
-#     with success, and so has every job of it: the job `merged`, which asks this and runs on a push
-#     alone, was skipped there. The required checks would not be enough: the image job is none.
+#   - the newest run of this same workflow file for a pull request on that second parent was for one
+#     into main: a run into another branch tested the branch merged with that one. Its title says
+#     so, by the `run-name` of both workflows; a target changed later changes no run's title.
+#   - that run has ended with success, and so has every job of it: the job `merged`, which asks this
+#     and runs on a push alone, was skipped there. The required checks would not be enough: the
+#     image job is none.
 #
 # Anything else is a "no", an error in reading too: then everything runs, as it always did. So the
 # exit status is 0 for both; 2 is a usage error, which prints no answer.
-#
-# Not seen: a pull request whose target branch was changed after its run, which tested the branch
-# merged with that other branch.
 #
 # Reads GitHub with `gh` ($GH_TOKEN, read-only; $REPO is owner/name). Tested by
 # tests/scripts/tested_tree_test.sh, which also checks the two workflows.
@@ -52,19 +52,22 @@ ask() {
   jq -er --arg path ".github/workflows/$workflow" --arg head "$second" "$2" <<<"$got"
 }
 
-# The newest run, as "<id> <what it ended with>".
+# The newest run, as "<id> <what it ended with>", or "<id> elsewhere" if it was not into main.
 run="$(ask "repos/$REPO/actions/workflows/$workflow/runs?head_sha=$second&event=pull_request&per_page=100" '
-  if .total_count > 100 then "many \(.total_count) runs"
-  else [.workflow_runs[] | select(.event == "pull_request" and .path == $path and .head_sha == $head)]
-    | if length == 0 then "none" else max_by(.run_number)
-      | "\(.id) \(if .status == "completed" then .conclusion else .status end)" end
-  end')" || no "the runs on $second cannot be read"
+  .total_count as $n
+  | if (.workflow_runs | length) != $n then "many \($n) runs"
+    else [.workflow_runs[] | select(.event == "pull_request" and .path == $path and .head_sha == $head)]
+      | if length == 0 then "none" else max_by(.run_number)
+        | "\(.id) \(if .display_title | test("\\Apull request [0-9]+ into main\\z") | not then "elsewhere"
+            elif .status == "completed" then .conclusion else .status end)" end
+    end')" || no "the runs on $second cannot be read"
 case "$run" in
   none) no "no run of $workflow for a pull request on $second" ;;
-  many\ *) no "$second has ${run#many }, more than are read" ;;
+  many\ *) no "$second has ${run#many }, and not all were read" ;;
 esac
 read -r id ended <<<"$run"
 [[ "$id" =~ ^[0-9]+$ ]] || no "the runs on $second cannot be read"
+[ "$ended" != elsewhere ] || no "run $id does not say that it was for a pull request into main"
 [ "$ended" = success ] || no "run $id ended with $ended"
 
 jobs="$(ask "repos/$REPO/actions/runs/$id/jobs?filter=latest&per_page=100" '
