@@ -9,10 +9,11 @@
 #   joined             the last job (`make fuzz-joined`): $RESULT, the parts' result, is `success`, and
 #                      $RAN_1, $RAN_2 and $RAN_3, what `run` wrote in each part, name every target once
 #
-# The targets are the [[bin]] entries of fuzz/Cargo.toml, and each must be a file of
-# fuzz/fuzz_targets/ that has a fuzz_target!, and each such file, in a folder there too, an entry: a
-# target that only one of the two knows fails every command here. Names every problem on stderr, then exits 1; exit 2 is a
-# usage error. Tested by tests/scripts/fuzz_parts_test.sh, which also checks ci.yml.
+# The targets are the [[bin]] entries of fuzz/Cargo.toml, and each must be a file that stands in
+# fuzz/fuzz_targets/ itself and has a fuzz_target!, and each such file an entry: a target that only one
+# of the two knows fails every command here, and so does one in a folder there. A link counts as what
+# it names. Names every problem on stderr, then exits 1; exit 2 is a usage error. Tested by
+# tests/scripts/fuzz_parts_test.sh, which also checks ci.yml.
 export LC_ALL=C
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -50,7 +51,13 @@ targets() {
   }
   once="$(uniq <<<"$listed")" || exit 1
   twice="$(uniq -d <<<"$listed")" || exit 1
-  files="$(cd "$dir/fuzz_targets" && grep -rl --include='*.rs' 'fuzz_target!' . | sed 's|^\./||; s|\.rs$||' | sort)" || exit 1
+  # -R, not -r: that one passes a link over. grep's 1 is a folder without a target; the rest is a fault.
+  files="$(cd "$dir/fuzz_targets" >/dev/null || exit 2; grep -Rl --include='*.rs' 'fuzz_target!' .)" ||
+    [ "$?" -eq 1 ] || {
+    echo "fuzz-parts: fuzz/fuzz_targets cannot be read" >&2
+    exit 1
+  }
+  files="$(sed 's|^\./||; s|\.rs$||' <<<"$files" | sort)" || exit 1
   foreign="$(comm -23 <(echo "$once") <(echo "$files"))" || exit 1
   lost="$(comm -13 <(echo "$once") <(echo "$files"))" || exit 1
   each "fuzz/Cargo.toml has " "$twice" " twice"

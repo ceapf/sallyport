@@ -78,6 +78,24 @@ for name in lost a; do
   echo 'fuzz_target!(|data: &[u8]| {});' >"$fuzz/fuzz_targets/more/$name.rs"
   expect 1 "a target in a folder, $name" "fuzz/Cargo.toml has no target more/$name" list 1
 done
+# A link to a target counts as one, and so does what stands in a folder that a link names.
+mkdir "$tmp/elsewhere"
+echo 'fuzz_target!(|data: &[u8]| {});' >"$tmp/elsewhere/far.rs"
+crate a b c
+ln -s "$tmp/elsewhere/far.rs" "$fuzz/fuzz_targets/lost.rs"
+expect 1 "a link without its [[bin]]" "fuzz/Cargo.toml has no target lost" list 1
+crate a b c
+ln -s "$tmp/elsewhere" "$fuzz/fuzz_targets/more"
+expect 1 "a link to a folder" "fuzz/Cargo.toml has no target more/far" list 1
+crate a b c
+ln -sf "$tmp/elsewhere/far.rs" "$fuzz/fuzz_targets/a.rs"
+expect 0 "a target that is a link" "" list 1
+crate a b c
+ln -s "$tmp/gone.rs" "$fuzz/fuzz_targets/lost.rs"
+expect 1 "a link to nothing" "fuzz/fuzz_targets cannot be read" list 1
+crate a
+echo 'fn main() {}' >"$fuzz/fuzz_targets/a.rs"
+expect 1 "no file with a target" "fuzz_targets/a.rs is no fuzz target" list 1
 crate a b c
 rm "$fuzz/fuzz_targets/b.rs"
 expect 1 "a target without its file" "fuzz_targets/b.rs is no fuzz target" list 1
