@@ -140,6 +140,10 @@ runs() {
   git reset -q --hard "$base"
 }
 in_change() { printf '%s: %s mutants, in the change (the change)' "$1" "$2"; }
+in_both() {
+  local rest="its tests changed too, the rest of the file does not run"
+  printf '%s: %s mutants, in the change (the change; %s: %s)' "$1" "$2" "$rest" "$3"
+}
 tests_of() { printf '%s: %s mutants, the whole file (its tests changed: %s)' "$1" "$2" "$3"; }
 no_line() { printf '%s: %s mutants, the whole file (it changed, by no line that has a mutant)' "$1" "$2"; }
 unlisted() { printf "%s: changed, but in no list and no listed file's test: no run" "$1"; }
@@ -199,7 +203,9 @@ printf '// Words.\nfn c() {} // MUT\nconst K: u8 = 2;\n' >"$D/bare.rs"
 plan "a line with no mutant" 0 "$(no_line "$D/bare.rs" 1)"
 echo 'fn u() {}' >>"$D/part/more.rs"
 echo 'fn n() {} // MUT' >>"$D/part.rs"
-plan "the file and its tests" 0 "$(in_change "$D/part.rs" 1)"
+plan "the file and its tests" 0 "$(in_both "$D/part.rs" 1 "$D/part/more.rs")"
+printf 'fn a() {} // MUT\nfn n() {} // MUT\n#[cfg(test)]\nmod tests {\n    fn u() {}\n}\n' >"$C/deny/a.rs"
+plan "the file and a test inside it" 0 "$(in_both "$C/deny/a.rs" 1 "$C/deny/a.rs")"
 # cargo-mutants takes a comment inside a function for a change of it.
 echo '// Words in a function. MUT' >>"$D/part.rs"
 plan "only a comment, in a function" 0 "$D/part.rs: only comments changed, no run
