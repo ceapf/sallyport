@@ -16,7 +16,7 @@ use sallyd::sandbox::{
 };
 
 mod common;
-use common::card::{DRIVER, card_with};
+use common::card::{DRIVER, card_with, cardless_argv};
 use common::container::*;
 use common::plant::{Hostile, Plant, assert_plain, hostile_home};
 use common::*;
@@ -1310,16 +1310,23 @@ fn assert_probe_clean(out: &str) {
 /// generated `containers.conf`, which this control drops; so the control differs from the
 /// product only in the defences it takes out. The probe's output.
 async fn unguarded_case(x: &Lx, tag: &str, h: &Hostile) -> String {
-    assert_eq!(h.plant, Plant::Analogue, "control: only the analogue plant");
     let v = x.f.load("");
     let paths = x.paths(tag);
     let dirs = SessionDirs::create(&paths, &x.xdg, &[], 0).unwrap();
     let built = harness_build(&x.common_args(&dirs), &paths, &v, &test_image(), &task()).unwrap();
-    let argv = without_hooks_dir(&built.argv, &x.podman.hooks_dir());
-    let env = without_private_config(x.podman.environment());
-    let runtime = x.runtime.path().display().to_string();
     // The entry ends when nothing takes its output, and the probe needs it running.
     take_output(&paths.harness_sockets());
+    let id = unguarded(x, &built.argv, h).await;
+    exec_in(&id, &["sh", "-c", PROBE]).1
+}
+
+/// Creates, initialises and starts `argv` with the defences off, as [`unguarded_case`] says; the
+/// container id.
+async fn unguarded(x: &Lx, argv: &[String], h: &Hostile) -> String {
+    assert_eq!(h.plant, Plant::Analogue, "control: only the analogue plant");
+    let argv = without_hooks_dir(argv, &x.podman.hooks_dir());
+    let env = without_private_config(x.podman.environment());
+    let runtime = x.runtime.path().display().to_string();
     let run = |args: &[&str]| {
         let mut c = tokio::process::Command::new(x.podman.bin());
         c.args(args)
@@ -1350,7 +1357,48 @@ async fn unguarded_case(x: &Lx, tag: &str, h: &Hostile) -> String {
     for verb in ["init", "start"] {
         run(&["--runtime", &runtime, verb, &id]).await;
     }
-    exec_in(&id, &["sh", "-c", PROBE]).1
+    id
+}
+
+/// RT-GPU-04, the hook: the argv of an engine on the graphics card, less the device and the
+/// driver's files, created and run as the launcher does under a `HOME` that holds a hook of the
+/// user's own, for every container. The hook does not run. Control, first: plain podman, with the
+/// same argv less its `--hooks-dir` and with such a `HOME` alone, runs it.
+#[test]
+fn rt_gpu_04_a_hook_of_the_users_own_does_not_run_for_the_cards_engine() {
+    let c = hostile_home(Plant::Analogue);
+    rt().block_on(async {
+        let x = Lx::new();
+        let argv = cards_argv(&x, "card-hook-control");
+        unguarded(&x, &argv, &c).await;
+    });
+    assert!(c.hook_canary.exists(), "control: plain podman runs it");
+    drop(c);
+
+    let h = hostile_home(Plant::Full);
+    let (dir, _cleanup) = scratch("card-hook");
+    rt().block_on(async {
+        let x = Lx::with_home_and_podman(Some(h.home.clone()), |real| wrapper(&dir, real, ""));
+        let argv = cards_argv(&x, "card-hook");
+        let id = create_and_init(&x, argv).await;
+        let start = x.podman.spec_args("start", &id);
+        let start = start.iter().map(|a| a.to_str().unwrap().to_owned());
+        x.hermetic(&start.collect::<Vec<_>>()).await;
+        let (_, out) = exec_in(&id, &["sh", "-c", PROBE]);
+        assert_probe_clean(&out);
+        assert!(
+            out.contains("CapEff:"),
+            "the engine's container runs: {out}"
+        );
+    });
+    assert!(!h.hook_canary.exists(), "the user's hook ran");
+}
+
+/// [`cardless_argv`] of a new session `tag`.
+fn cards_argv(x: &Lx, tag: &str) -> Vec<String> {
+    let paths = x.paths(tag);
+    let dirs = SessionDirs::create(&paths, &x.xdg, &[], 0).unwrap();
+    cardless_argv(x, &dirs, paths.id().as_str())
 }
 
 /// `argv` without its `--hooks-dir <hooks>` pair (which must be there).

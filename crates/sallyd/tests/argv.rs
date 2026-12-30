@@ -508,6 +508,45 @@ fn rt_gpu_03_the_cards_engine_has_the_five_files_exactly() {
     assert_forbidden(&with(&a, &["-v", sixth]), &policy, "a sixth file");
 }
 
+/// The processor's engine takes nothing of the card's: its argv is refused with the device, with a
+/// file of the driver, with a library path, with the card's filter in place of its own or beside
+/// it, and with the card's command. Control, first: the builder's argv passes, and each of these but
+/// the library path is what the card's own argv holds.
+#[test]
+fn rt_gpu_11_the_processors_argv_takes_nothing_of_the_cards() {
+    let f = Fx::new();
+    let (a, policy) = inference_base(&f);
+    check_argv(&a, &policy).expect("control");
+    let (card, _) = card_base(&f);
+    let of_card = |want: &str| -> String {
+        let found = card.iter().find(|t| t.contains(want) && !a.contains(t));
+        found
+            .unwrap_or_else(|| panic!("control: the card's argv holds {want}"))
+            .clone()
+    };
+
+    let device = with(&a, &["--mount", &of_card("/dev/dxg")]);
+    assert_forbidden_by(&device, &policy, "the device", NO_MOUNT);
+    for path in DRIVER {
+        assert_forbidden(&with(&a, &["-v", &of_card(path)]), &policy, path);
+    }
+    let library = with(&a, &["--env", "LD_LIBRARY_PATH=/usr/lib/wsl/lib"]);
+    let why = "--env LD_LIBRARY_PATH is not allowed for this role";
+    assert_forbidden_by(&library, &policy, "a library path", why);
+
+    let filter = of_card("seccomp=");
+    let why = format!("--security-opt {filter} is not allowed");
+    let own = a.iter().find(|t| t.starts_with("seccomp=")).unwrap();
+    let replaced = replacing(&a, own, &[&filter]);
+    assert_forbidden_by(&replaced, &policy, "the card's filter", &why);
+    let beside = with(&a, &["--security-opt", &filter]);
+    assert_forbidden_by(&beside, &policy, "both filters", &why);
+
+    let image = |argv: &[String]| argv.iter().position(|t| t.contains("@sha256:")).unwrap();
+    let command = [&a[..=image(&a)], &card[image(&card) + 1..]].concat();
+    assert_forbidden(&command, &policy, "the card's command");
+}
+
 /// A policy for the card names those five files and no other, whatever the builder was given: a
 /// file missing, a sixth, one of another folder, one that WSL's own folder holds beside them, a
 /// folder whose name is not plain, another order, a guest path of its own, a grant to write.

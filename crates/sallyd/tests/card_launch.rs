@@ -21,12 +21,10 @@ use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use sallyd::sandbox::card::{Card, CardError, Looking};
-use sallyd::sandbox::{
-    Engine, EngineKind, ImageRef, InstanceClaimError, LaunchError, SessionDirs, inference_argv,
-};
+use sallyd::sandbox::{EngineKind, ImageRef, InstanceClaimError, LaunchError, SessionDirs};
 
 mod common;
-use common::card::{DRIVER, card_with, made_up};
+use common::card::{DRIVER, cardless_argv, made_up};
 use common::container::*;
 
 /// The label of the card's engine image.
@@ -405,30 +403,12 @@ const DEVICE_CALLS: [&str; 19] = [
     "0xc068470c",
 ];
 
-/// Of the podman options of `argv`, before its image, the device and the driver's files are left
-/// out: this host may have neither.
-fn cardless(argv: Vec<String>) -> Vec<String> {
-    let image = argv
-        .iter()
-        .position(|a| ImageRef::parse(a).is_ok())
-        .unwrap();
-    let (mut kept, mut options) = (Vec::new(), argv[..image].iter());
-    while let Some(option) = options.next() {
-        let paired = matches!(option.as_str(), "--device" | "-v");
-        let value = paired.then(|| options.next().unwrap());
-        let gone = value.is_some_and(|v| v == "/dev/dxg" || v.starts_with("/usr/lib/wsl/"));
-        if !gone {
-            kept.push(option.clone());
-            kept.extend(value.cloned());
-        }
-    }
-    assert_eq!(
-        kept.len() + 2 * 6,
-        image,
-        "one device and five files: {argv:?}"
-    );
-    kept.extend_from_slice(&argv[image..]);
-    kept
+/// A running container with the card's engine's own argv, less the device and the driver's files.
+async fn cardless_engine(x: &Lx, tag: &str) -> String {
+    let paths = x.paths(tag);
+    let dirs = SessionDirs::create(&paths, &x.xdg, &[], 0).unwrap();
+    let argv = cardless_argv(x, &dirs, paths.id().as_str());
+    x.create_and_start(argv).await
 }
 
 /// RT-GPU-05, the filter of the engine on the graphics card, as far as it shows without a card: in
@@ -464,12 +444,7 @@ fn rt_gpu_05_the_cards_filter_lets_nineteen_calls_of_the_device_through() {
         let every = on_host("ioctls 0x47");
         assert_eq!(every.lines().last(), Some("count 16777216"), "control");
 
-        let paths = x.paths("card-filter");
-        let dirs = SessionDirs::create(&paths, &x.xdg, &[], 0).unwrap();
-        let mut spec = engine_spec(paths.id().as_str(), x.model().bind());
-        spec.engine = Engine::Card(Box::new(card_with(DRIVER)));
-        let argv = inference_argv(&x.common_args(&dirs), &spec).unwrap();
-        let id = x.create_and_start(cardless(argv)).await;
+        let id = cardless_engine(&x, "card-filter").await;
         for (call, want) in ALL {
             let (_, got) = exec_in(&id, &["sh", "-c", &format!("{PROBE} {call}")]);
             assert_eq!(got.trim(), want, "{call}");
@@ -478,6 +453,27 @@ fn rt_gpu_05_the_cards_filter_lets_nineteen_calls_of_the_device_through() {
         let mut want = DEVICE_CALLS.map(|n| format!("{n} errno=9")).to_vec();
         want.push("count 19".to_owned());
         assert_eq!(got.lines().collect::<Vec<_>>(), want);
+    });
+}
+
+/// RT-GPU-14, `/dev/shm`: the driver's library was seen to look for a file there
+/// (`docs/dev/PROBE_NOTES.md`). In a container with the card's engine's own argv, less the device
+/// and the driver's files, that file cannot be made: the place is read-only. Control, first: a file
+/// of that name is made in `/tmp`, which the engine may write to.
+#[test]
+fn rt_gpu_14_the_drivers_injection_file_cannot_be_made() {
+    rt().block_on(async {
+        let x = Lx::new();
+        let id = cardless_engine(&x, "card-shm").await;
+        let make = |folder: &str| {
+            let at = format!("{folder}/cuda_injection_path_shm");
+            exec_in(&id, &["sh", "-c", &format!(": > {at} && [ -f {at} ]")])
+        };
+        let (code, out) = make("/tmp");
+        assert_eq!((code, out.as_str()), (0, ""), "control");
+        let (code, out) = make("/dev/shm");
+        assert_ne!(code, 0, "{out}");
+        assert!(out.contains("Read-only file system"), "{out}");
     });
 }
 
