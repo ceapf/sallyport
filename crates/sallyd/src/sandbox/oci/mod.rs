@@ -9,8 +9,9 @@
 //! - [`process`], [`linux`], [`mounts`]: the comparisons;
 //! - [`seccomp`]: the filter derived from the embedded profile, compared by content.
 //!
-//! Scope: workspace, harness and CPU inference. GPU inference adds CDI hooks,
-//! devices and mounts this verifier cannot account for, so it is refused until M3. TODO(#116).
+//! Scope: workspace, harness and CPU inference. Of an engine on the graphics card [`mounts`] knows
+//! the device and the driver's files; its filter and its image's variables are not held yet, so it
+//! is refused as a whole. TODO(#116).
 
 pub mod config;
 pub mod facts;

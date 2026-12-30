@@ -7,7 +7,7 @@
 | Broker, sandbox orchestration, model validation, proxies, CLI | **Rust** (`tokio`, `hyper` 1.x + `rustls`, `rustix` for `openat2`, `rusqlite`, `serde`, `schemars`, `clap`, `tracing`; `sallyd`'s own log is the in-tree `sallyd::oplog`, §2.1) | Memory safety exactly where untrusted bytes are parsed. `#![forbid(unsafe_code)]` in every crate. |
 | Desktop shell + UI | **Tauri v2** + React + TypeScript (Vite) | Kept. The Rust side of Tauri is a *thin client* of `sallyd`; the webview gets no fs/shell plugins. |
 | Inference | **llama.cpp `llama-server`** in our own image, for the CPU today | Kept. Pinned commit. A CUDA image is not built; it waits for its design review (#116): `-DCMAKE_CUDA_ARCHITECTURES="86;89;120"`, CUDA 12.9, since prebuilt images lack sm_120. |
-| Sandboxing | **Podman rootless + crun**, GPU via CDI | See THREAT_MODEL §6 for why not gVisor/microVM on WSL2 in v1. |
+| Sandboxing | **Podman rootless + crun**; the graphics card as one device and five files, without CDI (§3.3) | See THREAT_MODEL §6 for why not gVisor/microVM on WSL2 in v1. |
 | Reference harness | **Python 3.12** | One program on the stock `openai` and `mcp` packages. Runs inside Z3; language has no security weight; maximizes moddability. |
 | Training sidecar | **deferred to v2** | Not in v1 at all. |
 
@@ -391,6 +391,10 @@ all three. The list was measured and is a constant. `find_card` finds and checks
   opened beneath the one before with no link followed. A file is a regular one of at most 256 MiB,
   opened on its folder's mount and hashed. On the `9p` mount the owner and mode are no defence:
   Windows decides what is behind it. The files are trusted as the kernel is.
+- The config verifier (§3.5) knows the device as one mount of its own kind, for the card's engine
+  alone and exactly once: `/dev/dxg` bound from `/dev/dxg`, with the options that podman was seen to
+  write for a `--device` (`slave`, `nosuid`, `noexec`, `rw`, `rbind`) and no other. It has no
+  `nodev`; every `-v` keeps it. `linux.devices` stays an unknown key, refused even when empty.
 
 The CPU image holds the engine as one static executable and nothing else, each path, variable,
 label and library compared with a committed list by the build. The engine is compiled for x86-64

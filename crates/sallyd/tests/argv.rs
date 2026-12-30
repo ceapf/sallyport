@@ -135,6 +135,7 @@ fn the_intent_records_exactly_what_the_argv_asks_for() {
         .map(|m| match m {
             Wanted::Bind { guest, rw, .. } => (guest.as_str(), Some(*rw)),
             Wanted::Overlay { guest, .. } => (guest.as_str(), None),
+            Wanted::Device => ("a device", None),
         })
         .collect();
     assert_eq!(

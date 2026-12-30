@@ -1,4 +1,4 @@
-//! `mounts`: exactly the argv's `-v` and `--tmpfs` mounts plus podman's
+//! `mounts`: exactly the argv's `-v`, `--device` and `--tmpfs` mounts plus podman's
 //! standard set, each destination once, each with exactly its type, source and options, and
 //! every parent before its children (a later parent would hide what is mounted below it).
 //! Options compare as sets: podman repeats some (`/dev/shm`), and none may be added or left out.
@@ -12,6 +12,7 @@ use super::intent::{Intent, Wanted};
 use super::process::INIT_GUEST;
 use super::{Mismatch, ensure};
 use crate::sandbox::argv::{SOCKETS_GUEST, SOCKETS_TMPFS_BYTES};
+use crate::sandbox::card::DEVICE;
 use crate::sandbox::types::Role;
 
 /// What a source must be.
@@ -41,6 +42,10 @@ fn want(kind: &'static str, source: &str, options: &[&str]) -> Want {
 
 /// Options of podman's own read-only binds from the container's userdata directories.
 const USERDATA: [&str; 6] = ["bind", "rprivate", "ro", "nosuid", "noexec", "nodev"];
+
+/// The options podman 4.9.3 writes for the bind of a `--device` in a rootless container
+/// (PROBE_NOTES). It has no `nodev`: with that the device could not be opened.
+const DEVICE_OPTIONS: [&str; 5] = ["slave", "nosuid", "noexec", "rw", "rbind"];
 
 /// The destinations of podman's standard mounts, in the order of [`standard_wants`].
 const STANDARD: [&str; 12] = [
@@ -99,10 +104,9 @@ fn standard_wants(f: &Facts) -> [Want; 12] {
 
 /// Every mount destination of a container with this intent: podman's standard set, `/tmp` when
 /// the argv mounts a tmpfs there, `/run/sallyport` when it mounts the inference role's socket
-/// tmpfs, and every `-v` guest path. The verifier's [`wanted`] has
-/// exactly these keys (tested); the mount-link probe walks them before the real `create`.
-/// TODO(#116): GPU inference adds CDI mounts this list does not hold, and its probe carries no
-/// GPU device; both must be walked before GPU inference is enabled.
+/// tmpfs, every `-v` guest path, and the graphics card's device. The verifier's [`wanted`] has
+/// exactly these keys (tested); the mount-link probe walks them before the real `create`. The
+/// probe itself is given no device.
 #[must_use]
 pub fn destinations(i: &Intent) -> Vec<String> {
     STANDARD
@@ -112,6 +116,7 @@ pub fn destinations(i: &Intent) -> Vec<String> {
         .chain(i.sockets_tmpfs.then(|| SOCKETS_GUEST.to_owned()))
         .chain(i.mounts.iter().map(|m| match m {
             Wanted::Bind { guest, .. } | Wanted::Overlay { guest, .. } => guest.clone(),
+            Wanted::Device => DEVICE.to_owned(),
         }))
         .collect()
 }
@@ -179,7 +184,20 @@ fn mount_want(m: &Wanted) -> Want {
             .into_iter()
             .collect(),
         },
+        Wanted::Device => want("bind", DEVICE, &DEVICE_OPTIONS),
     }
+}
+
+/// The card's engine has the device exactly once, and no other container has it. A bug guard: the
+/// argv checker refuses a `--device` it does not know before anything is created.
+fn device_is_the_cards(i: &Intent) -> Result<(), Mismatch> {
+    let devices = i.mounts.iter().filter(|m| **m == Wanted::Device).count();
+    let (allowed, why) = if i.gpu && i.role == Role::Inference {
+        (1, "the card's engine has the device exactly once")
+    } else {
+        (0, "the device outside the card's engine")
+    };
+    ensure(devices == allowed, &format!("mounts[{DEVICE}]"), why)
 }
 
 /// Everything the config must mount, by destination: [`destinations`], each with what it must
@@ -192,6 +210,7 @@ pub(super) fn wanted(i: &Intent, f: &Facts) -> Result<BTreeMap<String, Want>, Mi
             "a socket tmpfs outside the inference role",
         ));
     }
+    device_is_the_cards(i)?;
     let wants = standard_wants(f)
         .into_iter()
         .chain(i.tmp.map(|(size, exec)| tmp_want(size, exec)))

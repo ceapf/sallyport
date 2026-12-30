@@ -16,6 +16,8 @@ use crate::sandbox::storage::StorageRoots;
 use crate::sandbox::task::Task;
 use crate::sandbox::types::{Role, UserIds};
 
+mod card;
+
 const G: &str = "/h/.local/share/containers/storage";
 const R: &str = "/run/user/1000/containers";
 /// A typical `sallyd` hard descriptor limit: only a refused value now (the verifier holds NOFILE
@@ -234,6 +236,7 @@ fn mounts(i: &Intent, f: &Facts) -> Vec<Value> {
                     "userxattr",
                 ],
             ),
+            Wanted::Device => card::written(),
         });
     }
     out.extend([
@@ -1343,6 +1346,7 @@ fn the_socket_tmpfs_is_wanted_exactly_when_the_argv_mounts_it() {
         other.sockets_tmpfs = true;
         other.mounts.retain(|m| match m {
             Wanted::Bind { guest, .. } | Wanted::Overlay { guest, .. } => guest != "/run/sallyport",
+            Wanted::Device => true,
         });
         let e = check(&good(&other, &f), &other, &f).unwrap_err();
         assert_eq!(
