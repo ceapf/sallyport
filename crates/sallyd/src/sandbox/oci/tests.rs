@@ -1244,12 +1244,17 @@ fn gpu_inference_is_refused_until_m3() {
     assert_eq!(e.field, "linux.devices");
 }
 
+/// Control for the harness: the config podman writes for its intent passes without the extra mount.
 #[test]
 fn mounts_are_exactly_the_intended_set() {
-    refused("mounts[/hostile]", |v| {
+    let hostile = |v: &mut Value| {
         v["mounts"].as_array_mut().unwrap().push(json!({
             "destination": "/hostile", "type": "bind", "source": "/h", "options": ["ro"]}));
-    });
+    };
+    refused("mounts[/hostile]", hostile);
+    let (h, f) = (harness(), facts());
+    check(&good(&h, &f), &h, &f).unwrap();
+    refused_with("mounts[/hostile]", &h, &f, hostile);
     refused("mounts[/run/sallyport]", |v| {
         v["mounts"]
             .as_array_mut()

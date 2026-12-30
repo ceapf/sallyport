@@ -57,12 +57,12 @@ async fn leave_at_the_launch(c: &Cx, bound: bool) {
     assert_eq!(read.await.expect("still open").unwrap(), 0, "{reply}");
 }
 
-/// The client leaves while the workspace launches, its session bound to it or not: no
+/// RT-AG-08b: the client leaves while the workspace launches, its session bound to it or not: no
 /// `session.start`, the workspace removed, `session.closed` `disconnect`, and the control log
 /// says nothing more. Control: the same create whose client stays is answered, and without
 /// `lifetime` its session outlives the connection.
 #[test]
-fn a_client_that_leaves_during_the_launch_ends_its_session() {
+fn rt_ag_08b_a_client_that_leaves_during_the_workspaces_launch_ends_its_session() {
     rt().block_on(async {
         for bound in [true, false] {
             let c = cx();
@@ -111,11 +111,12 @@ fn a_failed_stop_of_a_session_whose_client_left_is_recorded() {
     });
 }
 
-/// `sallyd` stops while the workspace launches, in the daemon's own order: the create is dropped
-/// first, as the control listener drops it after its grace, then the registry shuts down. The
-/// session ends `shutdown`, never `disconnect`, and the shutdown waits for it.
+/// RT-AG-08b: `sallyd` stops while the workspace launches, in the daemon's own order: the create is
+/// dropped first, as the control listener drops it after its grace, then the registry shuts down.
+/// The session ends `shutdown`, never `disconnect`, and the shutdown waits for it. Control: the
+/// create of the test above whose client stays.
 #[test]
-fn a_shutdown_during_the_launch_ends_the_session_shutdown() {
+fn rt_ag_08b_a_shutdown_during_the_workspaces_launch_ends_its_session() {
     rt().block_on(async {
         for bound in [true, false] {
             let c = cx();

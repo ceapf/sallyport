@@ -872,7 +872,8 @@ fn rt_ag_08b_a_session_that_has_an_instance_refuses_a_second() {
     });
 }
 
-/// RT-AG-08b: a session the registry does not know, one that is closing, and a harness's handle:
+/// RT-AG-08b: a session the registry does not know, one that is closing (its instance and its
+/// harness, both launched before its stop), and a harness's handle in an instance's place:
 /// each attach is refused with its reason and gives the handle back with its container running;
 /// dropping it removes the container. An attach to the closing session is no stop request: it
 /// starts no round of the stop.
@@ -882,9 +883,16 @@ fn rt_ag_08b_a_refused_attach_gives_back_a_handle_whose_drop_stops_the_container
     rt().block_on(async {
         let x = Lx::with_podman_and_cleanup(|real| keeping_podman(&dir, real), LONG);
         let reg = registry(&x);
-        let refused = async |i: RoleRunning, why: AttachRefusal| {
+        let attached = async |i: RoleRunning, as_harness: bool| {
+            if as_harness {
+                reg.attach_harness(i).await
+            } else {
+                reg.attach_instance(i).await
+            }
+        };
+        let refused = async |i: RoleRunning, as_harness: bool, why: AttachRefusal| {
             let name = i.name().to_owned();
-            let e = reg.attach_instance(i).await.unwrap_err();
+            let e = attached(i, as_harness).await.unwrap_err();
             assert_eq!(e.reason, why);
             let back = e.instance.expect("the handle comes back");
             assert_eq!(back.name(), name);
@@ -897,7 +905,7 @@ fn rt_ag_08b_a_refused_attach_gives_back_a_handle_whose_drop_stops_the_container
         // while this test holds its instance.)
         let ws = x.launch(&x.f.load(""), "gone").await.unwrap();
         let i = x.launcher.launch_inference(x.inference(x.model(), "gone"));
-        refused(i.await.unwrap(), AttachRefusal::NoSession).await;
+        refused(i.await.unwrap(), false, AttachRefusal::NoSession).await;
         // The drop's stop still writes its entry and gives its claim back once the container is
         // gone; until then the session's end is refused, and its token stays good.
         let gone = x.launcher.stop(ws).await.unwrap();
@@ -910,6 +918,8 @@ fn rt_ag_08b_a_refused_attach_gives_back_a_handle_whose_drop_stops_the_container
         // Closing: its workspace cannot be removed, and only a request starts the next round.
         let closing = reg.start(Arc::new(x.f.validated(""))).await.unwrap();
         let i = launch(&x, &closing).await;
+        let req = x.harness_at(&x.f.load(""), x.session_paths(&closing.id));
+        let h = x.launcher.launch_harness(req).await.unwrap();
         std::fs::write(dir.join("keep"), &closing.container).unwrap();
         let first = asking(&reg, &closing);
         until(&x, "the workspace's failed round", BOUND, || {
@@ -919,7 +929,9 @@ fn rt_ag_08b_a_refused_attach_gives_back_a_handle_whose_drop_stops_the_container
         .await;
         assert_eq!(row(&reg, &closing).state, SessionState::Closing);
         std::fs::remove_file(dir.join("keep")).unwrap();
-        refused(i, AttachRefusal::Closing).await;
+        // Its harness, launched before the stop too, is no more taken than its instance.
+        refused(h, true, AttachRefusal::Closing).await;
+        refused(i, false, AttachRefusal::Closing).await;
         let first = first.await.unwrap();
         assert!(matches!(first, Some(StopOutcome::Failed(_))), "{first:?}");
         // Long enough for a round the attach had started to remove the workspace.
@@ -939,7 +951,7 @@ fn rt_ag_08b_a_refused_attach_gives_back_a_handle_whose_drop_stops_the_container
         let live = reg.start(Arc::new(x.f.validated(""))).await.unwrap();
         let req = x.harness_at(&x.f.load(""), x.session_paths(&live.id));
         let h = x.launcher.launch_harness(req).await.unwrap();
-        refused(h, AttachRefusal::NotInference).await;
+        refused(h, false, AttachRefusal::NotInference).await;
         let stopped = reg.stop(&live.id, StopReason::Request).await;
         assert_eq!(stopped, Some(StopOutcome::Stopped));
     });

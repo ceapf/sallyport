@@ -218,6 +218,8 @@ async fn rt_sec_07_no_entry_of_a_session_confirms_a_guess_of_a_content() {
         text.push_str(&args.to_string());
         entries.push((event, args));
     }
+    // Nor does the log hold the text itself, which both chats' answers did, as seen above.
+    assert!(!text.contains(SAID), "a chat's text is in an entry");
     let contents = [
         ("an approved write", WRITTEN.to_owned()),
         ("a refused write", REFUSED.to_owned()),
