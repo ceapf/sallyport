@@ -16,6 +16,7 @@
 //! The fixture is `common::container`; these tests never skip.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -26,8 +27,10 @@ use sallyd::sandbox::card::{Card, CardError, Looking};
 use sallyd::sandbox::{EngineKind, ImageRef, InstanceClaimError, LaunchError};
 
 mod common;
+use common::Fx;
 use common::card::{DRIVER, cardless_argv, made_up};
 use common::container::*;
+use common::real_engine::image_in;
 
 /// The label of the card's engine image.
 const LABEL: &str = "LABEL sallyport.engine-kind=card\n";
@@ -476,6 +479,51 @@ fn rt_gpu_14_the_drivers_injection_file_cannot_be_made() {
         assert_ne!(code, 0, "{out}");
         assert!(out.contains("Read-only file system"), "{out}");
     });
+}
+
+/// Of the rows that need the card: the list that `IMAGES` names for them is read by the rules of
+/// `images.lock`, and an image that it does not name is an error, never the installed one. This
+/// starts no container.
+#[test]
+fn an_image_list_of_ones_own_is_read_by_the_same_rules() {
+    let x = Fx::new();
+    let list = x.root.join("own-images");
+    let line = |key: &str, digit: &str| {
+        let digest = digit.repeat(64);
+        format!("{key}=localhost/sallyport-{key}@sha256:{digest}\n")
+    };
+    let write = |text: &str, mode: u32| {
+        std::fs::write(&list, text).unwrap();
+        std::fs::set_permissions(&list, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let find = |kind| image_in(kind, Some(&list));
+    let refusal = |kind| find(kind).unwrap_err();
+    assert!(refusal(EngineKind::Card).contains("does not exist"));
+
+    let commit = "c".repeat(40);
+    let (processor, card) = (line("inference", "a"), line("inference-gpu", "b"));
+    let whole = format!("{processor}{card}engine_commit={commit}\n");
+    write(&whole, 0o600);
+    for (kind, line) in [
+        (EngineKind::Processor, &processor),
+        (EngineKind::Card, &card),
+    ] {
+        let found = find(kind).unwrap();
+        let named = line.trim_end().split_once('=').unwrap().1;
+        assert_eq!(found.image().as_str(), named);
+        assert_eq!(found.commit().unwrap().as_str(), commit);
+    }
+
+    write(&processor, 0o600);
+    assert!(refusal(EngineKind::Card).contains("names no image for Card"));
+    write(&card, 0o600);
+    assert!(refusal(EngineKind::Processor).contains("names no image for Processor"));
+    write("inference-gpu=somewhere/else\n", 0o600);
+    assert!(refusal(EngineKind::Card).contains("line 1"));
+    write(&whole, 0o622);
+    assert!(refusal(EngineKind::Card).contains("writable by group or others"));
+    let relative = image_in(EngineKind::Card, Some(Path::new("own-images")));
+    assert!(relative.unwrap_err().contains("absolute"));
 }
 
 /// A digest-pinned image that is not in local storage.

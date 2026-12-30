@@ -486,9 +486,10 @@ redteam-joined:
 # What the stand-in engine stands for, asked of the bundled inference image and a real model:
 # MODEL is its SHA-256 in the user's library, as `sally models list` shows it. By hand only, one
 # leg at a time. Without MODEL, or without an inference image and its engine's commit in the
-# installed images.lock, every leg fails: none is skipped.
+# installed images.lock, every leg fails: none is skipped. IMAGES=<file>, an absolute path, names
+# another list of the same form, read by the same rules, for images that are built and not installed.
 engine-rows:
-	MODEL='$(MODEL)' $(TEST_RUN) $(CARGO) nextest run -p sallyd --features engine-rows \
+	MODEL='$(MODEL)' IMAGES='$(IMAGES)' $(TEST_RUN) $(CARGO) nextest run -p sallyd --features engine-rows \
 	  --test engine_rows -j 1 --no-fail-fast --no-tests=fail
 
 # RT-AG-09's bombs binary repeated under load (#141): LOADED_REPEATS loaded repeats of the whole
@@ -509,13 +510,13 @@ loaded-repeat:
 	  bash scripts/loaded-repeat.sh $(LOADED_REPEATS) target/loaded-repeat/$$(date -u +%Y%m%dT%H%M%SZ)
 
 # The red-team rows that need the graphics card (RT-GPU): tests/card_rows.rs, and tests/engine_rows.rs
-# with its engine on the card. By hand only, on a WSL host with the card, one test at a time. MODEL as
-# for engine-rows; RT-GPU-10 needs one that takes 2,140 MiB of the card or more with a context of
-# 8,192 (measured: 2,970 MiB for a file of 2.1 GiB). `make images-gpu` and `make images-install`
-# first. Without the card, the model or the image every test fails: none is skipped. CI neither runs
+# with its engine on the card. By hand only, on a WSL host with the card, one test at a time. MODEL
+# and IMAGES as for engine-rows; RT-GPU-10 needs a model that takes 2,140 MiB of the card or more with
+# a context of 8,192 (measured: 2,970 MiB for a file of 2.1 GiB). `make images-gpu` first, and `make
+# images-install` or a list in IMAGES. Without the card, the model or the image every test fails: none is skipped. CI neither runs
 # nor counts them.
 redteam-gpu:
-	MODEL='$(MODEL)' ENGINE=card $(TEST_RUN) $(CARGO) nextest run -p sallyd --features engine-rows \
+	MODEL='$(MODEL)' IMAGES='$(IMAGES)' ENGINE=card $(TEST_RUN) $(CARGO) nextest run -p sallyd --features engine-rows \
 	  --test card_rows --test engine_rows -j 1 --no-fail-fast --no-tests=fail
 
 # Not built yet; it fails rather than pass vacuously.

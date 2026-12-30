@@ -1,11 +1,12 @@
 //! A bundled engine with a real model, for the tests that are run by hand: `tests/engine_rows.rs`
 //! and `tests/card_rows.rs`.
 //!
-//! The image is the one that `images.lock` of the user's own state directory names, by digest;
+//! The image is the one that `images.lock` of the user's own state directory names, by digest, or the
+//! one in the file of the same form that `IMAGES` names;
 //! the model is named by its SHA-256 in `MODEL`, as `sally models list` shows it. Its file is copied
 //! out of the user's library, which is only read, and goes through the import and the hand-off of a
 //! library of the test's own. Without `MODEL`, or without the image and its engine's commit in the
-//! lock and the same commit in the image's label `sallyport.engine-commit`, every test fails: none
+//! list and the same commit in the image's label `sallyport.engine-commit`, every test fails: none
 //! skips, and none falls back to the stand-in.
 
 use std::os::unix::fs::PermissionsExt;
@@ -16,7 +17,8 @@ use std::time::Duration;
 use sally_core::library::{Entry, HandOff, Library};
 use sally_core::manifest::Cpus;
 use sally_core::paths::Paths;
-use sallyd::daemon::bundled::{EngineImage, read_lock};
+use sally_core::trusted::read_trusted;
+use sallyd::daemon::bundled::{EngineImage, MAX_LOCK_BYTES, parse_lock, read_lock};
 use sallyd::llm::engine::Limits;
 use sallyd::sandbox::card::{FindCard, find_card};
 use sallyd::sandbox::{EngineKind, VerifiedModel};
@@ -38,15 +40,44 @@ pub fn kind() -> EngineKind {
     }
 }
 
-/// The bundled engine image of `kind`, with the engine commit its lock names: the launch checks it.
+/// The bundled engine image of `kind`, with the engine commit its list names: the launch checks it.
+/// The list is the file that `IMAGES` names, or, without it, the user's own `images.lock`.
 pub fn image(kind: EngineKind) -> EngineImage {
-    let state = Paths::from_env().unwrap().state();
-    let lock = read_lock(&state).unwrap_or_else(|e| panic!("images.lock: {e:?}"));
+    let list = std::env::var_os("IMAGES").filter(|v| !v.is_empty());
+    image_in(kind, list.as_deref().map(Path::new)).unwrap_or_else(|e| panic!("{e}"))
+}
+
+/// The image of `kind` that `list` names, or, without a list, the user's own `images.lock`. Both are
+/// read by [`read_lock`]'s rules, but a named list that does not exist is an error, and nothing
+/// falls back to the user's own.
+pub fn image_in(kind: EngineKind, list: Option<&Path>) -> Result<EngineImage, String> {
+    let (name, lock) = match list {
+        None => {
+            let state = Paths::from_env().map_err(|e| e.to_string())?.state();
+            let lock = read_lock(&state).map_err(|e| e.to_string())?;
+            ("images.lock".to_owned(), lock)
+        }
+        Some(path) => {
+            let name = format!("IMAGES, {}", path.display());
+            let bytes = read_trusted(path, MAX_LOCK_BYTES)
+                .map_err(|e| format!("{name}: {}", e.refusal))?
+                .ok_or_else(|| format!("{name}: does not exist"))?;
+            let lock = parse_lock(&bytes).map_err(|e| format!("{name}: {e}"))?;
+            (name, lock)
+        }
+    };
     let image = match kind {
         EngineKind::Processor => lock.engine(),
         EngineKind::Card => lock.card_engine(),
     };
-    image.unwrap_or_else(|| panic!("images.lock names no image for {kind:?}: build and install it"))
+    image.ok_or_else(|| format!("{name}: names no image for {kind:?}: build it first"))
+}
+
+/// What every run by hand needs, for a row that asks for neither: `MODEL` and the image of `kind`.
+/// Without them it fails as the others do.
+pub fn require(kind: EngineKind) {
+    named();
+    image(kind);
 }
 
 /// The digest in `MODEL`.
@@ -100,10 +131,11 @@ pub fn fixture(kind: EngineKind) -> Lx {
 /// A session served the model by the bundled engine of `kind` with a context of `context` tokens,
 /// which was waited for while it loaded.
 pub async fn served(x: &Lx, kind: EngineKind, context: u32) -> (Arc<Registry>, SessionInfo) {
+    let image = image(kind);
     let model = model(x);
     let bound = HOST_MEMORY.bytes() / 4 * 3;
     let m = ModelStart {
-        image: image(kind),
+        image,
         kind,
         // As the estimate says: these rows also show that it holds the engine.
         size: model.needs().size(context, bound).unwrap(),

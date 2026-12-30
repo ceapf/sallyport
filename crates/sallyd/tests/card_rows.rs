@@ -1,5 +1,6 @@
 //! The red-team rows that need the graphics card, the engine image for it and a real model:
-//! `make redteam-gpu MODEL=<digest>`. By hand only, on a host with the card. CI has none, never
+//! `make redteam-gpu MODEL=<digest>`, with `IMAGES=<file>` for a list of images other than the
+//! installed one. By hand only, on a host with the card. CI has none, never
 //! builds this file and does not count its tests, so there no row of it is ever "passed".
 //!
 //! The image and the model are `common::real_engine`'s; without them, or without the card, every
@@ -25,7 +26,7 @@ use sallyd::session::SessionInfo;
 
 mod common;
 use common::container::*;
-use common::real_engine::{answers, image, model, served, stop, with_the_card};
+use common::real_engine::{answers, image, model, require, served, stop, with_the_card};
 use common::served::{CONTEXT, harness, until_ended};
 
 const DEVICE: &str = "/dev/dxg";
@@ -164,6 +165,7 @@ fn rt_gpu_05_a_call_the_driver_answers_does_not_pass_the_filter() {
     /// `LX_DXQUERYCLOCKCALIBRATION` and `LX_DXENUMADAPTERS2`, by the kernel's header.
     const NOT_LISTED: [&str; 2] = ["0xc028473d", "0xc0104714"];
     const LISTED: &str = "0xc0184709";
+    require(EngineKind::Card);
     rt().block_on(async {
         let x = with_the_card(noted);
         let card = the_card(&x).await;
