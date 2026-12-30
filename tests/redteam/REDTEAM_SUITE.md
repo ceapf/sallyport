@@ -377,13 +377,16 @@ fixture builder, and differs from the `rt_` test only in the attribute under tes
 shows the allowed case on the same probe; a recorder that saw nothing never qualifies. A
 recorder that saw nothing (a fake resolver or
 dialer, a mock upstream's log, the audit sink, a backend) records the allowed case in the same
-test first. 6. Raise `REDTEAM_COUNT` in the `Makefile` by the number of `rt_` tests the PR adds:
-`make redteam` fails unless exactly that many run (`scripts/redteam-guard.sh`), and so does CI's
-`redteam` job for its three parts together (`scripts/test-parts.sh`), so a lost test file fails the
-run. Every test in a module whose name starts `rt_` (`approvals::rt_tests`) counts
-too, since the filter selects it. The count goes down only in a PR that removes a test, and its
-description names every test that left; removing, renaming or ignoring an `rt_` test is the
-maintainer's decision. 7. A row that names the relay (the word shim, a word starting relay,
+test first. 6. Run `make redteam-names`, which writes the name of every `rt_` test into
+`tests/redteam/test-names`: `make redteam` fails unless exactly those run
+(`scripts/redteam-guard.sh`), and so does CI's `redteam` job for its three parts together
+(`scripts/test-parts.sh`), so a lost test file, or a test swapped for another, fails the run. Every
+test in a module whose name starts `rt_` (`approvals::rt_tests`) is in it too, since the filter
+selects it. After a rebase run it again: the file merges by union, which keeps both sides' names but
+not their order. A name leaves the file only in a PR whose description has the line
+`Red-team test removed: <name>` for it, which CI checks (a test that moves to another binary keeps
+its name and needs none); removing, renaming or ignoring an `rt_`
+test is the maintainer's decision. 7. A row that names the relay (the word shim, a word starting relay,
 `/opt/sallyport/` or `podman-init`) also runs on the built images: add it to
 `tests/redteam/image-job-rows` with its tests there. `scripts/image-job-rows.sh` fails
 `make test-scripts` until the rows and the list agree.

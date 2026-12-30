@@ -2,7 +2,7 @@
 CARGO ?= cargo --locked
 MUSL  := x86_64-unknown-linux-musl
 
-.PHONY: lint fmt clippy fuzz-check deny forbid-unsafe test test-scripts test-harness nextest nextest-rest coverage mutants mutants-wide-core mutants-wide-sallyd mutants-wide-shim mutants-wide-cli mutants-wide-keys mutants-diff mutants-diff-plan mutants-paths zizmor shim shim-check images images-gpu images-install fuzz fuzz-part fuzz-joined redteam redteam-lists redteam-part redteam-joined engine-rows engine-rows-lint loaded-repeat redteam-gpu e2e-gpu doctor
+.PHONY: lint fmt clippy fuzz-check deny forbid-unsafe test test-scripts test-harness nextest nextest-rest coverage mutants mutants-wide-core mutants-wide-sallyd mutants-wide-shim mutants-wide-cli mutants-wide-keys mutants-diff mutants-diff-plan mutants-paths zizmor shim shim-check images images-gpu images-install fuzz fuzz-part fuzz-joined redteam redteam-lists redteam-names redteam-part redteam-joined engine-rows engine-rows-lint loaded-repeat redteam-gpu e2e-gpu doctor
 
 lint: fmt clippy engine-rows-lint fuzz-check forbid-unsafe deny mutants-paths
 
@@ -425,17 +425,19 @@ doctor:
 # Red-team rows implemented so far: every test named `rt_<row>_…` in the workspace (Task 6c);
 # Task 13 adds the harness and the remaining M1 rows. No GPU needed. RT-AG-09 needs cgroup v2:
 # without it the run fails, never skips (CONTRIBUTING.md). An empty selection fails too, and so does
-# a selection whose only ignored rt_ test is not the WSL one or that does not run exactly
-# REDTEAM_COUNT rt_ tests (scripts/redteam-guard.sh). The filter also takes every test of a module
-# named rt_ (approvals::rt_tests). A PR that adds rt_ tests raises the count by the number it adds;
-# the count goes down only in a PR that removes a test, named in its description. On a rebase
-# conflict here, the count is main's plus the branch's own additions; the guard checks the sum.
+# a selection whose only ignored rt_ test is not the WSL one or that does not run exactly the tests
+# named in REDTEAM_NAMES (scripts/redteam-guard.sh). The filter also takes every test of a module
+# named rt_ (approvals::rt_tests). A PR that adds rt_ tests runs `make redteam-names`, which writes
+# that file from the tests there are (it builds them, and starts no container); a name leaves it
+# only in a PR whose description has the line `Red-team test removed: <name>`, which CI checks. The
+# file merges by union, so a rebase keeps both sides' names; run `make redteam-names` again after
+# it, which puts them in order.
 # The lists are plain text: CI sets CARGO_TERM_COLOR=always, and nextest would wrap each name in
 # colour codes.
 REDTEAM_FILTER := test(/(^|::)rt_/)
 REDTEAM_WSL_TEST := rt_fs_11_wsl_a_windows_executable_does_not_reach_windows
 REDTEAM_WSL_FILTER := test(=$(REDTEAM_WSL_TEST))
-REDTEAM_COUNT := 615
+REDTEAM_NAMES := tests/redteam/test-names
 REDTEAM_LISTS := target/redteam-lists
 LIST = $(CARGO) nextest list --color never --workspace --message-format oneline
 redteam-lists:
@@ -444,7 +446,13 @@ redteam-lists:
 	@mkdir -p $(REDTEAM_LISTS)
 	$(LIST) --run-ignored only -E '$(REDTEAM_FILTER)' >$(REDTEAM_LISTS)/ignored
 	$(LIST) -E '$(REDTEAM_FILTER)' >$(REDTEAM_LISTS)/run
-	bash scripts/redteam-guard.sh $(REDTEAM_WSL_TEST) $(REDTEAM_COUNT) $(REDTEAM_LISTS)/ignored $(REDTEAM_LISTS)/run
+	bash scripts/redteam-guard.sh run $(REDTEAM_WSL_TEST) $(REDTEAM_NAMES) $(REDTEAM_LISTS)/ignored $(REDTEAM_LISTS)/run
+
+redteam-names:
+	@mkdir -p $(REDTEAM_LISTS)
+	$(LIST) -E '$(REDTEAM_FILTER)' >$(REDTEAM_LISTS)/run
+	bash scripts/redteam-guard.sh write $(REDTEAM_LISTS)/run >$(REDTEAM_LISTS)/names
+	cp $(REDTEAM_LISTS)/names $(REDTEAM_NAMES)
 
 redteam: redteam-lists
 	$(TEST_RUN) $(CARGO) nextest run --workspace --no-fail-fast --no-tests=fail -E '$(REDTEAM_FILTER)'
@@ -456,7 +464,8 @@ redteam: redteam-lists
 # CI's red team in three parts, PART=1 to PART=3, by nextest's own partition: the tests are dealt
 # out in turn over all test files. Each part must run its own list, and says in `ran` what it ran;
 # `redteam-joined`, CI's last job, takes the three (RESULT and RAN_1 to RAN_3 in its environment) and
-# fails unless all parts succeeded and ran REDTEAM_COUNT tests together (scripts/test-parts.sh).
+# fails unless all parts succeeded and together ran each test of REDTEAM_NAMES once
+# (scripts/test-parts.sh).
 REDTEAM_REPORT := target/nextest/redteam-part/junit.xml
 redteam-part: redteam-lists
 	@case '$(PART)' in 1|2|3) ;; *) echo "redteam-part: PART must be 1, 2 or 3"; exit 1 ;; esac
@@ -467,7 +476,7 @@ redteam-part: redteam-lists
 	@echo "redteam-part: $(REDTEAM_WSL_TEST) skipped (ignored), not passed: only make redteam runs it, on WSL"
 
 redteam-joined:
-	@bash scripts/test-parts.sh joined $(REDTEAM_COUNT)
+	@bash scripts/test-parts.sh joined $(REDTEAM_NAMES)
 
 # What the stand-in engine stands for, asked of the bundled inference image and a real model:
 # MODEL is its SHA-256 in the user's library, as `sally models list` shows it. By hand only, one

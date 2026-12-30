@@ -180,8 +180,8 @@ jobs:
           } >>"$GITHUB_OUTPUT"
   # The required check. On a pull request it always runs: a skipped required check would count as
   # passed. It is green only if all parts ended with success and together ran each red-team test
-  # once, REDTEAM_COUNT in all (scripts/test-parts.sh). A part that failed, was cancelled or was
-  # skipped makes it red.
+  # named in tests/redteam/test-names once, and no other (scripts/test-parts.sh). A part that
+  # failed, was cancelled or was skipped makes it red.
   redteam:
     if: ${{ always() && (github.event_name != 'push' || needs.merged.outputs.same != 'yes') }}
     needs: [merged, redteam-part]
@@ -362,6 +362,16 @@ jobs:
           set -euo pipefail
           gh api "repos/$REPO/pulls/$NUMBER" --jq '.body // ""' >"$RUNNER_TEMP/description"
           bash scripts/image-contract.sh check "refs/remotes/origin/$BASE_REF" "$HEAD_SHA" \
+            "$RUNNER_TEMP/description"
+      # A red-team test that is no longer in tests/redteam/test-names is named in the description,
+      # as the step above has just read it.
+      - name: the description names every red-team test that left
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          bash scripts/redteam-guard.sh kept "refs/remotes/origin/$BASE_REF" "$HEAD_SHA" \
             "$RUNNER_TEMP/description"
       # The reference harness: its tests, lint and type check, with the wheels its image holds. Here
       # and not in a job of its own, because a job the ruleset does not name blocks no merge. It is

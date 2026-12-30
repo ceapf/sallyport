@@ -5,12 +5,14 @@
 #                                    and they hold no other (`make nextest-rest`)
 #   ran <list> <report>              nextest's JUnit report has each test of <list> once and no
 #                                    other; prints them, sorted (`make redteam-part`)
-#   joined <count>                   the last job (`make redteam-joined`): $RESULT, the parts' result,
+#   joined <names>                   the last job (`make redteam-joined`): $RESULT, the parts' result,
 #                                    is `success`, and the tests that $RAN_1, $RAN_2 and $RAN_3 name,
-#                                    what `ran` printed in each part, are <count> different ones
+#                                    what `ran` printed in each part, are those of the file <names>,
+#                                    each once
 #
-# A list is `cargo nextest list --message-format oneline` output, "<binary> <test>" per line. What a
-# test did is nextest's own exit status, not looked at here: a report also has the tests that failed.
+# A list, and <names> too, is `cargo nextest list --message-format oneline` output, "<binary> <test>"
+# per line. What a test did is nextest's own exit status, not looked at here: a report also has the
+# tests that failed.
 # Names every problem on stderr, then exits 1; exit 2 is a usage error. Tested by
 # tests/scripts/test_parts_test.sh, which also checks ci.yml.
 export LC_ALL=C
@@ -18,8 +20,7 @@ set -euo pipefail
 
 usage() {
   echo "usage: test-parts.sh split <whole> <rest> <red team> | ran <list> <report> |" \
-    "RESULT=.. RAN_1=.. RAN_2=.. RAN_3=.. test-parts.sh joined <count>" >&2
-  echo "  <count> is a positive integer without a leading zero" >&2
+    "RESULT=.. RAN_1=.. RAN_2=.. RAN_3=.. test-parts.sh joined <names>" >&2
   exit 2
 }
 
@@ -101,33 +102,35 @@ ran() {
 }
 
 joined() {
-  local want="$1" one two three twice n
+  local named all one two three twice lost foreign
   # The parts' result first: without a success the lists may be empty or old.
   [ "${RESULT?}" = success ] || {
     echo "test-parts: a part ended with '$RESULT', not success" >&2
     exit 1
   }
+  named="$(tests "$1" <"$1")" || exit 1
+  some "$1" "$named"
   one="$(printf '%s' "${RAN_1?}" | tests "part 1")" || exit 1
   two="$(printf '%s' "${RAN_2?}" | tests "part 2")" || exit 1
   three="$(printf '%s' "${RAN_3?}" | tests "part 3")" || exit 1
   some "part 1" "$one"
   some "part 2" "$two"
   some "part 3" "$three"
-  twice="$(sort <<<"$one"$'\n'"$two"$'\n'"$three" | uniq -d)"
+  all="$(sort <<<"$one"$'\n'"$two"$'\n'"$three")"
+  twice="$(uniq -d <<<"$all")"
+  all="$(uniq <<<"$all")"
+  lost="$(comm -23 <(echo "$named") <(echo "$all"))"
+  foreign="$(comm -13 <(echo "$named") <(echo "$all"))"
   each "ran more than once" "$twice"
-  n=$(($(count "$one") + $(count "$two") + $(count "$three")))
-  [ "$n" -eq "$want" ] ||
-    bad "the three parts ran $n tests together, REDTEAM_COUNT in the Makefile is $want"
+  each "named in $1, but in no part" "$lost"
+  each "ran, but is not named in $1" "$foreign"
   done_or_fail
-  echo "test-parts: the three parts ran $n tests together (REDTEAM_COUNT $want)"
+  echo "test-parts: the three parts together ran each of the $(count "$named") tests in $1 once"
 }
 
 case "${1:-}:$#" in
   split:4) split "$2" "$3" "$4" ;;
   ran:3) ran "$2" "$3" ;;
-  joined:2)
-    [[ "$2" =~ ^[1-9][0-9]*$ ]] || usage
-    joined "$2"
-    ;;
+  joined:2) joined "$2" ;;
   *) usage ;;
 esac

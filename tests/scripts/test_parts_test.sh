@@ -99,33 +99,48 @@ expect 1 "no report" "$tmp/absent" ran "$tmp/part" "$tmp/absent"
 one="$(printf 'sallyd::bin rt_x_1\nsallyd::bin rt_x_4')"
 two="$(printf 'sallyd::bin rt_x_2\nsallyd::bin rt_x_5')"
 three="$(printf 'sallyd::bin rt_x_3\nsallyd::bin rt_x_6')"
-# last <want exit> <label> <message fragment> <count> <result> <part 1> <part 2> <part 3>
+# last <want exit> <label> <message fragment> <names file> <result> <part 1> <part 2> <part 3>
 last() { RESULT="$5" RAN_1="$6" RAN_2="$7" RAN_3="$8" expect "$1" "$2" "$3" joined "$4"; }
-last 0 "all parts" "the three parts ran 6 tests together (REDTEAM_COUNT 6)" 6 success "$one" "$two" "$three"
+six="$tmp/six"
+# In no order: the file merges by union.
+tests "$six" rt_x_1 rt_x_3 rt_x_2 rt_x_4 rt_x_6 rt_x_5
+last 0 "all parts" "the three parts together ran each of the 6 tests in $six once" "$six" success "$one" "$two" "$three"
 for result in failure cancelled skipped "" Success; do
-  last 1 "a part's result '$result'" "ended with '$result', not success" 6 "$result" "$one" "$two" "$three"
+  last 1 "a part's result '$result'" "ended with '$result', not success" "$six" "$result" "$one" "$two" "$three"
 done
-less="ran 5 tests together, REDTEAM_COUNT in the Makefile is 6"
-last 1 "part 1 ran one test less" "$less" 6 success "sallyd::bin rt_x_1" "$two" "$three"
-last 1 "part 2 ran one test less" "$less" 6 success "$one" "sallyd::bin rt_x_2" "$three"
-last 1 "part 3 ran one test less" "$less" 6 success "$one" "$two" "sallyd::bin rt_x_3"
-last 1 "a test more than the count" "ran 6 tests together, REDTEAM_COUNT in the Makefile is 5" \
-  5 success "$one" "$two" "$three"
-last 1 "the same part twice" "ran more than once: sallyd::bin rt_x_1" 6 success "$one" "$two" "$one"
-# The sum is right in each of these.
+less="named in $six, but in no part: sallyd::bin"
+last 1 "part 1 ran one test less" "$less rt_x_4" "$six" success "sallyd::bin rt_x_1" "$two" "$three"
+last 1 "part 2 ran one test less" "$less rt_x_5" "$six" success "$one" "sallyd::bin rt_x_2" "$three"
+last 1 "part 3 ran one test less" "$less rt_x_6" "$six" success "$one" "$two" "sallyd::bin rt_x_3"
+tests "$tmp/five" rt_x_1 rt_x_2 rt_x_3 rt_x_4 rt_x_5
+last 1 "a test that is not named" "ran, but is not named in $tmp/five: sallyd::bin rt_x_6" \
+  "$tmp/five" success "$one" "$two" "$three"
+# As many as are named, in each of these.
+other="$(printf 'sallyd::bin rt_x_3\nsallyd::bin rt_x_7')"
+last 1 "a test in another's place, the one lost" "$less rt_x_6" "$six" success "$one" "$two" "$other"
+last 1 "a test in another's place, the one that came" "ran, but is not named in $six: sallyd::bin rt_x_7" \
+  "$six" success "$one" "$two" "$other"
+last 1 "the same part twice" "ran more than once: sallyd::bin rt_x_1" "$six" success "$one" "$two" "$one"
 again="$(printf 'sallyd::bin rt_x_1\nsallyd::bin rt_x_2')"
-last 1 "a test in parts 1 and 2" "ran more than once: sallyd::bin rt_x_1" 6 success "$one" "$again" "$three"
-last 1 "a test in parts 1 and 3" "ran more than once: sallyd::bin rt_x_1" 6 success "$one" "$two" "$again"
-last 1 "a test in parts 2 and 3" "ran more than once: sallyd::bin rt_x_2" 6 success "$three" "$two" "$again"
+last 1 "a test in parts 1 and 2" "ran more than once: sallyd::bin rt_x_1" "$six" success "$one" "$again" "$three"
+last 1 "a test in parts 1 and 3" "ran more than once: sallyd::bin rt_x_1" "$six" success "$one" "$two" "$again"
+last 1 "a test in parts 2 and 3" "ran more than once: sallyd::bin rt_x_2" "$six" success "$three" "$two" "$again"
 last 1 "a test twice in one part" "ran more than once: sallyd::bin rt_x_2" \
-  6 success "$one" "$(printf 'sallyd::bin rt_x_2\nsallyd::bin rt_x_2')" "$three"
-last 1 "a first part that says nothing" "part 1 names no test" 4 success "" "$two" "$three"
-last 1 "a second part that says nothing" "part 2 names no test" 4 success "$one" "" "$three"
-last 1 "a third part that says nothing" "part 3 names no test" 4 success "$one" "$two" ""
-last 1 "a part that says something else" "unexpected line in part 1: garbage" 5 success garbage "$two" "$three"
-last 1 "a third part that says something else" "unexpected line in part 3: garbage" 5 success "$one" "$two" garbage
+  "$six" success "$one" "$(printf 'sallyd::bin rt_x_2\nsallyd::bin rt_x_2')" "$three"
+# Every named test ran, and one of them twice.
+last 1 "all of them, and one again" "ran more than once: sallyd::bin rt_x_1" \
+  "$six" success "$one" "$two" "$three"$'\n'"sallyd::bin rt_x_1"
+# Named are the tests of the other two parts alone, so only the empty part is wrong.
+last 1 "a first part that says nothing" "part 1 names no test" <(printf '%s\n' "$two" "$three") success "" "$two" "$three"
+last 1 "a second part that says nothing" "part 2 names no test" <(printf '%s\n' "$one" "$three") success "$one" "" "$three"
+last 1 "a third part that says nothing" "part 3 names no test" <(printf '%s\n' "$one" "$two") success "$one" "$two" ""
+last 1 "a part that says something else" "unexpected line in part 1: garbage" "$six" success garbage "$two" "$three"
+last 1 "a third part that says something else" "unexpected line in part 3: garbage" "$six" success "$one" "$two" garbage
+: >"$tmp/empty"
+last 1 "a file that names nothing" "$tmp/empty names no test" "$tmp/empty" success "$one" "$two" "$three"
+last 1 "no file of names" "$tmp/absent" "$tmp/absent" success "$one" "$two" "$three"
 for n in 1 2 3; do
-  if out="$(RESULT=success RAN_1="$one" RAN_2="$two" RAN_3="$three" env -u "RAN_$n" bash "$parts" joined 4 2>&1)"; then
+  if out="$(RESULT=success RAN_1="$one" RAN_2="$two" RAN_3="$three" env -u "RAN_$n" bash "$parts" joined "$six" 2>&1)"; then
     bad "part $n was not given: passes"
   fi
 done
@@ -143,19 +158,19 @@ for tool in none sort comm uniq; do
   PATH="$tmp/bin:$PATH" bash "$parts" split "$tmp/whole" "$tmp/rest" "$tmp/red" >/dev/null 2>&1 &&
     passed+=" split"
   PATH="$tmp/bin:$PATH" bash "$parts" ran "$tmp/part" "$tmp/junit" >/dev/null 2>&1 && passed+=" ran"
-  PATH="$tmp/bin:$PATH" RESULT=success RAN_1="$one" RAN_2="$two" RAN_3="$three" bash "$parts" joined 6 \
+  PATH="$tmp/bin:$PATH" RESULT=success RAN_1="$one" RAN_2="$two" RAN_3="$three" bash "$parts" joined "$six" \
     >/dev/null 2>&1 && passed+=" joined"
   case "$tool" in
     none) want=" split ran joined" ;;
     sort) want="" ;;
-    comm) want=" joined" ;; # which compares nothing with it
-    uniq) want=" split" ;; # the same
+    comm) want="" ;;
+    uniq) want=" split" ;; # which has no use for it
   esac
   [ "$passed" = "$want" ] || bad "with a failing $tool these pass:${passed:- none}; want:${want:- none}"
 done
 
 # Usage errors.
-for args in "" "split a b" "ran a" "joined" "joined 05" "joined x" "joined 0" "both 4" "other a b c"; do
+for args in "" "split a b" "ran a" "joined" "joined a b" "both 4" "other a b c"; do
   # shellcheck disable=SC2086 # the words are the arguments
   expect 2 "usage: '$args'" "usage" $args
 done
