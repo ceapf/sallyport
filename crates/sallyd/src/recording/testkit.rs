@@ -32,7 +32,23 @@ pub(crate) struct Kept {
     pub(crate) recording: Recording,
     pub(crate) fault: mpsc::Receiver<RecordFault>,
     pub(crate) path: PathBuf,
+    said: Said,
     _folder: Scratch,
+}
+
+/// The operator's log of a recording.
+#[derive(Clone, Default)]
+struct Said(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Said {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 /// The recording of session `s-1`, in a folder of its own that is named after `name`.
@@ -42,18 +58,38 @@ pub(crate) async fn kept(name: &str) -> Kept {
     let folder = scratch("recording-tests", &name);
     let session = folder.join("s-1");
     std::fs::create_dir(&session).unwrap();
-    let log = Oplog::new(std::io::sink());
+    let said = Said::default();
+    let log = Oplog::new(said.clone());
     let begun = Recording::begin(session.clone(), "s-1".to_owned(), start(), log).await;
     let (recording, fault) = begun.unwrap();
     Kept {
         recording,
         fault,
         path: session.join(file::FILE),
+        said,
         _folder: folder,
     }
 }
 
 impl Kept {
+    /// What the operator's log has so far. It is written by a thread of its own, in order, so a
+    /// last line is waited for.
+    pub(crate) async fn said(&self) -> String {
+        const LAST: &str = "the test reads the log";
+        self.recording.0.log.info(LOG, LAST, &[]);
+        let read = async {
+            loop {
+                let said = String::from_utf8(self.said.0.lock().unwrap().clone()).unwrap();
+                if said.contains(LAST) {
+                    return said;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        };
+        let limit = std::time::Duration::from_secs(30);
+        tokio::time::timeout(limit, read).await.unwrap()
+    }
+
     /// The file's frames, each whole, in order and opened with [`KEY`].
     pub(crate) fn frames(&self) -> Vec<(Kind, Vec<u8>)> {
         let bytes = std::fs::read(&self.path).unwrap();

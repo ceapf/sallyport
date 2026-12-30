@@ -167,7 +167,7 @@ async fn a_close_at_a_stop_waits_no_longer_than_the_stops_limit() {
 }
 
 /// A recording that was full takes no chat any more, not one that would fit either: it ends the
-/// session, and what is in it closes whole.
+/// session, and what is in it closes whole. The operator is told once.
 #[tokio::test]
 async fn a_full_recording_takes_no_shorter_chat() {
     const MIB: usize = 1024 * 1024;
@@ -190,6 +190,8 @@ async fn a_full_recording_takes_no_shorter_chat() {
     assert_eq!(refused, Err(RecordFault::Full));
     let short = k.recording.frame(Kind::Request, "hi".into()).await;
     assert_eq!(short, Err(RecordFault::Full), "nothing failed");
+    let said = k.said().await;
+    assert_eq!(said.matches("the recording is full").count(), 1, "{said}");
     assert_eq!(k.recording.close().await.unwrap().frames, 5);
 }
 
@@ -242,10 +244,12 @@ fn a_start_says_whether_it_is_recorded_and_for_whom() {
     );
 }
 
-/// Nothing prints the key.
+/// Nothing prints the key. A recording prints its session and that there is more.
 #[tokio::test]
 async fn nothing_prints_a_key() {
-    let printed = format!("{:?} {:?}", start(), kept("debug").await.recording);
+    let recording = format!("{:?}", kept("debug").await.recording);
+    assert_eq!(recording, r#"Recording { session: "s-1", .. }"#);
+    let printed = format!("{:?} {recording}", start());
     assert!(printed.contains("redacted"), "{printed}");
     assert!(!printed.contains("7, 7"), "{printed}");
 }

@@ -26,7 +26,7 @@ use sally_core::recording::seal::{SealError, Sealer};
 use sally_core::recording::{Chain, FRAME_OVERHEAD, Header, KEY_BYTES, Kind};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
-use zeroize::Zeroize as _;
+use zeroize::Zeroizing;
 
 pub use chat::Recorded;
 pub(crate) use chat::Writing;
@@ -44,26 +44,20 @@ const LOG: &str = "recording";
 
 /// A session's key as its client sent it. It prints nothing, cannot be cloned, and is wiped when
 /// it is dropped.
-pub struct SessionKey(Box<[u8; KEY_BYTES]>);
+pub struct SessionKey(Box<Zeroizing<[u8; KEY_BYTES]>>);
 
 impl SessionKey {
     /// The key that `fill` writes into its place, over zeros; `None` when it says so, and what it
     /// wrote is wiped.
     pub fn written(fill: impl FnOnce(&mut [u8; KEY_BYTES]) -> Option<()>) -> Option<Self> {
-        let mut key = Self(Box::new([0; KEY_BYTES]));
+        let mut key = Self(Box::new(Zeroizing::new([0; KEY_BYTES])));
         fill(&mut key.0)?;
         Some(key)
     }
 
     /// Its bytes.
-    pub(crate) const fn expose(&self) -> &[u8; KEY_BYTES] {
+    pub(crate) fn expose(&self) -> &[u8; KEY_BYTES] {
         &self.0
-    }
-}
-
-impl Drop for SessionKey {
-    fn drop(&mut self) {
-        self.0.as_mut_slice().zeroize();
     }
 }
 
