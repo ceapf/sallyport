@@ -7,8 +7,9 @@
 //! comes after that needs a card, and no test does it yet (TODO(#116)): the comparison in the
 //! container, whose decision `sandbox/launch/recheck.rs` and `sandbox/card.rs` have unit tests of,
 //! and its limit there (`sandbox/look.rs`), which its type demands; the config with the
-//! real device and the driver's files (`tests/oci.rs` has it with a file in the device's place); and
-//! an engine that ends as soon as it is started.
+//! real device and the driver's files (`tests/oci.rs` has it with a file in the device's place); an
+//! engine that ends as soon as it is started; and one that never gets ready, whose session's answer
+//! names the card.
 //!
 //! The fixture is `common::container`; these tests never skip.
 #![allow(clippy::unwrap_used, clippy::expect_used)]

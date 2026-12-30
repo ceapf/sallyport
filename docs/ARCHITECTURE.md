@@ -220,8 +220,8 @@ whatever it says, and one for the graphics card when its image does not say `car
 A fifth key, `inference-gpu`, in the same form, names the engine image for the graphics card. It
 stands only in a lock that `make images-gpu` wrote. `sallyd` reads the key and counts its digest
 among the bundled ones. A session whose engine runs on the card gets this image, and every other the
-`inference` one; neither stands in for the other. A `sallyd` that does not know the key refuses its start with such a lock, so `sallyd` is updated
-before such a lock is installed. The image has its engine from the same source at the same commit,
+`inference` one; neither stands in for the other. A `sallyd` that does not know the key refuses its
+start with such a lock, so `sallyd` is updated before such a lock is installed. The image has its engine from the same source at the same commit,
 compiled with NVIDIA's CUDA 12.9. A program that is to load the driver cannot be static, so the
 image holds the loader and five C libraries beside the engine (`images/inference-gpu/files`); what
 the engine needs of CUDA is linked into it. It declares two variables, `PATH` and
@@ -1263,8 +1263,8 @@ request is `-32000` with `data`
   read: `model.ref` other than
   `any`, or `library://` with that very digest, is `model-ref` (a name is not resolved yet,
   TODO(#210)); no `inference` image in `images.lock`, or with `gpu_layers: all` no `inference-gpu`
-  image, is `no-default-image`; each is a `session.refuse`. Then the library hands the model off (§3.5): the row and the blob under its
-  lock, every check without it. A refusal there is one `model.refuse {method, reason, digest,
+  image, is `no-default-image`; each is a `session.refuse`. Then the library hands the model off
+  (§3.5): the row and the blob under its lock, every check without it. A refusal there is one `model.refuse {method, reason, digest,
   client}` with the library's own reason, and no session entry. From that hand-off's own parse of
   the header come the context, the manifest's `model.context` lowered to the model's training
   context, and the engine's memory for it, at most 75% of the host's, else `model-unfit`: the
@@ -1272,8 +1272,8 @@ request is `-32000` with `data`
   training context is `model-unfit` too. With `gpu_layers: all` the same estimate is then held to
   `[gpu] memory`; above it is `model-unfit` too, and the reply's `detail`, not the entry, names that
   setting. The engine's own memory limit is the estimate, on the card as on the processor. A card
-  that cannot be used fails the start: nothing goes on with the processor instead. The processors are the host's less one, 1 to 8. The
-  hash stops when the create ends for any reason: a client that leaves during it is one
+  that cannot be used fails the start: nothing goes on with the processor instead. The processors
+  are the host's less one, 1 to 8. The hash stops when the create ends for any reason: a client that leaves during it is one
   `session.refuse` `start-failed`, cause `disconnect`, unless a check still found a fault, which
   is then the `model.refuse` above. `session.start` carries `model: {kind, driven: false, sha256,
   context, templates, cpus, memory}`; the reply and `sessions.list` show the first four. The
@@ -3052,8 +3052,10 @@ sallyport/
     `sandbox.launch`.
   - `session.refuse` (actor `sallyd`, decision `refuse`): `{method, id?, reason, detail?,
     error?, cause?, client}`; reasons `unknown-session`, `listing-failed`, `shutting-down`,
-    `host-memory`, `stuck-threads`, `start-failed`, `launch-lost`, `stop-failed`, and those of a
-    recording (§4.1). A `start-failed`
+    `host-memory`, `stuck-threads`, `start-failed`, `launch-lost`, `stop-failed`, and of a create
+    `secret-store`, `script-invalid`, `scripted-not-driven`, `model-ref`, `no-default-image`,
+    `gpu-unsupported`, `gpu-model`, those of a recording (§4.1), or what refused its launch (§3.5).
+    A `start-failed`
     carries `id` when the start had minted one, but for a start whose paths could not be made or whose own task was
     lost; and `cause: disconnect` when the client left before anything was launched. A `launch-lost` (a
     launch task that was lost) carries `id`.

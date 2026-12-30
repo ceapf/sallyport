@@ -113,8 +113,8 @@ impl Bundled {
 }
 
 /// An inference image and the engine commit the same `images.lock` names for it. Only
-/// [`Bundled::engine`] and [`Bundled::card_engine`] make one, and outside the tests every [`Bundled`] is read from one lock,
-/// so a launch is not given one image and the commit of another.
+/// [`Bundled::engine`] and [`Bundled::card_engine`] make one, and outside the tests every
+/// [`Bundled`] is read from one lock, so a launch is not given one image and the commit of another.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EngineImage {
     image: ImageRef,

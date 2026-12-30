@@ -242,7 +242,10 @@ async fn a_create_without_a_library_model_is_refused_the_card_too() {
     const NO_MODEL: &str = "model.gpu_layers: this session has no model of the library to run on \
                             the graphics card";
     let script = json!({"kind": "scripted", "script": "{\"content\": \"hi\"}\n", "driven": true});
-    let ask = |layers: &str, model: &Value| json!({"manifest": format!("{MANIFEST}  gpu_layers: {layers}\n"), "model": model});
+    let ask = |layers: &str, model: &Value| {
+        let manifest = format!("{MANIFEST}  gpu_layers: {layers}\n");
+        json!({"manifest": manifest, "model": model})
+    };
     for (n, set) in [
         GpuConfig::default(),
         gpu(Some(8 << 30), &[&sha(b"a model")]),

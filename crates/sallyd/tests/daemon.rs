@@ -2130,6 +2130,49 @@ fn a_create_for_the_card_is_held_to_the_config_read_at_start() {
     assert!(out.status.success(), "{said}");
 }
 
+/// `sallyd` takes each kind of engine from its own line of `images.lock`: with the card's image
+/// alone there, a create for the card gets as far as the library, which has no such model, and one
+/// for the processor has no image. With the processor's alone it is the other way round.
+#[test]
+fn each_kind_of_engine_has_its_own_line_of_the_lock() {
+    let digest = "a".repeat(64);
+    for (role, card, processor) in [
+        ("inference-gpu", "not_found", "no-default-image"),
+        ("inference", "no-default-image", "not_found"),
+    ] {
+        let env = Env::new();
+        let config = env.root.join("config/sallyport/config.toml");
+        let text = std::fs::read_to_string(&config).unwrap();
+        let gpu = format!("\n[gpu]\nmemory = \"4GiB\"\nmodels = [\"{digest}\"]\n");
+        std::fs::write(&config, format!("{text}{gpu}")).unwrap();
+        let image = format!("localhost/sallyport-{role}@sha256:{}", "b".repeat(64));
+        let lock = format!("{role}={image}\nengine_commit={}\n", "c".repeat(40));
+        write_lock(&env.make_data_folder().join("images.lock"), &lock);
+        let mut d = env.start();
+        let mut c = sally_cli::client::Client::connect(&env.state().join("control.sock")).unwrap();
+        for (layers, why) in [("all", card), ("auto", processor)] {
+            let manifest = format!(
+                "apiVersion: sallyport/v1\nkind: Manifest\nname: t\nmodel:\n  ref: any\n  \
+                 gpu_layers: {layers}\n"
+            );
+            let model = serde_json::json!({
+                "kind": "library", "digest": digest, "templates": "d".repeat(64),
+            });
+            let p = serde_json::json!({"manifest": manifest, "model": model});
+            let r = c.call("sessions.create", p);
+            assert!(
+                matches!(&r, Err(sally_cli::client::Error::Refused(d)) if d.reason == why),
+                "{role} alone, {layers}: {r:?}"
+            );
+        }
+        drop(c);
+        terminate(&mut d);
+        let out = d.finish();
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{role}: {said}");
+    }
+}
+
 /// The test image, loaded into `env`'s private podman store (the one `sallyd` uses there), as
 /// `localhost/<name>@sha256:…` with the digest that store gives it.
 fn load_test_image(env: &Env) -> String {
