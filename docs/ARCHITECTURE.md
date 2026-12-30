@@ -204,8 +204,10 @@ too, `sallyd` refuses the images built before it, wherever it checks the label (
 user has rebuilt and installed them and started `sallyd` again. From then on `images.lock` names the
 new images only, and the old ones are still in the store: a manifest that names an old one by its
 digest launches it without the fix and without a message (#632). Such a manifest must name the new
-digest, or no image. CI holds a pull request that changes what goes into an image until it raises the
-number or its description says why no security fix is in it (`scripts/image-contract.sh`).
+digest, or no image. CI holds a pull request that changes what goes into an image, or the part of the
+build's podman helper that only the image build uses, until it raises the number or its description
+says why no security fix is in it (`scripts/image-contract.sh`, whose header names what it does not
+watch).
 
 ### 3.2 `podman create` argv: common prologue (normative)
 Built by the pure `sallyd::sandbox::{workspace,harness,inference}_argv` (one container per role,
