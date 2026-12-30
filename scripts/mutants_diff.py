@@ -18,17 +18,19 @@ lock and gate; what differs is `--in-diff`. For each file of the lists:
   takes no run in which nothing was tested.
 
 A file's tests are the test modules that it declares under `#[cfg(test)]`, and theirs, and
-`<name>_tests.rs` beside `<name>.rs`, whoever declares it, and the module inside it. What a module
-declares also holds the listed files of its folder that have no tests of their own: those beside a
-mod.rs or a lib.rs, or in the folder x/ of an x.rs.
+`<name>_tests.rs` beside `<name>.rs`, whoever declares it, and the module inside it. Those that it
+had at the merge base count too. What a listed module declares also holds the listed files under its
+folder that have no tests of their own: the folder of a mod.rs or a lib.rs, or x/ of an x.rs.
 
 Everything else that changed and could matter is named, and does not run: a listed file of which
-only comments changed; the other listed files of a module whose tests changed; a listed file with
-no tests of its own beside tests that changed (one that has some is not named there); a file taken
-off its list; every other changed or deleted file of a mutated package, such as those under tests/;
-and the settings of the mutation runs. Whoever changed one of these runs what it tests whole, or
-leaves it to the nightly. The nightly runs every list whole and stays the rule for zero survivors: a
-mutant in a line that did not change, which a changed function no longer catches, shows only there.
+only comments changed, or that holds no mutant; the other listed files of a module whose tests
+changed, and a listed file with no tests of its own beside tests that changed (one that has some is
+not named there), of which at most their own change runs; a file taken off its list; every other
+changed or deleted file of a mutated package, such as those under tests/; and what the runs read of
+their settings: .cargo/mutants.toml, .config/nextest.toml and the test arguments of the lists.
+Whoever changed one of these runs what it tests whole, or leaves it to the nightly. The nightly runs
+every list whole and stays the rule for zero survivors: a mutant in a line that did not change,
+which a changed function no longer catches, shows only there.
 
 Variables of the outer `make` and of the environment that would narrow a run (MUTANTS_SHARD, a
 list of one file) do not reach the runs. A tree with changes that are not committed is refused, and
@@ -82,6 +84,25 @@ class Lists(NamedTuple):
 
     files: dict[str, Listed]
     tests: dict[str, str]
+
+
+class Tree(NamedTuple):
+    """The files of HEAD, as they lie here, or, with `base`, those of that commit."""
+
+    base: str = ""
+    files: frozenset[str] = frozenset()
+    changed: frozenset[str] = frozenset()
+
+    def has(self, file: str) -> bool:
+        return file in self.files if self.base else Path(file).is_file()
+
+    def read(self, file: str) -> str:
+        if self.base and file in self.changed:
+            return output("git", "show", f"{self.base}:{file}")
+        return Path(file).read_text(encoding="utf-8")
+
+
+HERE = Tree()
 
 
 class Step(NamedTuple):
@@ -177,9 +198,9 @@ def inline_tests(file: str, text: str) -> set[int]:
     return inside
 
 
-def test_modules(file: str, *, is_test: bool, by_path: bool) -> set[str]:
+def test_modules(tree: Tree, file: str, *, is_test: bool, by_path: bool) -> set[str]:
     """The files of the test modules that `file` declares, and of theirs."""
-    lines = Path(file).read_text(encoding="utf-8").splitlines()
+    lines = tree.read(file).splitlines()
     parent = PurePosixPath(file).parent
     own = PurePosixPath(file)
     # Where rustc looks for `mod x;`: beside mod.rs, lib.rs, main.rs and a file that a `#[path]`
@@ -198,24 +219,24 @@ def test_modules(file: str, *, is_test: bool, by_path: bool) -> set[str]:
         named = next((p[1] for a in attributes if (p := PATH.search(a))), None)
         name = module[2]
         places = [parent / named] if named else [folder / f"{name}.rs", folder / name / "mod.rs"]
-        place = next((os.path.normpath(p) for p in places if Path(p).is_file()), None)
+        place = next((p for p in map(os.path.normpath, places) if tree.has(p)), None)
         if place is None:
             stop(f"{file}:{number + 1}: the file of the test module `{name}` is not found")
         if place not in found:
-            found |= {place} | test_modules(place, is_test=True, by_path=named is not None)
+            found |= {place} | test_modules(tree, place, is_test=True, by_path=named is not None)
     return found
 
 
-def tests_of(files: dict[str, Listed]) -> tuple[dict[str, set[str]], set[str]]:
+def tests_of(files: dict[str, Listed], tree: Tree = HERE) -> tuple[dict[str, set[str]], set[str]]:
     """For each listed file, the files that hold its tests; and those with none of their own."""
-    declared = {f: test_modules(f, is_test=False, by_path=False) - set(files) for f in files}
+    declared = {f: test_modules(tree, f, is_test=False, by_path=False) - set(files) for f in files}
     everything = set().union(*declared.values())
     tests: dict[str, set[str]] = {}
     for file, own in declared.items():
         path = PurePosixPath(file)
         beside = str(path.with_name(f"{path.stem}_tests.rs"))
         tests[file] = own | ({beside} & everything)
-    without = [file for file in files if not has_tests(file, tests)]
+    without = [f for f in files if not tests[f] and not inline_tests(f, tree.read(f))]
     for file, own in declared.items():
         for other in without:
             if folder_of(file) in PurePosixPath(other).parents:
@@ -227,11 +248,6 @@ def folder_of(file: str) -> PurePosixPath:
     """The folder that holds the modules under `file`."""
     path = PurePosixPath(file)
     return path.parent if path.name in ROOTS else path.with_suffix("")
-
-
-def has_tests(file: str, tests: dict[str, set[str]]) -> bool:
-    """Whether `file` has tests: a file of them, or a module inside it."""
-    return bool(tests[file] or inline_tests(file, Path(file).read_text(encoding="utf-8")))
 
 
 def mutants(package: str, file: str, diff: Path | None) -> int:
@@ -278,17 +294,21 @@ def plan(base: str, diff: Path) -> list[Step]:
         old.flush()
         before = lists_of(old.name)
     # Its globs were expanded over the files of today: one that was not there yet was in no list.
-    there = set(output("git", "ls-tree", "-r", "--name-only", base).splitlines())
+    there = frozenset(output("git", "ls-tree", "-r", "--name-only", base).splitlines())
     before = Lists({f: listed for f, listed in before.files.items() if f in there}, before.tests)
-    changed = set(difference(base, "--name-only").splitlines())
+    changed = frozenset(difference(base, "--name-only").splitlines())
     tests, without = tests_of(now.files)
+    # The tests that a file had count too: they may be gone, or be declared by nobody now.
+    had, _ = tests_of(before.files, Tree(base, there, changed))
+    held = {file: own | had.get(file, set()) for file, own in tests.items()}
     steps: list[Step] = []
     for file, listed in now.files.items():
         # A comment inside a function counts as a change of that function to cargo-mutants, so it
         # would stand in for a test that changed.
         both = file in changed and file in before.files
         code, inline = changed_lines(base, file) if both else (False, False)
-        touched = sorted(tests[file] & changed | ({file} if inline else set()))
+        lost = held[file] - tests[file]
+        touched = sorted(held[file] & changed | lost | ({file} if inline else set()))
         if file not in before.files:
             why = "it is new in its list"
         elif code and (count := mutants(listed.package, file, diff)):
@@ -307,23 +327,37 @@ def plan(base: str, diff: Path) -> list[Step]:
                 print(f"{file}: only comments changed, no run")
             continue
         steps.append(Step(file, listed, True, mutants(listed.package, file, None), why))
-    planned = {step.file for step in steps}
-    known = set(now.files).union(*tests.values())
-    beside = {PurePosixPath(file).parent for file in known & changed - set(now.files)}
-    modules = {folder_of(file) for file in now.files if tests[file] & changed}
-    for file in now.files:
+    name_by_tests(steps, held, changed, without)
+    name_the_rest(now, before, changed - set(now.files).union(*held.values()))
+    # The gate takes no run in which nothing was tested.
+    for step in steps:
+        if not step.mutants:
+            print(f"{step.file}: holds no mutant: no run ({step.why})")
+    return [step for step in steps if step.mutants]
+
+
+def name_by_tests(
+    steps: list[Step], held: dict[str, set[str]], changed: frozenset[str], without: set[str]
+) -> None:
+    """Prints the files that tests which changed may hold too, and that do not run whole."""
+    tests = set().union(*held.values()) - set(held)
+    beside = {PurePosixPath(file).parent for file in tests & changed}
+    modules = {folder_of(file) for file, own in held.items() if own & changed}
+    planned = {step.file: step for step in steps}
+    for file, own in held.items():
         path = PurePosixPath(file)
-        if file in planned:
+        step = planned.get(file)
+        # What runs whole needs no word, and a change that runs beside the file's tests has its own.
+        if step and (step.whole or own & changed):
             continue
+        ends = "only its change runs" if step else "no run"
         if modules & set(path.parents):
-            print(f"{file}: tests of its module changed, none of its own: no run")
+            print(f"{file}: tests of its module changed, none of its own: {ends}")
         elif path.parent in beside and file in without:
-            print(f"{file}: has no tests of its own, and tests beside it changed: no run")
-    name_the_rest(now, before, changed - known)
-    return steps
+            print(f"{file}: has no tests of its own, and tests beside it changed: {ends}")
 
 
-def name_the_rest(now: Lists, before: Lists, others: set[str]) -> None:
+def name_the_rest(now: Lists, before: Lists, others: frozenset[str]) -> None:
     """Prints what else could matter to a mutation run; `others` changed and are no part of it."""
     for file in before.files:
         if file not in now.files and Path(file).is_file():
@@ -411,7 +445,7 @@ def main() -> int:
         part = "the whole file" if step.whole else "in the change"
         print(f"{step.file}: {step.mutants} mutants, {part} ({step.why})")
     if not steps:
-        print(f"no listed file and no test of one changed since {base}")
+        print(f"no mutation run for what changed since {base}")
     return 0 if only_list or run_all(steps, diff) else 1
 
 
