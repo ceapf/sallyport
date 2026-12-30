@@ -9,7 +9,8 @@ takes one file of the plan alone; the others are named as left out.
 Every file runs through the mutation target of its own list, so with that target's tests, limits,
 lock and gate; what differs is `--in-diff`. For each file of the lists:
 
-- a line of it changed that is no comment, and the change holds mutants of it: those run;
+- a line of it changed that is no comment, and the change holds mutants of it: those run, and if its
+  tests changed too, the plan names them and says that the rest of the file does not run;
 - such a line changed, but none with a mutant: the whole file runs;
 - only its tests changed: the whole file runs, since a test that lost its hold shows only there;
 - the file was in no list at the merge base: the whole file runs;
@@ -291,7 +292,11 @@ def plan(base: str, diff: Path) -> list[Step]:
         if file not in before.files:
             why = "it is new in its list"
         elif code and (count := mutants(listed.package, file, diff)):
-            steps.append(Step(file, listed, False, count, "the change"))
+            why = "the change"
+            if touched:
+                rest = "its tests changed too, the rest of the file does not run"
+                why = f"{why}; {rest}: {', '.join(touched)}"
+            steps.append(Step(file, listed, False, count, why))
             continue
         elif touched:
             why = "its tests changed: " + ", ".join(touched)

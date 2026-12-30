@@ -129,7 +129,8 @@ at the end of the suite and exits 6 if it still cannot run. Before a merge a bra
 mutants of its own change, `make mutants-diff` (`make mutants-diff-plan` prints what that is):
 the same lists, limits, lock and gate, one file at a time and one run per file, so the lock is
 released between files. A listed file runs whole if only its tests changed, or if no line of its
-change has a mutant; its tests are the modules it declares and `<name>_tests.rs` beside it. What
+change has a mutant; its tests are the modules it declares and `<name>_tests.rs` beside it. If its
+code and its tests both changed, only the change's mutants run, and the plan names the tests. What
 else changed in those crates, such as a file under `tests/`, is named there and does not run: if it
 holds tests of a listed file, run that file whole. Full runs belong to the nightly, which stays the
 rule for zero survivors.
