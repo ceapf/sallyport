@@ -14,7 +14,7 @@ use std::path::Path;
 use sally_core::manifest::{Cpus, MountMode, NetworkMode, ValidatedManifest};
 
 use super::backstop::backstop_secs;
-use super::card::DEVICE;
+use super::card::DEVICE_MOUNT;
 use super::check::{Allowed, Grant, Source, check_argv};
 use super::engine::{EngineKind, EnginePolicy, INFERENCE_PIDS, engine_command};
 use super::mount_probe::{probe_argv, probe_name};
@@ -320,7 +320,7 @@ impl Argv {
     /// The graphics card's device, by its own path and never by a name of the driver's tools.
     fn device(&mut self) {
         self.intent.mounts.push(Wanted::Device);
-        self.push(["--device", DEVICE]);
+        self.push(["--mount", DEVICE_MOUNT]);
     }
 
     fn bind(&mut self, host: &str, guest: &str, access: &str) {

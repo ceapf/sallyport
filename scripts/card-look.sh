@@ -5,7 +5,7 @@
 # It only looks. It starts no container, downloads nothing, opens neither the device nor a file and
 # runs nothing of the driver's. `sallyd` checks more when it starts an engine on the card: owners,
 # modes, mounts and what the files hold. tests/scripts/card_look_test.sh tests what it answers, and
-# that no line of it names a device option or a tool of the driver's.
+# that no line of it names a device or mount option or a tool of the driver's.
 #
 # Usage: scripts/card-look.sh [<device> <wsl folder>]
 #   Prints one line. Exit status: 0 when all of it is there, 1 when not, 64 for a wrong use.

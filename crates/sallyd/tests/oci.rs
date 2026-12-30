@@ -9,13 +9,14 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use sallyd::sandbox::oci::intent::Built;
+use sallyd::sandbox::oci::intent::{Built, Wanted};
 use sallyd::sandbox::{
-    EngineKind, ImageRef, InferenceSpec, LaunchError, ScanLimits, SessionDirs, harness_build,
-    inference_build, scan_mounts, workspace_build,
+    Engine, EngineKind, ImageRef, InferenceSpec, LaunchError, ScanLimits, SessionDirs,
+    harness_build, inference_build, scan_mounts, workspace_build,
 };
 
 mod common;
+use common::card::{DRIVER, card_with};
 use common::container::*;
 use common::plant::{Hostile, Plant, assert_plain, hostile_home};
 use common::*;
@@ -125,6 +126,88 @@ fn rt_sup_04_the_cpu_inference_config_passes_and_a_tampered_one_is_refused() {
             mismatch_field(x.launcher.verify_config(&id, &card).await),
             "process.env.LD_LIBRARY_PATH"
         );
+        let _ = podman(&["rm", "--force", &id]);
+    });
+}
+
+/// What the card's image declares and [`test_image`] does not.
+const CARD_IMAGE: &str = "LABEL sallyport.engine-kind=card\nENV LD_LIBRARY_PATH=/usr/lib/wsl/lib\n";
+
+/// `built`, the card's, as far as podman can make it without a card: the driver's five files are
+/// left out of the argv and of the intent, and `stand_in`, a file of the test's own, is the source
+/// of the device's mount.
+fn without_a_card(built: Built, stand_in: &Path) -> Built {
+    let from = "src=/dev/dxg,";
+    let to = format!("src={},", stand_in.display());
+    let mut argv: Vec<String> = Vec::new();
+    for a in built.argv {
+        if a.starts_with("/usr/lib/wsl/") {
+            assert_eq!(argv.pop().as_deref(), Some("-v"), "{a}");
+        } else {
+            argv.push(a.replace(from, &to));
+        }
+    }
+    assert!(!argv.iter().any(|a| a.contains(from)), "{argv:?}");
+    let given = argv.iter().filter(|a| a.contains(&to)).count();
+    assert_eq!(given, 1, "{argv:?}");
+    let mut intent = built.intent;
+    let is_drivers =
+        |m: &Wanted| matches!(m, Wanted::Bind { host, .. } if DRIVER.contains(&host.as_str()));
+    let all = intent.mounts.len();
+    intent.mounts.retain(|m| !is_drivers(m));
+    assert_eq!(all - intent.mounts.len(), DRIVER.len());
+    Built {
+        argv,
+        intent,
+        probe: built.probe,
+    }
+}
+
+/// The engine on the graphics card, without a card: podman's own config for its argv passes, with
+/// an empty file in the device's place; the verifier refuses that file as the source, and nothing
+/// else once the config names the device. The container is never started. Control, first: with the
+/// mount a slave (which podman makes of a `--device` too) podman gives the container's root a
+/// propagation, and the config is refused for that key.
+#[test]
+fn rt_sup_04_podmans_config_for_the_cards_device_is_the_one_the_verifier_wants() {
+    rt().block_on(async {
+        let x = Lx::new();
+        let (dir, _cleanup) = scratch("card");
+        let paths = x.paths("c-oci");
+        let dirs = SessionDirs::create(&paths, &x.xdg, &[], 0).unwrap();
+        let model = common::model::handed(&dir.join("data"), "oci-card");
+        let spec = InferenceSpec {
+            image: image_with(CARD_IMAGE),
+            engine: Engine::Card(Box::new(card_with(DRIVER))),
+            ..engine_spec(&format!("{}-c", x.scope), model.bind())
+        };
+        let stand_in = dir.join("no-card");
+        std::fs::write(&stand_in, "").unwrap();
+        let built = inference_build(&x.common_args(&dirs), &spec).unwrap();
+        let built = without_a_card(built, &stand_in);
+        let refused = |r: Result<(), LaunchError>| match r {
+            Err(LaunchError::ConfigMismatch(m)) => (m.field, m.why),
+            other => panic!("{other:?}"),
+        };
+
+        let slave = |a: &String| a.replace("bind-propagation=rprivate", "bind-propagation=rslave");
+        let id = create_and_init(&x, built.argv.iter().map(slave).collect()).await;
+        let (field, why) = refused(x.launcher.verify_config(&id, &built.intent).await);
+        assert_eq!(field, "linux", "control: {why}");
+        assert!(why.contains("rootfsPropagation"), "control: {why}");
+        // The same name is created again next.
+        assert!(podman(&["rm", "--force", &id]).status.success());
+
+        let id = create_and_init(&x, built.argv).await;
+        let (field, why) = refused(x.launcher.verify_config(&id, &built.intent).await);
+        assert_eq!(
+            (field.as_str(), why.as_str()),
+            ("mounts[/dev/dxg]", "not the source intended")
+        );
+        let source = |at: &str| format!(r#""source":"{at}""#);
+        let named = source(&stand_in.display().to_string());
+        tamper(&id, &format!("s#{named}#{}#", source("/dev/dxg")));
+        x.launcher.verify_config(&id, &built.intent).await.unwrap();
         let _ = podman(&["rm", "--force", &id]);
     });
 }

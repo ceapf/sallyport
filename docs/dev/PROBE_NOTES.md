@@ -1483,7 +1483,14 @@ helper for containers was not used.
 - **How podman writes the device:** no entry in `linux.devices`, nothing in `resources.devices`, no
   hook. One mount: `/dev/dxg` from `/dev/dxg`, type `bind`, options `slave`, `nosuid`, `noexec`,
   `rw`, `rbind`; no `nodev`. Outside and inside it has the same device, inode and number (10:258),
-  and mode 666.
+  and mode 666. For a `--device` podman also writes `linux.rootfsPropagation: rslave`, seen on
+  2026-12-30; the config verifier refuses that key.
+- **By a mount in place of `--device`** (2026-12-30):
+  `--mount type=bind,src=/dev/dxg,dst=/dev/dxg,bind-propagation=rprivate,bind-nonrecursive=true,noexec,nosuid,dev`.
+  The engine starts on the card and answers. Podman writes one mount, `/dev/dxg` from `/dev/dxg`,
+  type `bind`, options `rprivate`, `bind`, `noexec`, `nosuid`, `dev`, `rw`, and no
+  `rootfsPropagation`. With `bind-propagation=rslave` it writes that key again (seen with an empty
+  file as the source).
 - **The smallest list is five files:** `libdxcore.so` and `libcuda.so.1` from `/usr/lib/wsl/lib`;
   `libcuda.so.1.1`, `nvcubins.bin` and `libnvdxgdmal.so.1` from the driver's folder. Without
   `libnvdxgdmal.so.1` no card is found. `libcuda_loader.so` is never opened: the engine answers

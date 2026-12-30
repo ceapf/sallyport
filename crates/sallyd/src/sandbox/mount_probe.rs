@@ -144,7 +144,7 @@ pub fn probe_name(name: &str, role: Role) -> Option<String> {
         .map(|id| format!("{}{id}", probe_prefix(role)))
 }
 
-/// The probe argv: the real container's `args` with every `-v` pair, every `--device` pair and the
+/// The probe argv: the real container's `args` with every `-v` pair, every `--mount` pair and the
 /// harness's task left out and the `--name` value replaced by `probe`; from the `image` token on,
 /// unchanged. The probe needs no device. The walk finds nothing at its path: `/dev` is podman's own
 /// tmpfs in every container, which hides what an image has there.
@@ -154,7 +154,7 @@ pub fn probe_argv(args: &[String], probe: &str, image: &str) -> Vec<String> {
     let mut it = args.iter();
     while let Some(tok) = it.next() {
         match tok.as_str() {
-            "-v" | "--device" => {
+            "-v" | "--mount" => {
                 it.next();
             }
             // The probe never runs its command: it gets no task (RT-SUP-04).

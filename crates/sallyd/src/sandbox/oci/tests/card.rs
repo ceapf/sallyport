@@ -10,10 +10,13 @@ const FIELD: &str = "mounts[/dev/dxg]";
 /// What the card's image declares besides its `PATH`.
 const LIBRARIES: &str = "LD_LIBRARY_PATH=/usr/lib/wsl/lib";
 
-/// The entry Podman 4.9.3 wrote for `--device /dev/dxg` in a rootless container (PROBE_NOTES).
+/// The options of the device's mount.
+const OPTIONS: [&str; 6] = ["rprivate", "bind", "noexec", "nosuid", "dev", "rw"];
+
+/// The entry Podman 4.9.3 wrote for the card's one `--mount` in a rootless container
+/// (PROBE_NOTES).
 pub(super) fn written() -> Value {
-    json!({"destination": DXG, "type": "bind", "source": DXG,
-           "options": ["slave", "nosuid", "noexec", "rw", "rbind"]})
+    json!({"destination": DXG, "type": "bind", "source": DXG, "options": OPTIONS})
 }
 
 /// An engine's intent with the device and two of the driver's files.
@@ -132,9 +135,25 @@ fn refused_card(field: &str, edit: impl FnOnce(&mut Value)) -> String {
     e.why
 }
 
-/// The device is wanted as podman writes it: a bind of itself with exactly these five options, in
+/// `linux.rootfsPropagation`, which podman writes for a `--device`, stays an unknown key for the
+/// card's engine too, whatever its value.
+#[test]
+fn a_root_with_a_propagation_of_its_own_is_refused_on_the_card() {
+    let (i, f) = card();
+    check(&good(&i, &f), &i, &f).unwrap();
+    for value in ["rslave", "private", "shared"] {
+        let mut v = good(&i, &f);
+        v["linux"]["rootfsPropagation"] = json!(value);
+        let e = check(&v, &i, &f).unwrap_err();
+        assert_eq!(e.field, "linux", "{value}: {e}");
+        assert!(e.why.contains("rootfsPropagation"), "{value}: {e}");
+    }
+}
+
+/// The device is wanted as podman writes it: a bind of itself with exactly these six options, in
 /// any order. Refused: each option missing; `nodev`, with which it could not be opened, and any
-/// other option more; another source or type; the mount missing.
+/// other option more; what podman writes for a `--device`; another source or type; the mount
+/// missing.
 #[test]
 fn the_cards_device_is_exactly_the_mount_podman_writes_for_it() {
     let (i, f) = card();
@@ -146,13 +165,17 @@ fn the_cards_device_is_exactly_the_mount_podman_writes_for_it() {
         .reverse();
     check(&turned, &i, &f).unwrap();
 
-    let options = ["slave", "nosuid", "noexec", "rw", "rbind"];
-    for missing in options {
-        let left: Vec<&str> = options.into_iter().filter(|o| *o != missing).collect();
+    for missing in OPTIONS {
+        let left: Vec<&str> = OPTIONS.into_iter().filter(|o| *o != missing).collect();
         let why = refused_card(FIELD, |v| mount_mut(v, DXG)["options"] = json!(left));
         assert_eq!(why, format!("option {missing} missing"));
     }
-    for more in ["nodev", "ro", "bind", "rprivate", "dev", "exec", "suid"] {
+    let by_device = json!(["slave", "nosuid", "noexec", "rw", "rbind"]);
+    let why = refused_card(FIELD, |v| mount_mut(v, DXG)["options"] = by_device);
+    assert_eq!(why, "option rbind not intended");
+    for more in [
+        "nodev", "ro", "rbind", "slave", "rslave", "shared", "rshared", "exec", "suid",
+    ] {
         let why = refused_card(FIELD, |v| {
             let options = mount_mut(v, DXG)["options"].as_array_mut().unwrap();
             options.push(json!(more));

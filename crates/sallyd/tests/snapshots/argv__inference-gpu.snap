@@ -57,8 +57,8 @@ label=disable
 --env-host=false
 --timeout
 7889
---device
-/dev/dxg
+--mount
+type=bind,src=/dev/dxg,dst=/dev/dxg,bind-propagation=rprivate,bind-nonrecursive=true,noexec,nosuid,dev
 -v
 /usr/lib/wsl/lib/libdxcore.so:/usr/lib/wsl/lib/libdxcore.so:ro,nosuid,nodev,bind
 -v

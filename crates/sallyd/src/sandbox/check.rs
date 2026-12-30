@@ -1,6 +1,6 @@
 //! The argv gate (CONTRIBUTING.md hard rules; THREAT_MODEL SI-1, SI-2, SI-11). An **allowlist**
 //! per role: every podman option must be one that role's builder emits, with a value of the exact
-//! expected shape, at most once unless it is a mount or an environment variable
+//! expected shape, at most once unless it is a `-v`, a `--tmpfs` or an environment variable
 //! (`--security-opt` and `--ulimit`: at most once per kind); every hardening option must be
 //! present, `--ulimit` as exactly the core limit (RT-FS-27), the descriptor limit and the
 //! message-queue limit (RT-AG-09); every `-v` source must be a declared [`Source`] with a grant
@@ -37,7 +37,7 @@ use super::types::{
 /// Options written `--flag value`, as two tokens; `--flag=value` is refused, so the argv has one
 /// spelling and does not depend on how podman parses either form.
 const SPACE_FLAGS: [&str; 16] = [
-    "--device",
+    "--mount",
     "--timeout",
     "--workdir",
     "--name",
@@ -204,7 +204,7 @@ pub fn check_argv(args: &[String], allowed: &Allowed) -> Result<(), ArgvError> {
     }
     require(&seen, allowed.role)?;
     let mounted = |guest: &str| seen.dests.contains(guest);
-    check_card::require_the_card(allowed, seen.count("--device"), mounted)?;
+    check_card::require_the_card(allowed, seen.count("--mount"), mounted)?;
     // RT-SUP-01: silently dropped by podman if it has none, so its name is held here and its
     // value by the OCI config verifier (RT-SUP-04).
     if allowed.role == Role::Harness && !allowed.probe && !seen.env.contains(TASK_VAR) {
@@ -433,7 +433,7 @@ fn check_option(
         }
         ("--env", Some(v)) => env(v, a, seen),
         ("-v", Some(v)) => volume(v, a, seen),
-        ("--device", Some(v)) => check_card::check_device(v, a),
+        ("--mount", Some(v)) => check_card::check_mount(v, a),
         _ => forbid(format!("podman option {flag} is not allowed here")),
     }
 }

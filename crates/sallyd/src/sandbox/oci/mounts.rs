@@ -1,4 +1,4 @@
-//! `mounts`: exactly the argv's `-v`, `--device` and `--tmpfs` mounts plus podman's
+//! `mounts`: exactly the argv's `-v`, `--mount` and `--tmpfs` mounts plus podman's
 //! standard set, each destination once, each with exactly its type, source and options, and
 //! every parent before its children (a later parent would hide what is mounted below it).
 //! Options compare as sets: podman repeats some (`/dev/shm`), and none may be added or left out.
@@ -44,9 +44,9 @@ fn want(kind: &'static str, source: &str, options: &[&str]) -> Want {
 /// Options of podman's own read-only binds from the container's userdata directories.
 const USERDATA: [&str; 6] = ["bind", "rprivate", "ro", "nosuid", "noexec", "nodev"];
 
-/// The options podman 4.9.3 writes for the bind of a `--device` in a rootless container
-/// (PROBE_NOTES). It has no `nodev`: with that the device could not be opened.
-const DEVICE_OPTIONS: [&str; 5] = ["slave", "nosuid", "noexec", "rw", "rbind"];
+/// The options podman 4.9.3 writes for the card's one `--mount` in a rootless container
+/// (PROBE_NOTES). It has `dev`: with `nodev` the device could not be opened.
+const DEVICE_OPTIONS: [&str; 6] = ["rprivate", "bind", "noexec", "nosuid", "dev", "rw"];
 
 /// The destinations of podman's standard mounts, in the order of [`standard_wants`].
 const STANDARD: [&str; 12] = [
@@ -159,7 +159,7 @@ fn tmp_want(size: u64, exec: bool) -> Want {
     )
 }
 
-/// A `-v` mount.
+/// A `-v` mount, or the card's `--mount`.
 fn mount_want(m: &Wanted) -> Want {
     match m {
         Wanted::Bind { host, rw, .. } => {
@@ -190,7 +190,7 @@ fn mount_want(m: &Wanted) -> Want {
 }
 
 /// The card's engine has the device exactly once, and no other container has it. A bug guard: the
-/// argv checker refuses a `--device` it does not know before anything is created.
+/// argv checker refuses a `--mount` outside the card's engine before anything is created.
 fn device_is_the_cards(i: &Intent) -> Result<(), Mismatch> {
     let devices = i.mounts.iter().filter(|m| **m == Wanted::Device).count();
     let (allowed, why) = match (i.role, i.kind) {

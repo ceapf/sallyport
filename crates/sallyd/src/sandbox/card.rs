@@ -67,6 +67,13 @@ pub use super::look::{LOOK_LIMIT, Looking};
 
 /// The device: it stands for every graphics adapter of the computer.
 pub const DEVICE: &str = "/dev/dxg";
+/// The value of the one podman `--mount` that hands [`DEVICE`] to the card's engine: a plain bind of
+/// that path and of nothing below it. It is compared as a whole text, so it has one spelling. `dev`
+/// is named because the device could not be opened without it. Not `--device`: rootless podman then
+/// makes the mount a slave and writes a propagation for the container's root, which the config
+/// verifier refuses for every role.
+pub const DEVICE_MOUNT: &str = "type=bind,src=/dev/dxg,dst=/dev/dxg,bind-propagation=rprivate,\
+                                bind-nonrecursive=true,noexec,nosuid,dev";
 /// Where WSL puts the libraries that are the same for every driver.
 const LIB_DIR: &str = "/usr/lib/wsl/lib";
 /// The files taken from [`LIB_DIR`].

@@ -78,10 +78,10 @@ status=0; bash "$root/scripts/card-look.sh" /dev/null >/dev/null 2>&1 || status=
 [ "$status" = 64 ] || bad "one argument: status $status, not 64"
 
 # Neither script hands the card to a container or runs a tool of the driver's: comments aside, no
-# line names a device option or such a tool.
+# line names a device or mount option or such a tool.
 for s in card-look.sh doctor.sh; do
   code="$(grep -vE '^[[:space:]]*#' "$root/scripts/$s")"
-  if grep -nE -- '--device|--gpus|nvidia-smi|nvidia-ctk|nvidia\.com/gpu' <<<"$code"; then
+  if grep -nE -- '--device|--mount|--gpus|nvidia-smi|nvidia-ctk|nvidia\.com/gpu' <<<"$code"; then
     bad "$s uses the card"
   fi
 done

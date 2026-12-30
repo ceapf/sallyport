@@ -240,8 +240,9 @@ policy (`Allowed`), an **allowlist**:
 - only the options below, each with its exact value or value shape (`--user` is the session's
   ids, the seccomp profile is the role's file under the profiles directory, environment variables
   only the role's exact name/value pairs plus `expose_env` placeholders, and the harness's
-  `SALLY_TASK` by its name alone, §3.3); `--device` is refused everywhere but in the engine on
-  the graphics card, which has it once, as `/dev/dxg` (§3.3); `--workdir /` (that value only, as
+  `SALLY_TASK` by its name alone, §3.3); `--device` is refused everywhere, and `--mount`
+  everywhere but in the engine on the graphics card, which has it once, as one fixed text for
+  `/dev/dxg` (§3.3); `--workdir /` (that value only, as
   two tokens), `--image-volume=ignore` and a bare `--no-healthcheck` are required, and every other health-check option is refused;
 - every option at most once (mounts, variables, `--security-opt` and `--ulimit` kinds included;
   `--tmpfs` once per target: `/tmp` in every role, and the socket directory besides it in the
@@ -379,7 +380,8 @@ The engine is built without TLS, so an `https` download fails.
 **An engine on the graphics card** differs from the processor's in these things and in nothing else
 (`EngineKind`, `sandbox/engine.rs`). No session asks for one yet (#116):
 - the seccomp filter: `<data>/sessions/<id>/profiles/seccomp-inference-gpu.json` (§3.4);
-- `--device /dev/dxg`;
+- the device, by `--mount` and, as one token, `type=bind,src=/dev/dxg,dst=/dev/dxg,` followed by
+  `bind-propagation=rprivate,bind-nonrecursive=true,noexec,nosuid,dev` (no other order or spelling);
 - five more binds, `-v <file>:<file>:ro,nosuid,nodev,bind`: the driver's files, each at its own path;
 - the image, one with the label `sallyport.engine-kind=card`;
 - in the engine's command, `-ngl all --device CUDA0 --split-mode none --fit off` in place of
@@ -430,8 +432,10 @@ all three. The list was measured and is a constant. `find_card` finds and checks
   `/usr/lib/wsl` (reason `engine-config`, §3.5 step 6).
 - The config verifier (§3.5) knows the device as one mount of its own kind, for the card's engine
   alone and exactly once: `/dev/dxg` bound from `/dev/dxg`, with the options that podman was seen to
-  write for a `--device` (`slave`, `nosuid`, `noexec`, `rw`, `rbind`) and no other. It has no
-  `nodev`; every `-v` keeps it. `linux.devices` stays an unknown key, refused even when empty.
+  write for that `--mount` (`rprivate`, `bind`, `noexec`, `nosuid`, `dev`, `rw`) and no other. It is
+  the argv's one bind without `nodev`; every `-v` bind keeps it. `linux.devices` stays an unknown key, refused
+  even when empty, and so does `linux.rootfsPropagation`, whatever its value. Rootless podman writes
+  that one as soon as it is given a `--device`, which is why the device is a mount.
 
 The CPU image holds the engine as one static executable and nothing else, each path, variable,
 label and library compared with a committed list by the build. The engine is compiled for x86-64
@@ -665,7 +669,7 @@ has removed it, below).
    session-stopped`), a failed launch drops it. Then **audit** `sandbox.launch` (SI-4: before
    anything is visible).
 6. The **mount-link probe** (RT-FS-02, `sandbox/mount_probe.rs`): a probe container of the same
-   image from the checked argv minus every `-v` bind, overlay and `--device` and a harness's task
+   image from the checked argv minus every `-v` bind, overlay and `--mount` and a harness's task
    (its name recorded first), `create` and `init`, its pid and image id read, every mount
    destination of the launch walked inside its root filesystem with no link allowed, then
    removed and confirmed gone whatever the walk found. A link at or above a destination, or any

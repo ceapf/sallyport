@@ -32,8 +32,8 @@ pub enum Wanted {
         /// Work directory.
         work: String,
     },
-    /// `--device /dev/dxg`: the graphics card, for its engine and no other container. A variant of
-    /// its own, so that every `-v` keeps `nodev`.
+    /// The one `--mount` (`card::DEVICE_MOUNT`): the graphics card's device, for its engine and no
+    /// other container. A variant of its own, so that every `-v` keeps `nodev`.
     Device,
 }
 
@@ -66,7 +66,7 @@ pub struct Intent {
     /// The harness's task, whose variable the argv names alone; not in `env`, whose values a
     /// `Debug` shows. A harness has one, no other role does.
     pub task: Option<Task>,
-    /// `-v` mounts, and the `--device`, in order.
+    /// `-v` mounts, and the card's `--mount`, in order.
     pub mounts: Vec<Wanted>,
     /// The image reference.
     pub image: String,

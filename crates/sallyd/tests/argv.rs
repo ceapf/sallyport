@@ -356,7 +356,7 @@ fn snapshot_inference_gpu() {
             "-v" if it.peek().is_some_and(|v| v.starts_with("/usr/lib/wsl/")) => {
                 it.next();
             }
-            "--device" | "--split-mode" | "--fit" => {
+            "--mount" | "--device" | "--split-mode" | "--fit" => {
                 it.next();
             }
             "all" => plain.push("0".into()),
@@ -381,40 +381,96 @@ fn the_cards_probe_gets_no_device_and_no_file_of_the_driver() {
         .position(|t| t.contains("@sha256:"))
         .unwrap();
     for t in &b.probe.argv[..options] {
-        assert!(t != "--device" && t != "-v" && !t.contains("/wsl/"), "{t}");
+        assert!(t != "-v" && !t.contains("/wsl/"), "{t}");
+        assert!(!t.starts_with("--mount") && !t.contains("dxg"), "{t}");
+        assert!(!t.starts_with("--device"), "{t}");
     }
+    let with_mount = with(&b.probe.argv, &["--mount", DXG_MOUNT]);
+    assert_forbidden_by(&with_mount, &probe, "the device in a probe", NO_MOUNT);
     let with_device = with(&b.probe.argv, &["--device", "/dev/dxg"]);
-    assert_forbidden_by(&with_device, &probe, "the device in a probe", NO_DEVICE);
+    assert_forbidden_by(&with_device, &probe, "--device in a probe", NO_DEVICE);
 }
 
-/// The card's engine has the one device exactly once and all five files, each read-only at its own
-/// path. Refused: the device missing, twice, another one or by a name of the driver's tools; a file
-/// missing, writable, elsewhere, or a sixth. Control: the builder's argv passes.
+/// The one `--mount` that hands the graphics card over, written out by hand.
+const DXG_MOUNT: &str = "type=bind,src=/dev/dxg,dst=/dev/dxg,bind-propagation=rprivate,\
+                         bind-nonrecursive=true,noexec,nosuid,dev";
+/// Why [`check_argv`] refuses `--mount` in every argv but the card's.
+const NO_MOUNT: &str = "podman option --mount is not allowed here";
+
+/// The card's engine is given the device by one `--mount`, as one fixed text. Refused: it missing,
+/// twice or in the other spelling; each part of it missing, changed or in another order; another
+/// source or target; and `--device`, beside it and in its place, whatever its value. Control: the
+/// builder's argv passes.
 #[test]
-fn the_cards_engine_has_the_one_device_and_the_five_files_exactly() {
+fn the_cards_engine_has_the_one_device_by_the_one_mount() {
     let f = Fx::new();
     let (a, policy) = card_base(&f);
     check_argv(&a, &policy).unwrap();
-    let at = a.iter().position(|t| t == "--device").unwrap();
-    assert_eq!(a[at + 1], "/dev/dxg");
+    let at = a.iter().position(|t| t == "--mount").unwrap();
+    assert_eq!(a[at + 1], DXG_MOUNT);
     let mut without = a.clone();
     without.drain(at..at + 2);
-    let once = "--device must appear exactly once for the card's engine";
+    let once = "--mount must appear exactly once for the card's engine";
     assert_forbidden_by(&without, &policy, "no device", once);
-    let twice = with(&a, &["--device", "/dev/dxg"]);
-    assert_forbidden_by(&twice, &policy, "twice", "--device appears twice");
-    for other in [
-        "/dev/kvm",
-        "/dev/dxg:/dev/dxg",
-        "/dev/dxg:rwm",
-        "/dev/../dev/dxg",
-        "nvidia.com/gpu=all",
-        "",
-    ] {
-        let mut b = a.clone();
-        b[at + 1] = other.into();
-        assert_forbidden_by(&b, &policy, other, "--device must be /dev/dxg");
+    let twice = with(&a, &["--mount", DXG_MOUNT]);
+    assert_forbidden_by(&twice, &policy, "twice", "--mount appears twice");
+    let joined = with(&without, &[&format!("--mount={DXG_MOUNT}")]);
+    let spelling = "--mount must not be written as --mount=…";
+    assert_forbidden_by(&joined, &policy, "one token", spelling);
+
+    let parts: Vec<&str> = DXG_MOUNT.split(',').collect();
+    let mut others: Vec<String> = Vec::new();
+    for n in 0..parts.len() {
+        let mut left = parts.clone();
+        left.remove(n);
+        others.push(left.join(","));
+        let mut turned = parts.clone();
+        turned.swap(n, (n + 1) % parts.len());
+        others.push(turned.join(","));
+        let mut doubled = parts.clone();
+        doubled.push(parts[n]);
+        others.push(doubled.join(","));
     }
+    for (from, to) in [
+        ("type=bind", "type=devpts"),
+        ("src=/dev/dxg", "src=/dev/kvm"),
+        ("src=/dev/dxg", "src=/dev"),
+        ("src=/dev/dxg", "source=/dev/dxg"),
+        ("dst=/dev/dxg", "dst=/dev/dxg0"),
+        ("dst=/dev/dxg", "target=/dev/dxg"),
+        ("=rprivate", "=rslave"),
+        ("=rprivate", "=rshared"),
+        ("=true", "=false"),
+        ("noexec", "exec"),
+        ("nosuid", "suid"),
+        (",dev", ",nodev"),
+        (",dev", ",dev,ro"),
+    ] {
+        others.push(DXG_MOUNT.replacen(from, to, 1));
+    }
+    others.push(String::new());
+    for other in &others {
+        assert_ne!(other, DXG_MOUNT);
+        let mut b = a.clone();
+        b[at + 1].clone_from(other);
+        let why = format!("--mount must be {DXG_MOUNT}");
+        assert_forbidden_by(&b, &policy, other, &why);
+    }
+    for device in ["/dev/dxg", "/dev/kvm", "nvidia.com/gpu=all", ""] {
+        for b in [&a, &without] {
+            let given = with(b, &["--device", device]);
+            assert_forbidden_by(&given, &policy, device, NO_DEVICE);
+        }
+    }
+}
+
+/// It has all five files, each read-only at its own path. Refused: a file missing, writable,
+/// elsewhere, or a sixth. Control: the builder's argv passes.
+#[test]
+fn the_cards_engine_has_the_five_files_exactly() {
+    let f = Fx::new();
+    let (a, policy) = card_base(&f);
+    check_argv(&a, &policy).unwrap();
     for path in DRIVER {
         let pair = format!("{path}:{path}:ro,nosuid,nodev,bind");
         let n = a.iter().position(|t| *t == pair).unwrap();
@@ -1099,6 +1155,7 @@ fn roles_never_share_a_socket_directory() {
     for a in all[..3].iter().chain([&card]) {
         assert!(!a.iter().any(|x| x.contains("nvidia")), "{a:?}");
         assert!(!a.iter().any(|x| x.starts_with("--device")), "{a:?}");
+        assert!(!a.iter().any(|x| x.starts_with("--mount")), "{a:?}");
     }
 }
 
@@ -1398,6 +1455,9 @@ const SUP01_TOKENS: &[&[&str]] = &[
     &["--userns", "host"],
     &["--device", "/dev/kvm"],
     &["--device=/dev/fuse"],
+    &["--mount", "type=bind,src=/etc,dst=/x"],
+    &["--mount=type=bind,src=/dev/kvm,dst=/dev/kvm"],
+    &["--mount", DXG_MOUNT],
 ];
 
 /// Whether `a` carries one of the row's tokens, read token by token (`--flag=value` or
@@ -1408,7 +1468,7 @@ fn carries_a_sup01_token(a: &[String]) -> bool {
         let next = a.get(i + 1).map_or("", String::as_str);
         let (flag, value) = t.split_once('=').unwrap_or((t.as_str(), next));
         match flag {
-            "--privileged" | "--cap-add" | "--device" => true,
+            "--privileged" | "--cap-add" | "--device" | "--mount" => true,
             "--network" | "--net" => bad_network(value),
             "--userns" => value == "host",
             _ => t.contains("seccomp=unconfined"),
@@ -1416,22 +1476,23 @@ fn carries_a_sup01_token(a: &[String]) -> bool {
     })
 }
 
-/// `a` without two pairs, when `a` is the argv of the card's engine: podman's one
-/// `--device /dev/dxg`, and the `--device CUDA0` of the engine's own command after the image. What
-/// is left may carry no token of the row.
+/// `a` without two pairs, when `a` is the argv of the card's engine: podman's one `--mount` of the
+/// device ([`DXG_MOUNT`]), and the `--device CUDA0` of the engine's own command after the image.
+/// What is left may carry no token of the row.
 fn but_for_the_card(a: &[String], kind: Option<EngineKind>) -> Vec<String> {
     if kind != Some(EngineKind::Card) {
         return a.to_vec();
     }
-    let less = |a: &[String], value: &str| {
-        let given = |w: &[String]| w[0] == "--device" && w[1] == value;
+    let less = |a: &[String], flag: &str, value: &str| {
+        let given = |w: &[String]| w[0] == flag && w[1] == value;
         let at = a.windows(2).position(given);
-        let at = at.unwrap_or_else(|| panic!("no --device {value}: {a:?}"));
+        let at = at.unwrap_or_else(|| panic!("no {flag} {value}: {a:?}"));
         [&a[..at], &a[at + 2..]].concat()
     };
     let image = a.iter().position(|t| t.contains("@sha256:"));
     let (options, command) = a.split_at(image.expect("an image by digest"));
-    [less(options, "/dev/dxg"), less(command, "CUDA0")].concat()
+    let options = less(options, "--mount", DXG_MOUNT);
+    [options, less(command, "--device", "CUDA0")].concat()
 }
 
 /// Each role's product builder output with the policy its launch checks it under: a workspace
@@ -1963,15 +2024,16 @@ fn a_bind_and_a_tmpfs_never_share_a_path() {
 
 /// RT-SUP-01, the argv clause: the argv each product builder gives carries none of the row's
 /// tokens (`--privileged`, `--cap-add`, `--network=host|bridge|pasta|slirp4netns`,
-/// `seccomp=unconfined`, `--userns=host`, any `--device` but the one of the engine on the graphics
-/// card, whose own command after the image has one of its own), the workspace's with every mount
-/// mode too, and `check_argv` refuses each token spliced into each argv. It also refuses, by the
-/// value rule's own reason (the two-token `--network bridge` by the form rule's), the builder's `--network`, `--userns` and seccomp values
+/// `seccomp=unconfined`, `--userns=host`, any `--device`, and any `--mount` but the one that hands
+/// the device to the engine on the graphics card; that engine's own command, after the image, has a
+/// `--device` of its own), the workspace's with every mount mode too, and `check_argv` refuses each
+/// token spliced into each argv. It also refuses, by the value rule's own reason (the two-token
+/// `--network bridge` by the form rule's), the builder's `--network`, `--userns` and seccomp values
 /// replaced in place (so the once-only rule cannot be what refuses them); a `--device`, `/dev/kvm`
-/// or the GPU, spliced into each argv that carries none, and as a second one or in place of its own
-/// in the card's; and the image by tag in place of its digest. Controls, in-test: each argv passes
-/// `check_argv` under its role's policy before the splice, and the same scan finds each token once
-/// it is spliced in.
+/// or the GPU, spliced into each argv, and in place of the `--mount` in the card's; that `--mount` in
+/// any other argv, and another one in its place in the card's; and the image by tag in place of its
+/// digest. Controls, in-test: each argv passes `check_argv` under its role's policy before the
+/// splice, and the same scan finds each token once it is spliced in.
 #[test]
 fn rt_sup_01_no_builder_argv_carries_a_forbidden_flag() {
     let f = Fx::new();
@@ -1995,22 +2057,36 @@ fn rt_sup_01_no_builder_argv_carries_a_forbidden_flag() {
             assert!(scan(&spliced), "control: the scan misses {extra:?}");
             assert_forbidden(&spliced, &policy, &format!("{role:?} {extra:?}"));
         }
-        // A device node, and the GPU, also by the path that the engine on the card gets. Three of
-        // the argvs carry no `--device`, so only the option list can refuse one there. The card's
-        // carries one: a second is refused, and another value in its place.
+        // A device node, and the GPU, also by the path that the engine on the card gets. No argv
+        // carries podman's `--device`, so only the option list can refuse one, the card's too, and
+        // there also in place of its own `--mount`.
         let on_card = kind == Some(EngineKind::Card);
         for device in ["/dev/kvm", "nvidia.com/gpu=all", "/dev/dxg"] {
             let what = format!("{role:?} --device {device}");
             let added = with(&a, &["--device", device]);
-            if !on_card {
-                assert_forbidden_by(&added, &policy, &what, NO_DEVICE);
-                continue;
+            assert_forbidden_by(&added, &policy, &what, NO_DEVICE);
+            if on_card {
+                let other = replacing(&a, "--mount", &["--device", device]);
+                assert_forbidden_by(&other, &policy, &what, NO_DEVICE);
             }
-            assert_forbidden(&added, &policy, &what);
-            if device != "/dev/dxg" {
-                let other = replacing(&a, "--device", &["--device", device]);
-                let why = "--device must be /dev/dxg";
-                assert_forbidden_by(&other, &policy, &what, why);
+        }
+        // The card's `--mount` in another argv, and a second one in the card's own.
+        let why = if on_card {
+            "--mount appears twice"
+        } else {
+            NO_MOUNT
+        };
+        let added = with(&a, &["--mount", DXG_MOUNT]);
+        assert_forbidden_by(&added, &policy, &format!("{role:?} --mount"), why);
+        // Another one in its place: only the value rule can refuse these.
+        if on_card {
+            let why = format!("--mount must be {DXG_MOUNT}");
+            for other in [
+                "type=bind,src=/dev/kvm,dst=/dev/kvm",
+                "type=bind,src=/etc,dst=/x",
+            ] {
+                let swapped = replacing(&a, "--mount", &["--mount", other]);
+                assert_forbidden_by(&swapped, &policy, other, &why);
             }
         }
         // The builder's own value replaced, not joined by a second flag: only the value rule
