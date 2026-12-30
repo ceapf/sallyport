@@ -420,10 +420,10 @@ all three. The list was measured and is a constant. `find_card` finds and checks
   change during the session is not seen.
 - Both looks at the files, the first and the one in the container, have a limit of 20 s each
   (`sandbox/look.rs`; chosen, not measured), because a read on Windows' mounts can hang. Past it the
-  launch is refused `gpu-driver`, also when the container has ended meanwhile. The read itself cannot
-  be ended: its one thread stays, with what it holds open, until the read ends or `sallyd` does. For
-  as long every further launch on the card is refused `gpu-driver` at once and begins no look; an
-  engine on the processor is not held up.
+  launch is refused `gpu-driver`, also when the container has ended meanwhile. `sallyd` cannot end the
+  read: its one thread stays, with what it holds open, until the read ends. A restart of WSL ends it;
+  that ending `sallyd` does is not known. For as long every further launch on the card is refused
+  `gpu-driver` at once and begins no look; an engine on the processor is not held up.
 - The card's engine image may hold nothing at eight paths, where the engine, the loader or the
   driver's libraries would read it: the processor's two config files (below),
   `/etc/ld.so.preload`, `/etc/ld.so.cache`, `/.nv`, `/etc/nvidia`, `/usr/share/nvidia` and

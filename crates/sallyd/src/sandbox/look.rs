@@ -4,8 +4,9 @@
 //! time.
 //!
 //! A read that hangs cannot be ended. The launch is refused once the limit is over, and the thread
-//! stays, with the descriptors it holds, until the read ends or `sallyd` does. Until then every
-//! further look is refused at once and starts no thread, so there is never more than that one.
+//! stays, with the descriptors it holds, until the read ends. A restart of WSL ends it; that ending
+//! `sallyd` does is not known. Until then every further look is refused at once and starts no
+//! thread, so there is never more than that one.
 //!
 //! What reads the files asks for a [`Looking`], which nothing but [`Looks::look`] makes: neither
 //! look can be called without the limit.

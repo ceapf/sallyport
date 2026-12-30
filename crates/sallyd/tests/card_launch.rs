@@ -190,7 +190,9 @@ fn a_look_that_hangs_holds_neither_the_slot_nor_a_second_thread() {
         x.live_session("card-hangs");
         let looked = || LOOKED.load(Ordering::SeqCst);
         for error in [CardError::Late(limit), CardError::Unended] {
-            let (e, calls) = refused(&x, &dir, "card-hangs", test_image()).await;
+            let launch = refused(&x, &dir, "card-hangs", test_image());
+            let ended = tokio::time::timeout(Duration::from_secs(60), launch).await;
+            let (e, calls) = ended.expect("the look has no limit");
             assert!(matches!(&e, LaunchError::Card(c) if *c == error), "{e:?}");
             assert_eq!(looked(), 1, "{error}");
             assert_eq!(calls, Vec::<String>::new(), "no podman command ran");

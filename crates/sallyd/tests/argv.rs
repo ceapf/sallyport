@@ -1965,8 +1965,8 @@ fn a_bind_and_a_tmpfs_never_share_a_path() {
 /// tokens (`--privileged`, `--cap-add`, `--network=host|bridge|pasta|slirp4netns`,
 /// `seccomp=unconfined`, `--userns=host`, any `--device` but the one of the engine on the graphics
 /// card, whose own command after the image has one of its own), the workspace's with every mount
-/// mode too, and `check_argv` refuses each token spliced into each argv. It also refuses, by the value rule's own reason (the two-token
-/// `--network bridge` by the form rule's), the builder's `--network`, `--userns` and seccomp values
+/// mode too, and `check_argv` refuses each token spliced into each argv. It also refuses, by the
+/// value rule's own reason (the two-token `--network bridge` by the form rule's), the builder's `--network`, `--userns` and seccomp values
 /// replaced in place (so the once-only rule cannot be what refuses them); a `--device`, `/dev/kvm`
 /// or the GPU, spliced into each argv that carries none, and as a second one or in place of its own
 /// in the card's; and the image by tag in place of its digest. Controls, in-test: each argv passes

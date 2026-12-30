@@ -1,6 +1,6 @@
 //! The bound on the looks at the driver's files, on the real clock: a paused one does not go on
 //! while a blocking task runs.
-#![allow(clippy::unwrap_used)]
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -42,7 +42,8 @@ async fn a_look_that_hangs_is_given_up_and_no_second_one_begins() {
         let _ = hangs.recv();
         Ok(())
     });
-    let e = hung.await.unwrap_err();
+    let answered = tokio::time::timeout(Duration::from_secs(30), hung).await;
+    let e = answered.expect("the look has no limit").unwrap_err();
     assert!(
         matches!(e, LaunchError::Card(CardError::Late(l)) if l == limit),
         "{e:?}"
