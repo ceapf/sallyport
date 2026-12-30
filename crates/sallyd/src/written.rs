@@ -46,13 +46,15 @@ pub(crate) fn written(entry: NewEntry) -> Value {
 
 /// The args a writer holding `redactor()` stores for `entry()` equal what
 /// [`NewEntry::resolved`] gives with the same redactor: a builder's largest entry under the cap
-/// is stored as resolved, not fitted.
+/// is stored as resolved, not fitted. Gives those args back, so a test that reads them too does not
+/// resolve a large entry once more.
 pub(crate) fn assert_stored_as_resolved(
     entry: impl Fn() -> NewEntry,
     redactor: impl Fn() -> Redactor,
-) {
+) -> Value {
     let resolved = entry().resolved(&redactor());
     let line = written_with(entry(), redactor());
     assert_eq!(line["args"], resolved);
     assert!(line["args"].get("fitted").is_none(), "{line}");
+    resolved
 }
