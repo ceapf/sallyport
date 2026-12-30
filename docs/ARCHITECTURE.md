@@ -3186,10 +3186,10 @@ binary, once its archive has the SHA-256 that `ci.yml` commits, and fails on any
 | Job | Gate |
 |---|---|
 | `rust` | `make fmt clippy forbid-unsafe mutants-paths`, then the tests (cargo-nextest, plus doctests): all of them on a push to `main` (`make nextest`), all but the red team's on a pull request (`make nextest-rest`), where `scripts/test-parts.sh` first shows that this list and the red team's are the whole list, no test in both |
-| `redteam` | the red-team tests, run by `redteam-part` in two jobs of about half each (`make redteam-part`, nextest's own partition). This job always runs on a pull request, and is green only if both parts succeeded and ran `REDTEAM_COUNT` different tests together; a part that failed, was cancelled or was skipped makes it red |
+| `redteam` | the red-team tests, run by `redteam-part` in three jobs of about a third each (`make redteam-part`, nextest's own partition). This job always runs on a pull request, and is green only if all parts succeeded and ran `REDTEAM_COUNT` different tests together; a part that failed, was cancelled or was skipped makes it red |
 | `deny` | `cargo deny check` for the workspace and `fuzz/` |
 | `coverage` | `make coverage`: cargo-llvm-cov, `sally-core` ≥ 90 % lines; each of `sallyd/src/{egress,rpc,llm,approvals,tools}/` ≥ 85 % over its files together (lib tests, `scripts/coverage-gate.sh`) |
-| `fuzz` | 60 s per cargo-fuzz target on a pinned nightly, run by `fuzz-part` in two jobs with every second target each (`make fuzz-part`). This job always runs on a pull request, and is green only if both parts succeeded and together ran every target of `fuzz/` once (`scripts/fuzz-parts.sh`); a part that failed, was cancelled or was skipped makes it red |
+| `fuzz` | 60 s per cargo-fuzz target on a pinned nightly, run by `fuzz-part` in three jobs with every third target each (`make fuzz-part`). This job always runs on a pull request, and is green only if all parts succeeded and together ran every target of `fuzz/` once (`scripts/fuzz-parts.sh`); a part that failed, was cancelled or was skipped makes it red |
 | `zizmor` | GitHub Actions static analysis, offline, no findings at `low` or above |
 | `doctor-syntax` | `bash -n` over every script; `make test-scripts`; the pull request's commit trailers; that a pull request which changes what goes into an image raises `images/contract` or says in its description why not (`scripts/image-contract.sh`); `make test-harness`: the reference harness's tests, lint and type check, with the packages its image holds |
 

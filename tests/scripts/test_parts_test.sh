@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # tests/scripts/test_parts_test.sh — scripts/test-parts.sh finds what a divided test run could lose:
 # a test that neither of two lists has, or that both have; a part that ran other tests than its
-# list; two parts that together ran other than the count, or one test twice; a part that failed, was
+# list; parts that together ran other than the count, or one test twice; a part that failed, was
 # cancelled or was skipped. Also that ci.yml's jobs are divided the way the script assumes. Runs via
 # `make test-scripts`.
 set -euo pipefail
@@ -95,30 +95,40 @@ report "$tmp/junit"
 expect 1 "a report without a test" "no test" ran "$tmp/part" "$tmp/junit"
 expect 1 "no report" "$tmp/absent" ran "$tmp/part" "$tmp/absent"
 
-# both: the last job, given the parts' result and what each says it ran.
-one="$(printf 'sallyd::bin rt_x_1\nsallyd::bin rt_x_3')"
-two="$(printf 'sallyd::bin rt_x_2\nsallyd::bin rt_x_4')"
-# last <want exit> <label> <message fragment> <count> <result> <part 1> <part 2>
-last() { RESULT="$5" RAN_1="$6" RAN_2="$7" expect "$1" "$2" "$3" both "$4"; }
-last 0 "both parts" "the two parts ran 4 tests together (REDTEAM_COUNT 4)" 4 success "$one" "$two"
+# joined: the last job, given the parts' result and what each says it ran.
+one="$(printf 'sallyd::bin rt_x_1\nsallyd::bin rt_x_4')"
+two="$(printf 'sallyd::bin rt_x_2\nsallyd::bin rt_x_5')"
+three="$(printf 'sallyd::bin rt_x_3\nsallyd::bin rt_x_6')"
+# last <want exit> <label> <message fragment> <count> <result> <part 1> <part 2> <part 3>
+last() { RESULT="$5" RAN_1="$6" RAN_2="$7" RAN_3="$8" expect "$1" "$2" "$3" joined "$4"; }
+last 0 "all parts" "the three parts ran 6 tests together (REDTEAM_COUNT 6)" 6 success "$one" "$two" "$three"
 for result in failure cancelled skipped "" Success; do
-  last 1 "a part's result '$result'" "ended with '$result', not success" 4 "$result" "$one" "$two"
+  last 1 "a part's result '$result'" "ended with '$result', not success" 6 "$result" "$one" "$two" "$three"
 done
-last 1 "a part that ran one test less" "ran 3 tests together, REDTEAM_COUNT in the Makefile is 4" \
-  4 success "$one" "sallyd::bin rt_x_2"
-last 1 "a test more than the count" "ran 4 tests together, REDTEAM_COUNT in the Makefile is 3" \
-  3 success "$one" "$two"
-last 1 "the same part twice" "ran more than once: sallyd::bin rt_x_1" 4 success "$one" "$one"
-last 1 "a test in both parts, the sum right" "ran more than once: sallyd::bin rt_x_1" \
-  4 success "$one" "$(printf 'sallyd::bin rt_x_1\nsallyd::bin rt_x_2')"
-last 1 "a test twice in one part, the sum right" "ran more than once: sallyd::bin rt_x_2" \
-  4 success "$one" "$(printf 'sallyd::bin rt_x_2\nsallyd::bin rt_x_2')"
-last 1 "a second part that says nothing" "part 2 names no test" 2 success "$one" ""
-last 1 "a first part that says nothing" "part 1 names no test" 2 success "" "$two"
-last 1 "a part that says something else" "unexpected line in part 1: garbage" 3 success garbage "$two"
-if out="$(env -u RAN_2 RESULT=success RAN_1="$one" bash "$parts" both 2 2>&1)"; then
-  bad "a part that was not given: passes"
-fi
+less="ran 5 tests together, REDTEAM_COUNT in the Makefile is 6"
+last 1 "part 1 ran one test less" "$less" 6 success "sallyd::bin rt_x_1" "$two" "$three"
+last 1 "part 2 ran one test less" "$less" 6 success "$one" "sallyd::bin rt_x_2" "$three"
+last 1 "part 3 ran one test less" "$less" 6 success "$one" "$two" "sallyd::bin rt_x_3"
+last 1 "a test more than the count" "ran 6 tests together, REDTEAM_COUNT in the Makefile is 5" \
+  5 success "$one" "$two" "$three"
+last 1 "the same part twice" "ran more than once: sallyd::bin rt_x_1" 6 success "$one" "$two" "$one"
+# The sum is right in each of these.
+again="$(printf 'sallyd::bin rt_x_1\nsallyd::bin rt_x_2')"
+last 1 "a test in parts 1 and 2" "ran more than once: sallyd::bin rt_x_1" 6 success "$one" "$again" "$three"
+last 1 "a test in parts 1 and 3" "ran more than once: sallyd::bin rt_x_1" 6 success "$one" "$two" "$again"
+last 1 "a test in parts 2 and 3" "ran more than once: sallyd::bin rt_x_2" 6 success "$three" "$two" "$again"
+last 1 "a test twice in one part" "ran more than once: sallyd::bin rt_x_2" \
+  6 success "$one" "$(printf 'sallyd::bin rt_x_2\nsallyd::bin rt_x_2')" "$three"
+last 1 "a first part that says nothing" "part 1 names no test" 4 success "" "$two" "$three"
+last 1 "a second part that says nothing" "part 2 names no test" 4 success "$one" "" "$three"
+last 1 "a third part that says nothing" "part 3 names no test" 4 success "$one" "$two" ""
+last 1 "a part that says something else" "unexpected line in part 1: garbage" 5 success garbage "$two" "$three"
+last 1 "a third part that says something else" "unexpected line in part 3: garbage" 5 success "$one" "$two" garbage
+for n in 1 2 3; do
+  if out="$(RESULT=success RAN_1="$one" RAN_2="$two" RAN_3="$three" env -u "RAN_$n" bash "$parts" joined 4 2>&1)"; then
+    bad "part $n was not given: passes"
+  fi
+done
 
 # A tool that fails is no "nothing found". The control: all three pass with the tools as they are.
 report "$tmp/junit" rt_x_1 rt_x_2
@@ -133,25 +143,25 @@ for tool in none sort comm uniq; do
   PATH="$tmp/bin:$PATH" bash "$parts" split "$tmp/whole" "$tmp/rest" "$tmp/red" >/dev/null 2>&1 &&
     passed+=" split"
   PATH="$tmp/bin:$PATH" bash "$parts" ran "$tmp/part" "$tmp/junit" >/dev/null 2>&1 && passed+=" ran"
-  PATH="$tmp/bin:$PATH" RESULT=success RAN_1="$one" RAN_2="$two" bash "$parts" both 4 \
-    >/dev/null 2>&1 && passed+=" both"
+  PATH="$tmp/bin:$PATH" RESULT=success RAN_1="$one" RAN_2="$two" RAN_3="$three" bash "$parts" joined 6 \
+    >/dev/null 2>&1 && passed+=" joined"
   case "$tool" in
-    none) want=" split ran both" ;;
+    none) want=" split ran joined" ;;
     sort) want="" ;;
-    comm) want=" both" ;;  # which compares nothing with it
+    comm) want=" joined" ;; # which compares nothing with it
     uniq) want=" split" ;; # the same
   esac
   [ "$passed" = "$want" ] || bad "with a failing $tool these pass:${passed:- none}; want:${want:- none}"
 done
 
 # Usage errors.
-for args in "" "split a b" "ran a" "both" "both 05" "both x" "both 0" "other a b c"; do
+for args in "" "split a b" "ran a" "joined" "joined 05" "joined x" "joined 0" "both 4" "other a b c"; do
   # shellcheck disable=SC2086 # the words are the arguments
   expect 2 "usage: '$args'" "usage" $args
 done
 
 # ci.yml: the last job keeps the required name, always runs, and is given the parts' result and what
-# each ran; both parts run on every event; only a pull request's `rust` leaves the rt_ tests out.
+# each ran; every part runs on a pull request; only a pull request's `rust` leaves the rt_ tests out.
 ci="$root/.github/workflows/ci.yml"
 # job <name>: the lines of that job.
 job() { awk -v j="  $1:" '/^  [a-z]/ { on = ($0 == j) } on' "$ci"; }
@@ -170,13 +180,13 @@ has() {
   done
   has redteam-part 'if: ${{ !cancelled() && '"$whole"' }}'
   has redteam 'RESULT: ${{ needs.redteam-part.result }}'
-  has redteam 'RAN_1: ${{ needs.redteam-part.outputs.ran_1 }}'
-  has redteam 'RAN_2: ${{ needs.redteam-part.outputs.ran_2 }}'
-  has redteam-part 'ran_1: ${{ steps.ran.outputs.ran_1 }}'
-  has redteam-part 'ran_2: ${{ steps.ran.outputs.ran_2 }}'
+  for n in 1 2 3; do
+    has redteam "RAN_$n: "'${{ needs.redteam-part.outputs.ran_'"$n }}"
+    has redteam-part "ran_$n: "'${{ steps.ran.outputs.ran_'"$n }}"
+  done
 }
-has redteam "run: make redteam-both"
-has redteam-part "part: [1, 2]"
+has redteam "run: make redteam-joined"
+has redteam-part "part: [1, 2, 3]"
 has redteam-part "fail-fast: false"
 [ "$(job redteam-part | grep -c '^ *\(- \)\{0,1\}if:')" -eq 1 ] || bad "ci.yml: a part has another if, or a step of it has one"
 [ "$(job redteam | grep -c '^ *\(- \)\{0,1\}if:')" -eq 1 ] || bad "ci.yml: the last job has another if"
@@ -204,9 +214,10 @@ filter='test(/(^|::)rt_/)'
 makes nextest-rest "bash scripts/test-parts.sh split $lists/whole $lists/rest $lists/run"
 makes nextest-rest "nextest run --workspace --no-fail-fast --no-tests=fail -E 'not $filter'"
 makes redteam-part "bash scripts/redteam-guard.sh "
-makes redteam-part "--no-tests=fail -E '$filter' --partition slice:1/2"
+makes redteam-part "--message-format oneline -E '$filter' --partition slice:1/3 >$lists/part"
+makes redteam-part "--no-tests=fail -E '$filter' --partition slice:1/3"
 makes redteam-part "bash scripts/test-parts.sh ran $lists/part target/nextest/redteam-part/junit.xml"
-makes redteam-both "bash scripts/test-parts.sh both "
+makes redteam-joined "bash scripts/test-parts.sh joined "
 
 [ "$fail" -eq 0 ] && echo "test_parts_test: ok"
 exit "$fail"

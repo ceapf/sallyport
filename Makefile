@@ -2,7 +2,7 @@
 CARGO ?= cargo --locked
 MUSL  := x86_64-unknown-linux-musl
 
-.PHONY: lint fmt clippy fuzz-check deny forbid-unsafe test test-scripts test-harness nextest nextest-rest coverage mutants mutants-wide-core mutants-wide-sallyd mutants-wide-shim mutants-wide-cli mutants-wide-keys mutants-paths zizmor shim shim-check images images-install fuzz fuzz-part fuzz-both redteam redteam-lists redteam-part redteam-both engine-rows engine-rows-lint loaded-repeat redteam-gpu e2e-gpu doctor
+.PHONY: lint fmt clippy fuzz-check deny forbid-unsafe test test-scripts test-harness nextest nextest-rest coverage mutants mutants-wide-core mutants-wide-sallyd mutants-wide-shim mutants-wide-cli mutants-wide-keys mutants-paths zizmor shim shim-check images images-install fuzz fuzz-part fuzz-joined redteam redteam-lists redteam-part redteam-joinedengine-rows engine-rows-lint loaded-repeat redteam-gpu e2e-gpu doctor
 
 lint: fmt clippy engine-rows-lint fuzz-check forbid-unsafe deny mutants-paths
 
@@ -316,9 +316,9 @@ zizmor:
 	zizmor --min-severity low .github/workflows
 
 # Fuzz smoke: 60 s per target (needs nightly + cargo-fuzz; CI pins both). The targets are those of
-# fuzz/Cargo.toml, every second one in each of two parts (scripts/fuzz-parts.sh). CI runs the parts
-# in two jobs, each with `fuzz-part`; `fuzz-both`, its last job, takes what they ran (RESULT, RAN_1
-# and RAN_2 in its environment) and fails unless both succeeded and every target ran once.
+# fuzz/Cargo.toml, every third one in each of three parts (scripts/fuzz-parts.sh). CI runs the parts
+# in three jobs, each with `fuzz-part`; `fuzz-joined`, its last job, takes what they ran (RESULT and
+# RAN_1 to RAN_3 in its environment) and fails unless all succeeded and every target ran once.
 FUZZ_SECS ?= 60
 CARGO_FUZZ_TOOLCHAIN ?= +nightly
 FUZZ_RAN := target/fuzz-ran
@@ -327,13 +327,14 @@ fuzz:
 	@mkdir -p target
 	$(FUZZ_PART) 1 $(FUZZ_RAN)
 	$(FUZZ_PART) 2 $(FUZZ_RAN)
+	$(FUZZ_PART) 3 $(FUZZ_RAN)
 
 fuzz-part:
 	@mkdir -p target
 	$(FUZZ_PART) $(PART) $(FUZZ_RAN)
 
-fuzz-both:
-	@bash scripts/fuzz-parts.sh both
+fuzz-joined:
+	@bash scripts/fuzz-parts.sh joined
 
 # Static shim for the workspace and harness images (images/build.sh copies it into each build
 # context).
@@ -415,21 +416,21 @@ redteam: redteam-lists
 	  $(TEST_RUN) $(CARGO) nextest run --workspace --no-tests=fail --run-ignored only -E '$(REDTEAM_WSL_FILTER)'; \
 	else echo "redteam: not WSL: $(REDTEAM_WSL_TEST) skipped (ignored), not passed"; fi
 
-# CI's red team in two parts, PART=1 and PART=2, by nextest's own partition: the tests are dealt out
-# in turn over all test files. Each part must run its own list, and says in `ran` what it ran;
-# `redteam-both`, CI's last job, takes the two (RESULT, RAN_1 and RAN_2 in its environment) and
-# fails unless both parts succeeded and ran REDTEAM_COUNT tests together (scripts/test-parts.sh).
+# CI's red team in three parts, PART=1 to PART=3, by nextest's own partition: the tests are dealt
+# out in turn over all test files. Each part must run its own list, and says in `ran` what it ran;
+# `redteam-joined`, CI's last job, takes the three (RESULT and RAN_1 to RAN_3 in its environment) and
+# fails unless all parts succeeded and ran REDTEAM_COUNT tests together (scripts/test-parts.sh).
 REDTEAM_REPORT := target/nextest/redteam-part/junit.xml
 redteam-part: redteam-lists
-	@case '$(PART)' in 1|2) ;; *) echo "redteam-part: PART must be 1 or 2"; exit 1 ;; esac
-	$(LIST) -E '$(REDTEAM_FILTER)' --partition slice:$(PART)/2 >$(REDTEAM_LISTS)/part
+	@case '$(PART)' in 1|2|3) ;; *) echo "redteam-part: PART must be 1, 2 or 3"; exit 1 ;; esac
+	$(LIST) -E '$(REDTEAM_FILTER)' --partition slice:$(PART)/3 >$(REDTEAM_LISTS)/part
 	rm -f $(REDTEAM_REPORT) $(REDTEAM_LISTS)/ran
-	$(TEST_RUN) $(CARGO) nextest run --profile redteam-part --workspace --no-fail-fast --no-tests=fail -E '$(REDTEAM_FILTER)' --partition slice:$(PART)/2
+	$(TEST_RUN) $(CARGO) nextest run --profile redteam-part --workspace --no-fail-fast --no-tests=fail -E '$(REDTEAM_FILTER)' --partition slice:$(PART)/3
 	bash scripts/test-parts.sh ran $(REDTEAM_LISTS)/part $(REDTEAM_REPORT) >$(REDTEAM_LISTS)/ran
 	@echo "redteam-part: $(REDTEAM_WSL_TEST) skipped (ignored), not passed: only make redteam runs it, on WSL"
 
-redteam-both:
-	@bash scripts/test-parts.sh both $(REDTEAM_COUNT)
+redteam-joined:
+	@bash scripts/test-parts.sh joined $(REDTEAM_COUNT)
 
 # What the stand-in engine stands for, asked of the bundled inference image and a real model:
 # MODEL is its SHA-256 in the user's library, as `sally models list` shows it. By hand only, one

@@ -106,23 +106,25 @@ jobs:
         run: make nextest-rest shim-check
       - if: github.event_name != 'pull_request'
         run: make nextest shim-check
-  # The red-team rows implemented so far, in two parts by nextest's own partition; `redteam` below
-  # joins them. All the red team's tests in one run took 20 to 25 minutes. The limit leaves room for a
-  # slow package mirror: the prerequisites step alone once took 25.
+  # The red-team rows implemented so far, in three parts by nextest's own partition; `redteam` below
+  # joins them. All the red team's tests in one run took 20 to 25 minutes, and what comes before them
+  # takes each part about 5. The limit leaves room for a slow package mirror: the prerequisites step
+  # alone once took 25.
   redteam-part:
     if: ${{ !cancelled() && (github.event_name != 'push' || needs.merged.outputs.same != 'yes') }}
     needs: merged
     strategy:
-      # A part goes on when the other has failed, so one run names every test that fails.
+      # A part goes on when another has failed, so one run names every test that fails.
       fail-fast: false
       matrix:
-        part: [1, 2]
+        part: [1, 2, 3]
     runs-on: ubuntu-24.04
     timeout-minutes: 45
-    # Each part fills its own: the other's is empty there.
+    # Each part fills its own: the others' are empty there.
     outputs:
       ran_1: ${{ steps.ran.outputs.ran_1 }}
       ran_2: ${{ steps.ran.outputs.ran_2 }}
+      ran_3: ${{ steps.ran.outputs.ran_3 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -169,7 +171,7 @@ jobs:
             echo END
           } >>"$GITHUB_OUTPUT"
   # The required check. On a pull request it always runs: a skipped required check would count as
-  # passed. It is green only if both parts ended with success and together ran each red-team test
+  # passed. It is green only if all parts ended with success and together ran each red-team test
   # once, REDTEAM_COUNT in all (scripts/test-parts.sh). A part that failed, was cancelled or was
   # skipped makes it red.
   redteam:
@@ -181,12 +183,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: both parts succeeded and ran every red-team test
+      - name: all parts succeeded and ran every red-team test
         env:
           RESULT: ${{ needs.redteam-part.result }}
           RAN_1: ${{ needs.redteam-part.outputs.ran_1 }}
           RAN_2: ${{ needs.redteam-part.outputs.ran_2 }}
-        run: make redteam-both
+          RAN_3: ${{ needs.redteam-part.outputs.ran_3 }}
+        run: make redteam-joined
   coverage:
     if: ${{ !cancelled() && (github.event_name != 'push' || needs.merged.outputs.same != 'yes') }}
     needs: merged
@@ -230,24 +233,25 @@ jobs:
       - run: make deny
   # Fuzz smoke (required for merge): 60 s per target. Every crash becomes a regression test before
   # its fix merges. Nightly is pinned here only; the workspace stays on rust-toolchain.toml stable.
-  # Two parts with every second target each; `fuzz` below joins them. The limit is sized so a part
+  # Three parts with every third target each; `fuzz` below joins them. The limit is sized so a part
   # ends within about two-thirds of it: 60 s per target, plus about 7 min of toolchain install, tool
-  # install and build (13 targets: about 20 min of 30). A part grows a minute with every second
+  # install and build (9 targets: about 16 min of 30). A part grows a minute with every third
   # target, and nothing reads its time against the limit (#408).
   fuzz-part:
     if: ${{ !cancelled() && (github.event_name != 'push' || needs.merged.outputs.same != 'yes') }}
     needs: merged
     strategy:
-      # A part goes on when the other has failed, so one run finds a crash in each.
+      # A part goes on when another has failed, so one run finds a crash in each.
       fail-fast: false
       matrix:
-        part: [1, 2]
+        part: [1, 2, 3]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    # Each part fills its own: the other's is empty there.
+    # Each part fills its own: the others' are empty there.
     outputs:
       ran_1: ${{ steps.ran.outputs.ran_1 }}
       ran_2: ${{ steps.ran.outputs.ran_2 }}
+      ran_3: ${{ steps.ran.outputs.ran_3 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -278,7 +282,7 @@ jobs:
           path: fuzz/artifacts/
           if-no-files-found: ignore
   # The required check. On a pull request it always runs: a skipped required check would count as
-  # passed. It is green only if both parts ended with success and together ran each target of fuzz/
+  # passed. It is green only if all parts ended with success and together ran each target of fuzz/
   # once (scripts/fuzz-parts.sh). A part that failed, was cancelled or was skipped makes it red.
   fuzz:
     if: ${{ always() && (github.event_name != 'push' || needs.merged.outputs.same != 'yes') }}
@@ -289,12 +293,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: both parts succeeded and ran every target
+      - name: all parts succeeded and ran every target
         env:
           RESULT: ${{ needs.fuzz-part.result }}
           RAN_1: ${{ needs.fuzz-part.outputs.ran_1 }}
           RAN_2: ${{ needs.fuzz-part.outputs.ran_2 }}
-        run: make fuzz-both
+          RAN_3: ${{ needs.fuzz-part.outputs.ran_3 }}
+        run: make fuzz-joined
   doctor-syntax:
     if: ${{ !cancelled() && (github.event_name != 'push' || needs.merged.outputs.same != 'yes') }}
     needs: merged

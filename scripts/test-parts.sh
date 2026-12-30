@@ -5,9 +5,9 @@
 #                                    and they hold no other (`make nextest-rest`)
 #   ran <list> <report>              nextest's JUnit report has each test of <list> once and no
 #                                    other; prints them, sorted (`make redteam-part`)
-#   both <count>                     the last job (`make redteam-both`): $RESULT, the parts' result,
-#                                    is `success`, and the tests that $RAN_1 and $RAN_2 name, what
-#                                    `ran` printed in each part, are <count> different ones
+#   joined <count>                   the last job (`make redteam-joined`): $RESULT, the parts' result,
+#                                    is `success`, and the tests that $RAN_1, $RAN_2 and $RAN_3 name,
+#                                    what `ran` printed in each part, are <count> different ones
 #
 # A list is `cargo nextest list --message-format oneline` output, "<binary> <test>" per line. What a
 # test did is nextest's own exit status, not looked at here: a report also has the tests that failed.
@@ -18,7 +18,7 @@ set -euo pipefail
 
 usage() {
   echo "usage: test-parts.sh split <whole> <rest> <red team> | ran <list> <report> |" \
-    "RESULT=.. RAN_1=.. RAN_2=.. test-parts.sh both <count>" >&2
+    "RESULT=.. RAN_1=.. RAN_2=.. RAN_3=.. test-parts.sh joined <count>" >&2
   echo "  <count> is a positive integer without a leading zero" >&2
   exit 2
 }
@@ -100,8 +100,8 @@ ran() {
   printf '%s\n' "$got"
 }
 
-both() {
-  local want="$1" one two twice n
+joined() {
+  local want="$1" one two three twice n
   # The parts' result first: without a success the lists may be empty or old.
   [ "${RESULT?}" = success ] || {
     echo "test-parts: a part ended with '$RESULT', not success" >&2
@@ -109,23 +109,25 @@ both() {
   }
   one="$(printf '%s' "${RAN_1?}" | tests "part 1")" || exit 1
   two="$(printf '%s' "${RAN_2?}" | tests "part 2")" || exit 1
+  three="$(printf '%s' "${RAN_3?}" | tests "part 3")" || exit 1
   some "part 1" "$one"
   some "part 2" "$two"
-  twice="$(sort <<<"$one"$'\n'"$two" | uniq -d)"
+  some "part 3" "$three"
+  twice="$(sort <<<"$one"$'\n'"$two"$'\n'"$three" | uniq -d)"
   each "ran more than once" "$twice"
-  n=$(($(count "$one") + $(count "$two")))
+  n=$(($(count "$one") + $(count "$two") + $(count "$three")))
   [ "$n" -eq "$want" ] ||
-    bad "the two parts ran $n tests together, REDTEAM_COUNT in the Makefile is $want"
+    bad "the three parts ran $n tests together, REDTEAM_COUNT in the Makefile is $want"
   done_or_fail
-  echo "test-parts: the two parts ran $n tests together (REDTEAM_COUNT $want)"
+  echo "test-parts: the three parts ran $n tests together (REDTEAM_COUNT $want)"
 }
 
 case "${1:-}:$#" in
   split:4) split "$2" "$3" "$4" ;;
   ran:3) ran "$2" "$3" ;;
-  both:2)
+  joined:2)
     [[ "$2" =~ ^[1-9][0-9]*$ ]] || usage
-    both "$2"
+    joined "$2"
     ;;
   *) usage ;;
 esac
