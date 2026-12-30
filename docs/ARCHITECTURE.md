@@ -204,7 +204,7 @@ before such a lock is installed. The image has its engine from the same source a
 compiled with NVIDIA's CUDA 12.9. A program that is to load the driver cannot be static, so the
 image holds the loader and five C libraries beside the engine (`images/inference-gpu/files`); what
 the engine needs of CUDA is linked into it. It declares two variables, `PATH` and
-`LD_LIBRARY_PATH=/usr/lib/wsl/lib`, and carries a third label, `sallyport.engine-kind=card`, which
+`LD_LIBRARY_PATH=/usr/lib/wsl/lib`, and carries the label `sallyport.engine-kind=card` too, which
 the processor's image must not have. Its network inputs stand in a file of their own,
 `images/pins-gpu`, so nothing of it changes what the other images are built from.
 
@@ -398,7 +398,12 @@ all three. The list was measured and is a constant. `find_card` finds and checks
   after `podman create`, and `check_in_container` the device and every file in the container's own
   root, after `podman init`. Each must be the object that was checked (the device by its number
   too), and each file is hashed again. Another device is `gpu-unsupported`; another file, or other
-  content in the same one, is `gpu-driver`. A change during the session is not seen.
+  content in the same one, is `gpu-driver`. When the container has ended meanwhile, or its root
+  cannot be opened, it is `mount-mismatch` instead. A change during the session is not seen.
+- The card's engine image may hold nothing at eight paths, where the engine, the loader or the
+  driver's libraries would read it: the processor's two config files (below),
+  `/etc/ld.so.preload`, `/etc/ld.so.cache`, `/.nv`, `/etc/nvidia`, `/usr/share/nvidia` and
+  `/usr/lib/wsl` (reason `engine-config`, §3.5 step 6).
 - The config verifier (§3.5) knows the device as one mount of its own kind, for the card's engine
   alone and exactly once: `/dev/dxg` bound from `/dev/dxg`, with the options that podman was seen to
   write for a `--device` (`slave`, `nosuid`, `noexec`, `rw`, `rbind`) and no other. It has no
@@ -628,12 +633,12 @@ has removed it, below).
    session-stopped`), a failed launch drops it. Then **audit** `sandbox.launch` (SI-4: before
    anything is visible).
 6. The **mount-link probe** (RT-FS-02, `sandbox/mount_probe.rs`): a probe container of the same
-   image from the checked argv minus every `-v` bind and overlay and a harness's task
+   image from the checked argv minus every `-v` bind, overlay and `--device` and a harness's task
    (its name recorded first), `create` and `init`, its pid and image id read, every mount
    destination of the launch walked inside its root filesystem with no link allowed, then
    removed and confirmed gone whatever the walk found. A link at or above a destination, or any
    failure, refuses the launch. For the inference role the walk also refuses an image that holds
-   one of the engine's config files (§3.3), or a link in the way of one: `sandbox.refuse`, reason
+   one of the engine's barred paths (§3.3), or a link in the way of one: `sandbox.refuse`, reason
    `engine-config`. The walk sees the image's tree only: a destination nested in a
    host folder (a `.git` shield in an `rw` mount) stays with the launch scan, the host re-check
    and step 7's pin check. Then `podman create`, its image id compared with the probe's; then
@@ -695,9 +700,9 @@ refusal audits the real role.
   stop before the others' (§5.4). The one caller is the start of a session that was asked for with
   a harness, once its engine is ready and its sockets are bound (§5.4, step 8).
 - **CPU inference**: `gpu-unsupported` first (#116), then `engine-mismatch` (§3.1): for the
-  commit in `images.lock` before any podman command of this launch, for the image's own label
-  once the image is found and before `create`, after its contract label (`image-mismatch`; both
-  from one read of the image's config) (the session's workspace runs by then, and is
+  commit in `images.lock` before any podman command of this launch, for the image's own labels,
+  first the commit's and then the kind's, once the image is found and before `create`, after its
+  contract label (`image-mismatch`; all three from one read of the image's config) (the session's workspace runs by then, and is
   stopped with the session). An instance belongs to a live session and has its id: the request
   carries the session's directories, and the id is theirs. Its container is `sp-infer-<id>`,
   its probe `sp-probe-infer-<id>`, and its entries are audited with the session. The session's

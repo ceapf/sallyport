@@ -63,9 +63,10 @@ fn driver_at(root: &Path, owners: &[u32]) -> Result<(String, [DriverFile; 5]), C
     driver(&lib, &drivers, owners)
 }
 
-fn fifo(at: &Path) {
+/// A socket's entry: it can be looked at, and to open it is `ENXIO`.
+fn socket(at: &Path) {
     let mode = Mode::from_raw_mode(0o444);
-    rustix::fs::mknodat(rustix::fs::CWD, at, FileType::Fifo, mode, 0).unwrap();
+    rustix::fs::mknodat(rustix::fs::CWD, at, FileType::Socket, mode, 0).unwrap();
 }
 
 /// The text of a `gpu-driver` refusal, without the fixed words before it.
@@ -251,7 +252,6 @@ fn a_whole_host_gives_its_five_files_in_order() {
             .iter()
             .map(|f| (drivers.join("drv.1").join(f), *f)),
     );
-    assert_eq!(files.len(), 5);
     for (file, (path, text)) in files.iter().zip(want) {
         let st = std::fs::metadata(&path).unwrap();
         assert_eq!(
@@ -383,7 +383,7 @@ fn a_link_among_the_files_counts_and_is_refused() {
     symlink("libcuda.so.1.1", &bins).unwrap();
     let said = driver_said(driver_at(&root, &us()));
     assert!(
-        said.contains("/drv.1/nvcubins.bin: Too many levels of symbolic links"),
+        said.ends_with("/drv.1/nvcubins.bin: not a regular file"),
         "{said}"
     );
     folder(&drivers, "drv.2", &DRIVER_FILES);
@@ -524,15 +524,8 @@ fn a_file_is_regular_readable_and_nobody_else_s_to_write() {
     }
     std::fs::create_dir(root.join("d")).unwrap();
     assert!(said("d").ends_with("/d: not a regular file"));
-    let fifo = root.join("p");
-    rustix::fs::mknodat(
-        rustix::fs::CWD,
-        &fifo,
-        FileType::Fifo,
-        Mode::from_raw_mode(0o600),
-        0,
-    )
-    .unwrap();
+    // It is looked at and not opened: the open would fail with another text.
+    socket(&root.join("p"));
     assert!(said("p").ends_with("/p: not a regular file"));
 }
 
@@ -786,8 +779,8 @@ fn a_driver_file_that_changed_after_its_check_is_refused() {
         std::fs::create_dir(path).unwrap();
         assert_eq!(said(), other);
         std::fs::remove_dir(path).unwrap();
-        // It is not opened to be read: that would wait for a writer.
-        fifo(path);
+        // It is looked at and not opened: the open would fail with another text.
+        socket(path);
         assert_eq!(said(), other);
         std::fs::remove_file(path).unwrap();
         std::fs::rename(&aside, path).unwrap();
@@ -826,4 +819,32 @@ fn the_files_are_looked_for_in_the_containers_root_alone() {
     let said = e.to_string();
     let want = "the root of the engine's container cannot be opened: No such file";
     assert!(said.starts_with(want), "{said}");
+}
+
+/// A container that ends while it is compared loses its mounts, so its files are not those that
+/// were checked: the refusal then names the container and not the driver. Controls: with the
+/// container still there the refusal is the comparison's own, and a comparison that passed stands.
+#[test]
+fn a_container_that_ends_while_it_is_compared_is_no_other_driver() {
+    let (_s, root) = place("again-ended");
+    let init = folder(&root, "init", &[]);
+    let inside = folder(&init, "root", &[]);
+    let driver = || CardError::Driver("x".to_owned());
+    let of =
+        |compared: &dyn Fn() -> Result<(), CardError>| in_container(held(&init), |_| compared());
+
+    assert_eq!(of(&|| Ok(())), Ok(()));
+    assert_eq!(of(&|| Err(driver())), Err(driver()));
+    let ends = || std::fs::remove_dir(&inside).unwrap();
+    let e = of(&|| {
+        ends();
+        Err(driver())
+    });
+    assert_eq!(e.unwrap_err().reason(), "mount-mismatch");
+    std::fs::create_dir(&inside).unwrap();
+    let passed = of(&|| {
+        ends();
+        Ok(())
+    });
+    assert_eq!(passed, Ok(()));
 }

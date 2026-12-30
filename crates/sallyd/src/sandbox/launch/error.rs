@@ -102,10 +102,10 @@ pub enum LaunchError {
     /// only.
     #[error("image link at a mount destination: {0}")]
     MountLink(Refused),
-    /// The engine's image holds a config file the engine would read (RT-SUP-03), or the way to
-    /// one is a link or cannot be walked, so none can be ruled out: found in the same probe.
-    /// Names the guest path only.
-    #[error("the engine's image may hold no config file: {0}")]
+    /// The engine's image holds something at a path where the engine or its libraries would read
+    /// it, a config file say (RT-SUP-03), or the way there is a link or cannot be walked, so
+    /// nothing can be ruled out: found in the same probe. Names the guest path only.
+    #[error("the engine's image may hold nothing at this path: {0}")]
     EngineConfig(Refused),
     /// The mount-link probe could not be created, inited, read, walked or removed, or ran
     /// another image than the container: the launch never goes on without it.
@@ -578,7 +578,7 @@ mod tests {
         assert_eq!(config.reason(), "engine-config");
         assert_eq!(
             config.to_string(),
-            "the engine's image may hold no config file: /etc/x.ini: the image holds it"
+            "the engine's image may hold nothing at this path: /etc/x.ini: the image holds it"
         );
         let probe = LaunchError::Probe {
             step: "init",

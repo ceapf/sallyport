@@ -37,7 +37,7 @@
 //! |---|---|
 //! | the device: another one, or refused as above | `gpu-unsupported` |
 //! | one of the five files: another one, other content, or refused as above | `gpu-driver` |
-//! | the container's root cannot be opened | `mount-mismatch` |
+//! | the container's root cannot be opened, before the comparison or once it has refused | `mount-mismatch` |
 //!
 //! A file that is written with the same length while it is read is not noticed: its hash is of what
 //! was read, and a later comparison finds the difference. Nor is what is mounted or put over a path
@@ -264,18 +264,18 @@ impl Card {
     /// # Errors
     /// [`CardError::Unsupported`] for the device, [`CardError::Driver`] for the first file that is
     /// another one, has other content, or cannot be read; [`CardError::Container`] if the
-    /// container's root cannot be opened.
+    /// container's root cannot be opened, or no longer when one of these is found.
     pub fn check_in_container(&self, proc_dir: impl AsFd) -> Result<(), CardError> {
         self.check_at(proc_dir, Path::new(DEVICE))
     }
 
     /// [`check_in_container`](Self::check_in_container) with the device at `device`.
     fn check_at(&self, proc_dir: impl AsFd, device: &Path) -> Result<(), CardError> {
-        let root = sally_core::fd::openat(proc_dir, "root", FOLDER, Mode::empty())
-            .map_err(|e| CardError::Container(e.to_string()))?;
-        let at = inside(device);
-        self.same_device(pin(in_root(&root, device, ENTRY), &at)?, &at)?;
-        self.files_in(&root)
+        in_container(proc_dir, |root| {
+            let at = inside(device);
+            self.same_device(pin(in_root(root, device, ENTRY), &at)?, &at)?;
+            self.files_in(root)
+        })
     }
 
     /// The five files at their paths in `root`.
@@ -308,6 +308,20 @@ impl DriverFile {
             Err(refused("other content than when it was checked"))
         }
     }
+}
+
+/// Runs `compare` on the root of the container whose init's `/proc/<pid>` is `proc_dir`. When it
+/// refuses, the root is opened once more: a container that has ended meanwhile has lost its
+/// mounts, so what was found there says nothing about the driver, and the refusal names that.
+fn in_container(
+    proc_dir: impl AsFd,
+    compare: impl FnOnce(&OwnedFd) -> Result<(), CardError>,
+) -> Result<(), CardError> {
+    let root = || {
+        sally_core::fd::openat(&proc_dir, "root", FOLDER, Mode::empty())
+            .map_err(|e| CardError::Container(e.to_string()))
+    };
+    compare(&root()?).map_err(|e| root().err().unwrap_or(e))
 }
 
 /// How a refusal names `path` in the container.
@@ -584,10 +598,16 @@ fn listed<T>(items: &[T], text: impl Fn(&T) -> String) -> String {
 fn take(folder: &Step, name: &str, owners: &[u32]) -> Result<DriverFile, CardError> {
     let path = folder.path.join(name);
     let refused = |why: &str| CardError::Driver(format!("{}: {why}", path.display()));
-    // Read-only (0), and NONBLOCK: what is there is judged below, and the open must not wait for it.
-    let fd = beneath(&folder.fd, name, OFlags::NONBLOCK).map_err(|e| refused(&e.to_string()))?;
-    let st = rustix::fs::fstat(&fd).map_err(|e| refused(&e.to_string()))?;
-    let size = file_size(&st).map_err(|e| refused(&e))?;
+    let open = |flags| {
+        let fd = beneath(&folder.fd, name, flags).map_err(|e| refused(&e.to_string()))?;
+        let st = rustix::fs::fstat(&fd).map_err(|e| refused(&e.to_string()))?;
+        let size = file_size(&st).map_err(|e| refused(&e))?;
+        Ok((fd, st, size))
+    };
+    // Looked at first: to open another thing, a device say, could do something by itself. Then
+    // read-only (0) and NONBLOCK, and judged again: what is opened now could be another thing.
+    open(ENTRY)?;
+    let (fd, st, size) = open(OFlags::NONBLOCK)?;
     owned(&st, owners).map_err(refused)?;
     let digest = hash(std::fs::File::from(fd), size).map_err(|e| refused(&e))?;
     Ok(DriverFile {

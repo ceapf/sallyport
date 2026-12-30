@@ -9,9 +9,8 @@ use sally_core::manifest::Cpus;
 use super::argv::{INFER_SOCKET, MODEL_GUEST};
 use super::types::Role;
 
-/// What an engine computes on. Whatever differs between the two in an inference container is
-/// matched on this one type, with no default arm: a third kind does not compile before each of
-/// those places has an answer for it.
+/// What an engine computes on. What differs between the two in an inference container goes by this
+/// one type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EngineKind {
     /// The processor.
