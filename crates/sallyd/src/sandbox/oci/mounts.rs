@@ -13,6 +13,7 @@ use super::process::INIT_GUEST;
 use super::{Mismatch, ensure};
 use crate::sandbox::argv::{SOCKETS_GUEST, SOCKETS_TMPFS_BYTES};
 use crate::sandbox::card::DEVICE;
+use crate::sandbox::engine::EngineKind;
 use crate::sandbox::types::Role;
 
 /// What a source must be.
@@ -192,10 +193,11 @@ fn mount_want(m: &Wanted) -> Want {
 /// argv checker refuses a `--device` it does not know before anything is created.
 fn device_is_the_cards(i: &Intent) -> Result<(), Mismatch> {
     let devices = i.mounts.iter().filter(|m| **m == Wanted::Device).count();
-    let (allowed, why) = if i.gpu && i.role == Role::Inference {
-        (1, "the card's engine has the device exactly once")
-    } else {
-        (0, "the device outside the card's engine")
+    let (allowed, why) = match (i.role, i.kind) {
+        (Role::Inference, EngineKind::Card) => (1, "the card's engine has the device exactly once"),
+        (Role::Inference, EngineKind::Processor) | (Role::Workspace | Role::Harness, _) => {
+            (0, "the device outside the card's engine")
+        }
     };
     ensure(devices == allowed, &format!("mounts[{DEVICE}]"), why)
 }

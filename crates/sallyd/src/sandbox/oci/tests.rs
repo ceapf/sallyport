@@ -11,6 +11,7 @@ use super::config::MAX_CONFIG;
 use super::facts::{ContainerPaths, Facts, ImageConfig};
 use super::intent::{Intent, Wanted};
 use super::{Mismatch, seccomp, verify};
+use crate::sandbox::engine::EngineKind;
 use crate::sandbox::profile;
 use crate::sandbox::storage::StorageRoots;
 use crate::sandbox::task::Task;
@@ -1241,7 +1242,7 @@ fn the_cgroup_path_seccomp_and_masked_paths_are_checked() {
 #[test]
 fn gpu_inference_is_refused_until_m3() {
     let mut i = intent();
-    i.gpu = true;
+    i.kind = EngineKind::Card;
     let f = facts();
     let e = check(&good(&i, &f), &i, &f).unwrap_err();
     assert_eq!(e.field, "linux.devices");

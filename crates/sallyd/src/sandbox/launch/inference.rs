@@ -26,7 +26,7 @@ use std::sync::Arc;
 
 use sally_core::manifest::{AuditLevel, ByteSize, Cpus, Duration};
 
-use super::error::{cpu_only, known_engine, labelled_engine};
+use super::error::{cpu_only, known_engine, labelled_engine, labelled_kind};
 use super::parts::{HostPin, Subject, role_containers};
 use super::start::{Extra, Prepared, Recheck, Request, RoleRunning};
 use super::{LaunchError, Launcher, Progress, blocking};
@@ -35,6 +35,7 @@ use crate::egress::pair::ProxyHalf;
 use crate::sandbox::argv::{MODEL_GUEST, inference_build};
 use crate::sandbox::connect::ConnectError;
 use crate::sandbox::dirs::check_instance_dirs;
+use crate::sandbox::engine::EngineKind;
 use crate::sandbox::images::Chosen;
 use crate::sandbox::infer_socket::{InstanceSocket, Refusals, dial};
 use crate::sandbox::infer_thread::{Asks, Way};
@@ -57,8 +58,8 @@ pub struct InferenceRequest {
     pub model: VerifiedModel,
     /// The inference image, with the engine commit its lock names.
     pub image: EngineImage,
-    /// GPU passthrough: refused `gpu-unsupported` until M3 (TODO(#116)).
-    pub gpu: bool,
+    /// What the engine computes on: the card is refused `gpu-unsupported` until M3 (TODO(#116)).
+    pub kind: EngineKind,
     /// Layers on the GPU: the argv builder refuses any but 0.
     pub gpu_layers: u32,
     /// `-c`, at least 1.
@@ -85,7 +86,8 @@ impl Launcher {
     /// [`LaunchError::EngineMismatch`] for the lock's commit, then `no-session` for a session that
     /// is not live and `model-busy` while the model slot is held. After the claim, `infer.load`
     /// and the image's lookup come the image's own labels: [`LaunchError::ImageMismatch`] for the
-    /// contract, then [`LaunchError::EngineMismatch`]; otherwise as for the harness.
+    /// contract, then [`LaunchError::EngineMismatch`], then [`LaunchError::EngineKind`]; otherwise
+    /// as for the harness.
     pub async fn launch_inference(
         self: &Arc<Self>,
         req: InferenceRequest,
@@ -105,7 +107,7 @@ impl Launcher {
         &self,
         req: &InferenceRequest,
     ) -> Result<Chosen, LaunchError> {
-        cpu_only(req.gpu)?;
+        cpu_only(req.kind)?;
         known_engine(req.image.commit())?;
         let paths = req.paths.clone();
         blocking(move || check_instance_dirs(&paths).map_err(LaunchError::NoSession)).await?;
@@ -114,8 +116,8 @@ impl Launcher {
     }
 
     /// `infer.load` for the model first (SI-4: before anything of the launch is made); then the
-    /// image found and its own labels checked, the contract's and then the engine's, the model's
-    /// bind taken from its hand-off, the argv built. The model's lease
+    /// image found and its own labels checked, the contract's, the engine's and its kind's, the
+    /// model's bind taken from its hand-off, the argv built. The model's lease
     /// goes with the launch, so the library refuses to remove the model until the container is
     /// gone.
     pub(super) async fn prepare_inference(
@@ -137,6 +139,7 @@ impl Launcher {
         .await?;
         let present = self.image_present(image).await?;
         labelled_engine(present.config())?;
+        labelled_kind(present.config(), req.kind)?;
         let bind = req.model.bind();
         let model_pin = HostPin::model(&bind, MODEL_GUEST);
         let spec = InferenceSpec {

@@ -9,6 +9,30 @@ use sally_core::manifest::Cpus;
 use super::argv::{INFER_SOCKET, MODEL_GUEST};
 use super::types::Role;
 
+/// What an engine computes on. Whatever differs between the two in an inference container is
+/// matched on this one type, with no default arm: a third kind does not compile before each of
+/// those places has an answer for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EngineKind {
+    /// The processor.
+    Processor,
+    /// The graphics card. No launch takes it yet (TODO(#116)).
+    Card,
+}
+
+/// The label that tells the card's engine image from the processor's.
+pub(super) const KIND_LABEL: &str = "sallyport.engine-kind";
+
+impl EngineKind {
+    /// The value of [`KIND_LABEL`] on this kind's image; `None`: the image has no such label.
+    pub(super) const fn label(self) -> Option<&'static str> {
+        match self {
+            Self::Processor => None,
+            Self::Card => Some("card"),
+        }
+    }
+}
+
 /// The engine's threads and processes. It makes `-t` + `--threads-http` + 3 of them, so
 /// [`THREADS_MAX`] and [`HTTP_THREADS`] stay below it (the relation test).
 pub(super) const INFERENCE_PIDS: u32 = 64;
@@ -31,11 +55,31 @@ pub(super) const IMAGE_ENV: [(&str, &str); 1] = [(
 /// verifier (`oci/process.rs`) then takes no other `HOME` from podman.
 const CONFIG_FILES: [&str; 2] = ["/etc/llama.cpp/config.ini", "/.config/llama.cpp/config.ini"];
 
-/// The guest paths at which an image of `role` may hold nothing (RT-SUP-03). The root filesystem
-/// is read-only, so what the probe finds absent stays absent.
-pub(super) const fn barred_files(role: Role) -> &'static [&'static str] {
+/// The same for the card's engine, which loads shared libraries: the processor's two
+/// ([`CONFIG_FILES`]); the two files by which the loader could be given another library; and where
+/// the driver's libraries were seen to look for settings and for a library of their own
+/// (PROBE_NOTES). `/usr/lib/wsl` is barred whole: `LD_LIBRARY_PATH` names a folder below it, so a
+/// library that an image put there would go before the image's own.
+const CARD_FILES: [&str; 8] = [
+    "/etc/llama.cpp/config.ini",
+    "/.config/llama.cpp/config.ini",
+    "/etc/ld.so.preload",
+    "/etc/ld.so.cache",
+    "/.nv",
+    "/etc/nvidia",
+    "/usr/share/nvidia",
+    "/usr/lib/wsl",
+];
+
+/// The guest paths at which an image of `role` may hold nothing (RT-SUP-03); `kind` is the engine's
+/// and says nothing in another role. The root filesystem is read-only, so what the probe finds
+/// absent stays absent.
+pub(super) const fn barred_files(role: Role, kind: EngineKind) -> &'static [&'static str] {
     match role {
-        Role::Inference => &CONFIG_FILES,
+        Role::Inference => match kind {
+            EngineKind::Processor => &CONFIG_FILES,
+            EngineKind::Card => &CARD_FILES,
+        },
         Role::Workspace | Role::Harness => &[],
     }
 }
@@ -146,12 +190,45 @@ mod tests {
     #[test]
     fn both_config_files_of_the_engine_are_barred_from_its_image_alone() {
         assert_eq!(
-            barred_files(Role::Inference),
+            barred_files(Role::Inference, EngineKind::Processor),
             ["/etc/llama.cpp/config.ini", "/.config/llama.cpp/config.ini"]
         );
         for role in [Role::Workspace, Role::Harness] {
-            assert!(barred_files(role).is_empty(), "{role:?}");
+            for kind in [EngineKind::Processor, EngineKind::Card] {
+                assert!(barred_files(role, kind).is_empty(), "{role:?} {kind:?}");
+            }
         }
         assert_eq!(IMAGE_ENV.map(|(name, _)| name), ["PATH"]);
+    }
+
+    /// The card's engine loads libraries, so its image is barred from the processor's two paths,
+    /// from the loader's own two files, and from what the driver's libraries were seen to look for.
+    #[test]
+    fn the_cards_image_is_barred_from_what_its_loader_and_the_driver_read() {
+        assert_eq!(
+            barred_files(Role::Inference, EngineKind::Card),
+            [
+                "/etc/llama.cpp/config.ini",
+                "/.config/llama.cpp/config.ini",
+                "/etc/ld.so.preload",
+                "/etc/ld.so.cache",
+                "/.nv",
+                "/etc/nvidia",
+                "/usr/share/nvidia",
+                "/usr/lib/wsl",
+            ]
+        );
+    }
+
+    /// The card's label is what `images/inference-gpu` writes; the processor's image has none.
+    #[test]
+    fn only_the_cards_image_has_a_kind_label() {
+        assert_eq!(EngineKind::Processor.label(), None);
+        assert_eq!(EngineKind::Card.label(), Some("card"));
+        let made = include_str!("../../../../images/inference-gpu/Containerfile");
+        let line = format!("LABEL {KIND_LABEL}=card");
+        assert_eq!(made.lines().filter(|l| *l == line).count(), 1);
+        let plain = include_str!("../../../../images/inference/Containerfile");
+        assert!(!plain.contains(KIND_LABEL));
     }
 }

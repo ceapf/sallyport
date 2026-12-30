@@ -5,6 +5,7 @@
 
 use std::path::PathBuf;
 
+use crate::sandbox::engine::EngineKind;
 use crate::sandbox::task::Task;
 use crate::sandbox::types::{Role, UserIds};
 
@@ -71,8 +72,9 @@ pub struct Intent {
     pub image: String,
     /// The command after the image.
     pub command: Vec<String>,
-    /// A GPU: no builder sets it, and the verifier refuses it (#116).
-    pub gpu: bool,
+    /// What the engine of an inference container computes on, the processor in every other role: no
+    /// builder sets the card, and the verifier refuses it (#116).
+    pub kind: EngineKind,
 }
 
 impl Intent {
@@ -95,7 +97,7 @@ impl Intent {
             mounts: Vec::new(),
             image: String::new(),
             command: Vec::new(),
-            gpu: false,
+            kind: EngineKind::Processor,
         }
     }
 }

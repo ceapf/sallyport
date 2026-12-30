@@ -12,9 +12,9 @@ use std::path::PathBuf;
 use proptest::prelude::*;
 use sally_core::manifest::{ByteSize, Cpus, Duration, NetworkMode};
 use sallyd::sandbox::{
-    Allowed, ArgvError, EnginePolicy, Grant, ImageRef, InferenceSpec, Installation, Role,
-    SessionId, Source, check_argv, harness_argv, harness_build, inference_argv, inference_build,
-    workspace_argv, workspace_build,
+    Allowed, ArgvError, EngineKind, EnginePolicy, Grant, ImageRef, InferenceSpec, Installation,
+    Role, SessionId, Source, check_argv, harness_argv, harness_build, inference_argv,
+    inference_build, workspace_argv, workspace_build,
 };
 
 mod common;
@@ -127,7 +127,7 @@ fn the_intent_records_exactly_what_the_argv_asks_for() {
     );
     assert_eq!(i.command, ["/opt/sallyport/sally-shim", "idle"]);
     assert_eq!(i.image, ws_image().as_str());
-    assert!(!i.gpu);
+    assert_eq!(i.kind, EngineKind::Processor);
     assert_eq!(i.timeout, Some(BACKSTOP));
     let access: Vec<(&str, Option<bool>)> = i
         .mounts
@@ -159,8 +159,8 @@ fn the_intent_records_exactly_what_the_argv_asks_for() {
     assert_eq!(h.timeout, Some(BACKSTOP));
     let c = inference_build(&f.common, &inference(&f)).unwrap().intent;
     assert_eq!(
-        (c.hostname, c.memory, c.gpu),
-        (None, Some(ENGINE_MEMORY), false)
+        (c.hostname, c.memory, c.kind),
+        (None, Some(ENGINE_MEMORY), EngineKind::Processor)
     );
     assert_eq!((c.pids, c.cpu_millis), (Some(64), Some(4000)));
     assert_eq!(c.timeout, Some(BACKSTOP));

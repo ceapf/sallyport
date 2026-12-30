@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 
 use sallyd::sandbox::oci::intent::Built;
 use sallyd::sandbox::{
-    ImageRef, InferenceSpec, LaunchError, ScanLimits, SessionDirs, harness_build, inference_build,
-    scan_mounts, workspace_build,
+    EngineKind, ImageRef, InferenceSpec, LaunchError, ScanLimits, SessionDirs, harness_build,
+    inference_build, scan_mounts, workspace_build,
 };
 
 mod common;
@@ -117,11 +117,11 @@ fn rt_sup_04_the_cpu_inference_config_passes_and_a_tampered_one_is_refused() {
         // The same name is created again next.
         assert!(podman(&["rm", "--force", &id]).status.success());
         // A GPU intent is refused before the config is compared (M3, #116).
-        let mut gpu = built.intent;
-        gpu.gpu = true;
+        let mut card = built.intent;
+        card.kind = EngineKind::Card;
         let id = create_and_init(&x, built.argv).await;
         assert_eq!(
-            mismatch_field(x.launcher.verify_config(&id, &gpu).await),
+            mismatch_field(x.launcher.verify_config(&id, &card).await),
             "linux.devices"
         );
         let _ = podman(&["rm", "--force", &id]);

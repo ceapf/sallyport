@@ -907,7 +907,7 @@ impl Launcher {
             msg: format!("unexpected {:?}", out.trim()),
         })?;
         let dests = destinations(&built.intent);
-        let barred = barred_files(built.intent.role);
+        let barred = barred_files(built.intent.role, built.intent.kind);
         let dir = blocking(move || {
             let dir = open_proc(pid).map_err(|msg| LaunchError::Probe { step: "walk", msg })?;
             walk_in(&dir, &dests, barred).map_err(|e| match e {

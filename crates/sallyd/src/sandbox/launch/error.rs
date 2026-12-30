@@ -11,6 +11,7 @@ use crate::daemon::startup::StartError;
 use crate::egress::inject::CredentialsError;
 use crate::egress::net::EgressError;
 use crate::sandbox::dirs::DirError;
+use crate::sandbox::engine::{EngineKind, KIND_LABEL};
 use crate::sandbox::images::ContractFault;
 use crate::sandbox::inside::Mismatch;
 use crate::sandbox::mount_probe::Refused;
@@ -42,6 +43,24 @@ pub enum EngineFault {
     /// The label names another one.
     #[error("the inference image's label {ENGINE_LABEL} is {}", .0.as_str())]
     LabelOther(EngineCommit),
+}
+
+/// An inference image that is not of the kind its launch asks for, by its label [`KIND_LABEL`]. The
+/// image chose the label's text, so it is never shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum KindFault {
+    /// The processor's engine was asked for, and the image has the label.
+    #[error(
+        "the inference image has the label {KIND_LABEL}, which the processor's engine image has \
+         not: run `make images`, then `make images-install`, then restart sallyd"
+    )]
+    NotTheProcessors,
+    /// The card's engine was asked for, and the label is missing or says something else.
+    #[error(
+        "the inference image's label {KIND_LABEL} does not say that it is the graphics card's: run \
+         `make images-gpu`, then `make images-install`, then restart sallyd"
+    )]
+    NotTheCards,
 }
 
 /// Why a launch failed.
@@ -163,6 +182,9 @@ pub enum LaunchError {
          images`, then `make images-install`, then restart sallyd"
     )]
     EngineMismatch(EngineFault),
+    /// The inference image is the engine of another kind than the launch asks for.
+    #[error(transparent)]
+    EngineKind(#[from] KindFault),
     /// A host object a harness or inference launch pinned changed before `podman init`.
     #[error("pinned path: {0}")]
     Pin(#[from] PinError),
@@ -240,6 +262,7 @@ impl LaunchError {
             | Self::GpuUnsupported
             | Self::ImageMismatch { .. }
             | Self::EngineMismatch(_)
+            | Self::EngineKind(_)
             | Self::Pin(_)
             | Self::Command { .. }
             | Self::Audit(_)
@@ -285,7 +308,7 @@ impl LaunchError {
             Self::Instance(InstanceClaimError::StuckThreads(_)) => "stuck-threads",
             Self::GpuUnsupported => "gpu-unsupported",
             Self::ImageMismatch { .. } => "image-mismatch",
-            Self::EngineMismatch(_) => "engine-mismatch",
+            Self::EngineMismatch(_) | Self::EngineKind(_) => "engine-mismatch",
             Self::Pin(_) => "mount-changed",
             Self::Command { .. } => "podman",
             Self::Audit(_) | Self::Unaudited { .. } => "audit",
@@ -333,11 +356,10 @@ pub struct RoleStopError {
 
 /// GPU inference stays refused until M3 (TODO(#116)): the first check of an
 /// inference launch.
-pub(super) fn cpu_only(gpu: bool) -> Result<(), LaunchError> {
-    if gpu {
-        Err(LaunchError::GpuUnsupported)
-    } else {
-        Ok(())
+pub(super) fn cpu_only(kind: EngineKind) -> Result<(), LaunchError> {
+    match kind {
+        EngineKind::Processor => Ok(()),
+        EngineKind::Card => Err(LaunchError::GpuUnsupported),
     }
 }
 
@@ -368,6 +390,19 @@ pub(super) fn labelled_engine(config: &ImageConfig) -> Result<(), LaunchError> {
         Some(Some(c)) => EngineFault::LabelOther(c),
     };
     Err(LaunchError::EngineMismatch(fault))
+}
+
+/// The image is the engine of `kind`, by its own label [`KIND_LABEL`]: the card's says so, and the
+/// processor's has no such label, whatever it would say. `config` as for [`labelled_engine`].
+pub(super) fn labelled_kind(config: &ImageConfig, kind: EngineKind) -> Result<(), KindFault> {
+    let label = config.labels.as_ref().and_then(|l| l.get(KIND_LABEL));
+    if label.map(String::as_str) == kind.label() {
+        return Ok(());
+    }
+    Err(match kind {
+        EngineKind::Processor => KindFault::NotTheProcessors,
+        EngineKind::Card => KindFault::NotTheCards,
+    })
 }
 
 /// `podman inspect` printed `true <pid>` with the pid checked after `init`.
@@ -608,8 +643,11 @@ mod tests {
         });
         assert_eq!(dirs.reason(), "no-session");
         assert_eq!(dirs.detail(), "session directory: /d: gone");
-        assert!(cpu_only(false).is_ok());
-        assert!(matches!(cpu_only(true), Err(LaunchError::GpuUnsupported)));
+        assert!(cpu_only(EngineKind::Processor).is_ok());
+        assert!(matches!(
+            cpu_only(EngineKind::Card),
+            Err(LaunchError::GpuUnsupported)
+        ));
         assert_eq!(LaunchError::GpuUnsupported.reason(), "gpu-unsupported");
         assert_eq!(LaunchError::GpuUnsupported.event(), "sandbox.refuse");
         let pin = LaunchError::from(PinError {
@@ -688,6 +726,56 @@ mod tests {
             let (f, text) = fault(labelled_engine(&ImageConfig::parse(none).unwrap()));
             assert_eq!(f, EngineFault::LabelMissing);
             assert_eq!(text, says("missing"));
+        }
+    }
+
+    /// The card's image says `card` in its label `sallyport.engine-kind`, and the processor's has no
+    /// such label: each is `engine-mismatch` in the other's launch, and so is any other text. The
+    /// refusal says what to run and does not show the label.
+    #[test]
+    fn an_image_of_the_other_kind_of_engine_is_refused() {
+        let config = |labels: serde_json::Value| {
+            ImageConfig::parse(json!({"Labels": labels}).to_string().as_bytes()).unwrap()
+        };
+        let kind = |text: &str| config(json!({"a": "b", "sallyport.engine-kind": text}));
+        let none = [
+            config(serde_json::Value::Null),
+            config(json!({"a": "card"})),
+            ImageConfig::default(),
+        ];
+        assert_eq!(labelled_kind(&kind("card"), EngineKind::Card), Ok(()));
+        for c in &none {
+            assert_eq!(labelled_kind(c, EngineKind::Processor), Ok(()));
+            assert_eq!(
+                labelled_kind(c, EngineKind::Card),
+                Err(KindFault::NotTheCards)
+            );
+        }
+        for text in ["card", "", "processor", "Card", "card\n", "\u{1b}[31m"] {
+            assert_eq!(
+                labelled_kind(&kind(text), EngineKind::Processor),
+                Err(KindFault::NotTheProcessors),
+                "{text:?}"
+            );
+            if text != "card" {
+                assert_eq!(
+                    labelled_kind(&kind(text), EngineKind::Card),
+                    Err(KindFault::NotTheCards),
+                    "{text:?}"
+                );
+            }
+        }
+        let steps = "`, then `make images-install`, then restart sallyd";
+        for (fault, run) in [
+            (KindFault::NotTheProcessors, "make images"),
+            (KindFault::NotTheCards, "make images-gpu"),
+        ] {
+            let e = LaunchError::from(fault);
+            assert_eq!(e.reason(), "engine-mismatch");
+            assert_eq!(e.event(), "sandbox.refuse");
+            let text = e.detail();
+            assert!(text.contains("label sallyport.engine-kind"), "{text}");
+            assert!(text.ends_with(&format!(": run `{run}{steps}")), "{text}");
         }
     }
 

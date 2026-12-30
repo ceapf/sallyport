@@ -27,6 +27,7 @@ use sally_core::text::escape_capped;
 
 use self::facts::Facts;
 use self::intent::Intent;
+use super::engine::EngineKind;
 
 /// Bytes of escaped text kept for each part of a [`Mismatch`].
 const PART_CAP: usize = 160;
@@ -73,7 +74,7 @@ pub(crate) fn ensure(ok: bool, field: &str, why: &str) -> Result<(), Mismatch> {
 /// The first [`Mismatch`].
 pub fn verify(bytes: &[u8], intent: &Intent, facts: &Facts) -> Result<(), Mismatch> {
     ensure(
-        !intent.gpu,
+        intent.kind == EngineKind::Processor,
         "linux.devices",
         "GPU inference is not verified before M3",
     )?;

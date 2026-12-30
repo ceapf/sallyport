@@ -18,7 +18,7 @@ pub(super) fn written() -> Value {
 /// An engine's intent with the device and two of the driver's files.
 fn card() -> (Intent, Facts) {
     let (mut i, f) = inference();
-    i.gpu = true;
+    i.kind = EngineKind::Card;
     i.mounts.push(Wanted::Device);
     for file in [
         "/usr/lib/wsl/lib/libdxcore.so",
@@ -122,7 +122,7 @@ fn a_file_of_the_driver_is_a_plain_read_only_bind() {
 }
 
 /// The card's engine has the device exactly once, and nothing else may be meant to have it: not
-/// another role, whatever its `gpu` says, and not an engine on the processor. It is one of the
+/// another role, whatever its kind says, and not an engine on the processor. It is one of the
 /// paths the mount-link probe walks, and only then.
 #[test]
 fn only_the_cards_engine_is_meant_to_have_the_device_and_has_it_once() {
@@ -134,13 +134,14 @@ fn only_the_cards_engine_is_meant_to_have_the_device_and_has_it_once() {
     let elsewhere = "the device outside the card's engine";
     let (i, f) = card();
     let mut processor = i.clone();
-    processor.gpu = false;
+    processor.kind = EngineKind::Processor;
     assert_eq!(why(&processor, &f), elsewhere);
     for mut other in [intent(), harness()] {
-        for gpu in [false, true] {
-            other.gpu = gpu;
+        for kind in [EngineKind::Processor, EngineKind::Card] {
+            other.kind = kind;
             other.mounts.push(Wanted::Device);
-            assert_eq!(why(&other, &facts()), elsewhere, "{:?} {gpu}", other.role);
+            let role = other.role;
+            assert_eq!(why(&other, &facts()), elsewhere, "{role:?} {kind:?}");
             other.mounts.pop();
         }
     }

@@ -11,7 +11,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use sallyd::daemon::bundled::Bundled;
-use sallyd::sandbox::{HarnessClaimError, ImageRef, InstanceClaimError, LaunchError};
+use sallyd::sandbox::{EngineKind, HarnessClaimError, ImageRef, InstanceClaimError, LaunchError};
 
 mod common;
 use common::container::*;
@@ -651,9 +651,9 @@ fn an_instance_is_refused_for_a_gpu_first_then_outside_a_live_session() {
             );
             assert_eq!(logged(&dir), built, "no podman command ran");
         };
-        let mut gpu = x.inference(x.model(), "i-none");
-        gpu.gpu = true;
-        let e = x.launcher.launch_inference(gpu).await.unwrap_err();
+        let mut card = x.inference(x.model(), "i-none");
+        card.kind = EngineKind::Card;
+        let e = x.launcher.launch_inference(card).await.unwrap_err();
         assert!(matches!(e, LaunchError::GpuUnsupported), "{e:?}");
         refused(&e, "gpu-unsupported");
         let none = x.inference(x.model(), "i-none");
@@ -708,8 +708,9 @@ fn rt_sup_08_an_instance_of_another_engine_commit_is_refused_with_nothing_made()
 }
 
 /// RT-SUP-08: an inference image whose own label names another engine commit than its
-/// `images.lock`, or that has none: its instance is refused `engine-mismatch`, audited, before any
-/// container of it is made. Control, first: the same image with the right label launches.
+/// `images.lock`, or that has none, and one that says it is the graphics card's: its instance is
+/// refused `engine-mismatch`, audited, before any container of it is made. Control, first: the same
+/// image with the right label launches.
 #[test]
 fn rt_sup_08_an_image_whose_label_names_another_engine_is_refused_before_create() {
     let (dir, _cleanup) = scratch("i-label");
@@ -727,16 +728,25 @@ fn rt_sup_08_an_image_whose_label_names_another_engine_is_refused_before_create(
         assert!(made(&seen) && started(&seen), "control: {seen:?}");
         x.launcher.stop_role(i).await.unwrap();
         let other = format!("LABEL sallyport.engine-commit={}\n", "0".repeat(40));
-        for (image, fault) in [
-            (image_with(&other), "0".repeat(40)),
-            (image_without_engine_label(), "missing".to_owned()),
+        let commit = |fault: &str| format!("label sallyport.engine-commit is {fault}, and");
+        for (image, card, want) in [
+            (image_with(&other), false, commit(&"0".repeat(40))),
+            (image_without_engine_label(), false, commit("missing")),
+            (
+                image_with("LABEL sallyport.engine-kind=card\n"),
+                true,
+                "the label sallyport.engine-kind, which the processor's".to_owned(),
+            ),
         ] {
             let mut req = x.inference(x.model(), "i-label");
             req.image = as_engine(image);
             let (e, seen) = calls(&dir, x.launcher.launch_inference(req)).await;
             let e = e.unwrap_err();
-            assert!(matches!(e, LaunchError::EngineMismatch(_)), "{e:?}");
-            let want = format!("label sallyport.engine-commit is {fault}, and");
+            let kind = matches!(e, LaunchError::EngineKind(_));
+            assert!(
+                kind == card && (card || matches!(e, LaunchError::EngineMismatch(_))),
+                "{e:?}"
+            );
             assert!(e.to_string().contains(&want), "{e}");
             let (event, args, _) = last(&x);
             assert_eq!(event, "sandbox.refuse");

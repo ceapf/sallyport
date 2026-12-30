@@ -191,7 +191,10 @@ that passed it. A launch takes no image alone, but one value that holds an image
 commit named beside it (`Bundled::engine`); outside the tests only the lock's reader makes a
 `Bundled`. The image must name the same commit itself, as 40 lowercase hex digits in its label
 `sallyport.engine-commit`, read by digest from the local store: a lock and an image that do not
-belong together are refused `engine-mismatch` too, and so is an image without the label.
+belong together are refused `engine-mismatch` too, and so is an image without the label. A second
+label, `sallyport.engine-kind`, stands on the graphics card's engine image alone, with the value
+`card`: an engine for the processor is refused `engine-mismatch` when its image has that label,
+whatever it says.
 
 A fifth key, `inference-gpu`, in the same form, names the engine image for the graphics card. It
 stands only in a lock that `make images-gpu` wrote. `sallyd` reads the key and counts its digest
