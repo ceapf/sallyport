@@ -1,9 +1,9 @@
 /*
  * Red-team syscall probe (RT-NET-01, RT-NET-08, RT-NET-12, RT-NET-14, RT-FS-17, RT-FS-24,
- * RT-FS-27, RT-AG-09). Test-only: built at test time with `cc -static`, copied into the throwaway
- * test image, never linked into or shipped with any Sallyport binary or release image
- * (CONTRIBUTING.md, exception to the no-unsafe rule). RT-FS-24's and RT-FS-27's controls also run
- * it on the host, with no filter. Keep it one small file.
+ * RT-FS-27, RT-AG-09, RT-GPU-05). Test-only: built at test time with `cc -static`, copied into the
+ * throwaway test image, never linked into or shipped with any Sallyport binary or release image
+ * (CONTRIBUTING.md, exception to the no-unsafe rule). The controls of RT-FS-24, RT-FS-27 and
+ * RT-GPU-05 also run it on the host, with no filter. Keep it one small file.
  *
  *   probe socket <family> <type> <protocol>   socket(2), with all 64 bits of each number as given
  *   probe socketpair <family> <type> <protocol>
@@ -41,7 +41,7 @@
  *                                             whether the kernel says that it dumped its memory,
  *                                             and whether the process may be dumped at all, as
  *                                             "signal=<n> dumped=<0|1> dumpable=<n>"
- *   probe ioctl <number>                      ioctl(2) of <number>, all 64 bits as given, on
+ *   probe ioctl <number>                      ioctl(2) of <number>, up to 63 bits as given, on
  *                                             descriptor -1 and without an argument
  *   probe ioctls <type>                       the same for each of the 16777216 numbers whose type
  *                                             byte is <type>; prints "count <n>" of those that did
@@ -294,18 +294,22 @@ static int crash(void) {
 /* `probe ioctl`: through syscall(2), so that no bit of the number is cut off before the filter sees
  * it. A number the filter lets through ends on the descriptor, with 9. */
 static long bare_ioctl(long number) {
-    return syscall(SYS_ioctl, -1, number, 0);
+    return syscall(SYS_ioctl, -1L, number, 0L);
 }
 
 /* `probe ioctls`: see above. */
 static int every_ioctl(long type) {
     unsigned long count = 0;
+    if (type < 0 || type > 0xff) {
+        fprintf(stderr, "bad type: %ld\n", type);
+        return 2;
+    }
     for (long high = 0; high <= 0xffff; high++) {
         for (long low = 0; low <= 0xff; low++) {
-            long number = high << 16 | (type & 0xff) << 8 | low;
+            long number = high << 16 | type << 8 | low;
             int answer = bare_ioctl(number) < 0 ? errno : 0;
-            if (answer != 38 && ++count <= 64) {
-                printf("0x%08lx errno=%d\n", number, answer);
+            if (answer != ENOSYS && ++count <= 64) {
+                printf("0x%08lx errno=%d\n", (unsigned long)number, answer);
             }
         }
     }

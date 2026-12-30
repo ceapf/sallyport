@@ -1501,7 +1501,9 @@ helper for containers was not used.
 - **The smallest list is five files:** `libdxcore.so` and `libcuda.so.1` from `/usr/lib/wsl/lib`;
   `libcuda.so.1.1`, `nvcubins.bin` and `libnvdxgdmal.so.1` from the driver's folder. Without
   `libnvdxgdmal.so.1` no card is found. `libcuda_loader.so` is never opened: the engine answers
-  without it, and with an empty file in its place.
+  without it, and with an empty file in its place. Each of the five has the same device, inode and
+  size inside a container as outside (2026-12-30, five binds `ro,nosuid,nodev`, with the default
+  user map and with `keep-id`).
 - **One file missing or empty** (each of the five, both ways), or no device: with `--device CUDA0`
   the engine ends before it is ready (status 1 or 127; without `nvcubins.bin` it crashes, 139) and
   answers nothing. Without `--device CUDA0`, the same start with no device or an empty

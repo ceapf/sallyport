@@ -528,7 +528,9 @@ fn rt_gpu_11_the_processors_argv_takes_nothing_of_the_cards() {
     let device = with(&a, &["--mount", &of_card("/dev/dxg")]);
     assert_forbidden_by(&device, &policy, "the device", NO_MOUNT);
     for path in DRIVER {
-        assert_forbidden(&with(&a, &["-v", &of_card(path)]), &policy, path);
+        // Its reason names the file, so it is not another rule's.
+        let e = check_argv(&with(&a, &["-v", &of_card(path)]), &policy).unwrap_err();
+        assert!(e.to_string().contains(path), "{path}: {e}");
     }
     let library = with(&a, &["--env", "LD_LIBRARY_PATH=/usr/lib/wsl/lib"]);
     let why = "--env LD_LIBRARY_PATH is not allowed for this role";
@@ -544,7 +546,8 @@ fn rt_gpu_11_the_processors_argv_takes_nothing_of_the_cards() {
 
     let image = |argv: &[String]| argv.iter().position(|t| t.contains("@sha256:")).unwrap();
     let command = [&a[..=image(&a)], &card[image(&card) + 1..]].concat();
-    assert_forbidden(&command, &policy, "the card's command");
+    let e = check_argv(&command, &policy).unwrap_err().to_string();
+    assert!(e.contains("command must be the fixed one"), "{e}");
 }
 
 /// A policy for the card names those five files and no other, whatever the builder was given: a

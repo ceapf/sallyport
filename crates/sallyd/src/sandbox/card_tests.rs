@@ -288,11 +288,13 @@ fn a_whole_host_gives_its_five_files_in_order() {
     }
 }
 
-/// Every folder from `/` down is looked at before anything in the driver's folder is.
+/// Every folder from `/` down is looked at before anything in the driver's folder is. Control,
+/// first: the whole host is taken.
 #[test]
-fn a_folder_above_that_others_own_or_write_is_refused() {
+fn rt_gpu_07_a_folder_above_that_others_own_or_write_is_refused() {
     let (_s, root) = place("above");
     let (lib, drivers) = host(&root);
+    driver_at(&root, &us()).expect("control");
     std::fs::remove_file(lib.join(LIB_FILES[0])).unwrap();
     // Under root alone the first folder that is not root's is named, not the missing file.
     let first = root
@@ -384,6 +386,7 @@ fn rt_gpu_06_two_whole_folders_are_refused_also_when_one_has_a_bad_name() {
     for second in ["drv.2", "drv 2"] {
         let (_s, root) = place("two");
         let (_, drivers) = host(&root);
+        driver_at(&root, &us()).expect("control");
         folder(&drivers, second, &DRIVER_FILES);
         let said = driver_said(driver_at(&root, &us()));
         assert!(
@@ -400,6 +403,7 @@ fn rt_gpu_06_two_whole_folders_are_refused_also_when_one_has_a_bad_name() {
 fn rt_gpu_07_a_link_among_the_files_counts_and_is_refused() {
     let (_s, root) = place("link");
     let (_, drivers) = host(&root);
+    driver_at(&root, &us()).expect("control");
     let bins = drivers.join("drv.1/nvcubins.bin");
     std::fs::remove_file(&bins).unwrap();
     symlink("libcuda.so.1.1", &bins).unwrap();

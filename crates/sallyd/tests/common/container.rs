@@ -215,8 +215,8 @@ impl Drop for RemoveOnDrop {
 }
 
 /// The probe, compiled static from the red-team tree. It goes into the throwaway test images, and
-/// RT-FS-24's and RT-FS-27's controls run it on the host with no filter. Test-only: it is part of
-/// no product binary and no release image (CONTRIBUTING.md).
+/// the controls of RT-FS-24, RT-FS-27 and RT-GPU-05 run it on the host with no filter. Test-only: it
+/// is part of no product binary and no release image (CONTRIBUTING.md).
 pub fn probe_binary(out: &Path) {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/redteam/probe/probe.c");
     let status = Command::new("cc")

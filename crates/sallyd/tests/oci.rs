@@ -1361,44 +1361,43 @@ async fn unguarded(x: &Lx, argv: &[String], h: &Hostile) -> String {
 }
 
 /// RT-GPU-04, the hook: the argv of an engine on the graphics card, less the device and the
-/// driver's files, created and run as the launcher does under a `HOME` that holds a hook of the
-/// user's own, for every container. The hook does not run. Control, first: plain podman, with the
-/// same argv less its `--hooks-dir` and with such a `HOME` alone, runs it.
+/// driver's files, run by the launcher's own podman calls under a hostile `HOME`, without the check
+/// of the config that a launch makes between them. The user's hook does not run, and nothing else
+/// of the plant is in the container. Control, first: the same argv with the defences off, as
+/// [`unguarded_case`] says, all of them together (`--hooks-dir`, `CONTAINERS_CONF`,
+/// `XDG_CONFIG_HOME`, the private `HOME` and the empty mounts file): the hook runs, and the probe
+/// finds the rest. So this holds them together; with one of them gone the others still keep a hook
+/// out. The tests that fail for a single one are named at
+/// [`rt_sup_04_hostile_podman_configuration_never_reaches_a_container`].
 #[test]
 fn rt_gpu_04_a_hook_of_the_users_own_does_not_run_for_the_cards_engine() {
     let c = hostile_home(Plant::Analogue);
     rt().block_on(async {
         let x = Lx::new();
-        let argv = cards_argv(&x, "card-hook-control");
-        unguarded(&x, &argv, &c).await;
+        let argv = cardless_argv(&x, "card-hook-control");
+        let id = unguarded(&x, &argv, &c).await;
+        let (_, out) = exec_in(&id, &["sh", "-c", PROBE]);
+        for line in ["LEAK /hostile", "LEAK /run/secrets/hostile", "HOSTILE=1"] {
+            assert!(out.lines().any(|l| l == line), "control: {line}: {out}");
+        }
     });
     assert!(c.hook_canary.exists(), "control: plain podman runs it");
     drop(c);
 
     let h = hostile_home(Plant::Full);
-    let (dir, _cleanup) = scratch("card-hook");
     rt().block_on(async {
-        let x = Lx::with_home_and_podman(Some(h.home.clone()), |real| wrapper(&dir, real, ""));
-        let argv = cards_argv(&x, "card-hook");
-        let id = create_and_init(&x, argv).await;
+        let x = Lx::with_home_and_podman(Some(h.home.clone()), Path::to_path_buf);
+        let id = create_and_init(&x, cardless_argv(&x, "card-hook")).await;
         let start = x.podman.spec_args("start", &id);
         let start = start.iter().map(|a| a.to_str().unwrap().to_owned());
         x.hermetic(&start.collect::<Vec<_>>()).await;
         let (_, out) = exec_in(&id, &["sh", "-c", PROBE]);
         assert_probe_clean(&out);
-        assert!(
-            out.contains("CapEff:"),
-            "the engine's container runs: {out}"
-        );
+        assert!(!out.contains("HOSTILE"), "{out}");
+        assert!(out.contains("CapEff:\t0000000000000000"), "{out}");
+        assert_eq!(out.lines().last(), Some("lo"), "its own network: {out}");
     });
     assert!(!h.hook_canary.exists(), "the user's hook ran");
-}
-
-/// [`cardless_argv`] of a new session `tag`.
-fn cards_argv(x: &Lx, tag: &str) -> Vec<String> {
-    let paths = x.paths(tag);
-    let dirs = SessionDirs::create(&paths, &x.xdg, &[], 0).unwrap();
-    cardless_argv(x, &dirs, paths.id().as_str())
 }
 
 /// `argv` without its `--hooks-dir <hooks>` pair (which must be there).

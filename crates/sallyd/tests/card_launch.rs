@@ -11,6 +11,9 @@
 //! engine that ends as soon as it is started; and one that never gets ready, whose session's answer
 //! names the card.
 //!
+//! Two tests, of the filter and of `/dev/shm`, launch nothing: each starts a container from the
+//! argv of the builder, less the device and the files (`common::card::cardless_argv`).
+//!
 //! The fixture is `common::container`; these tests never skip.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -21,7 +24,7 @@ use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use sallyd::sandbox::card::{Card, CardError, Looking};
-use sallyd::sandbox::{EngineKind, ImageRef, InstanceClaimError, LaunchError, SessionDirs};
+use sallyd::sandbox::{EngineKind, ImageRef, InstanceClaimError, LaunchError};
 
 mod common;
 use common::card::{DRIVER, cardless_argv, made_up};
@@ -403,14 +406,6 @@ const DEVICE_CALLS: [&str; 19] = [
     "0xc068470c",
 ];
 
-/// A running container with the card's engine's own argv, less the device and the driver's files.
-async fn cardless_engine(x: &Lx, tag: &str) -> String {
-    let paths = x.paths(tag);
-    let dirs = SessionDirs::create(&paths, &x.xdg, &[], 0).unwrap();
-    let argv = cardless_argv(x, &dirs, paths.id().as_str());
-    x.create_and_start(argv).await
-}
-
 /// RT-GPU-05, the filter of the engine on the graphics card, as far as it shows without a card: in
 /// a container with that engine's own argv, less the device and the driver's files, `ioctl` is
 /// called on a descriptor that does not exist, where the kernel itself says 9. Of every number of
@@ -418,7 +413,7 @@ async fn cardless_engine(x: &Lx, tag: &str) -> String {
 /// (38). `0x5410`, which the container's init asks, gets the filter's own 25, and the terminal's
 /// other calls 38. The filter compares the 32 bits that the kernel reads: with a bit above them a
 /// listed number still passes and another one does not. Control, first: the same probe on the host,
-/// with no filter, gets 9 for every one of them.
+/// with no filter, gets 9 for each of the single calls and 38 for no number of the type.
 #[test]
 fn rt_gpu_05_the_cards_filter_lets_nineteen_calls_of_the_device_through() {
     const ALL: [(&str, &str); 7] = [
@@ -442,14 +437,20 @@ fn rt_gpu_05_the_cards_filter_lets_nineteen_calls_of_the_device_through() {
             assert_eq!(on_host(call), "errno=9", "control: {call}");
         }
         let every = on_host("ioctls 0x47");
-        assert_eq!(every.lines().last(), Some("count 16777216"), "control");
+        let mut lines = every.lines();
+        assert_eq!(lines.next_back(), Some("count 16777216"), "control");
+        assert!(lines.all(|l| l.ends_with(" errno=9")), "control: {every}");
 
-        let id = cardless_engine(&x, "card-filter").await;
+        let argv = cardless_argv(&x, "card-filter");
+        let id = x.create_and_start(argv).await;
+        let inside = |call: &str| {
+            let args: Vec<&str> = [PROBE].into_iter().chain(call.split(' ')).collect();
+            exec_in(&id, &args).1
+        };
         for (call, want) in ALL {
-            let (_, got) = exec_in(&id, &["sh", "-c", &format!("{PROBE} {call}")]);
-            assert_eq!(got.trim(), want, "{call}");
+            assert_eq!(inside(call).trim(), want, "{call}");
         }
-        let (_, got) = exec_in(&id, &["sh", "-c", &format!("{PROBE} ioctls 0x47")]);
+        let got = inside("ioctls 0x47");
         let mut want = DEVICE_CALLS.map(|n| format!("{n} errno=9")).to_vec();
         want.push("count 19".to_owned());
         assert_eq!(got.lines().collect::<Vec<_>>(), want);
@@ -464,7 +465,8 @@ fn rt_gpu_05_the_cards_filter_lets_nineteen_calls_of_the_device_through() {
 fn rt_gpu_14_the_drivers_injection_file_cannot_be_made() {
     rt().block_on(async {
         let x = Lx::new();
-        let id = cardless_engine(&x, "card-shm").await;
+        let argv = cardless_argv(&x, "card-shm");
+        let id = x.create_and_start(argv).await;
         let make = |folder: &str| {
             let at = format!("{folder}/cuda_injection_path_shm");
             exec_in(&id, &["sh", "-c", &format!(": > {at} && [ -f {at} ]")])

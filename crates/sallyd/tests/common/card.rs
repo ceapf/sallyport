@@ -1,8 +1,8 @@
 //! A graphics card that no host has, for the tests that go as far as one can without a card.
 
 use sally_core::model::hash::Digest;
-use sallyd::sandbox::card::{Card, CardError, DevicePin, DriverFile, Looking};
-use sallyd::sandbox::{Engine, ImageRef, SessionDirs, inference_argv};
+use sallyd::sandbox::card::{Card, CardError, DEVICE_MOUNT, DevicePin, DriverFile, Looking};
+use sallyd::sandbox::{Engine, SessionDirs, inference_argv};
 
 use super::container::{Lx, engine_spec};
 
@@ -34,32 +34,24 @@ pub fn card_with(files: [&str; 5]) -> Card {
     }
 }
 
-/// The argv of the card's engine in the session of `dirs`, less the device and the driver's files,
-/// which this host may not have: every other option and the engine's command are as the builder
-/// wrote them.
-pub fn cardless_argv(x: &Lx, dirs: &SessionDirs, session: &str) -> Vec<String> {
-    let mut spec = engine_spec(session, x.model().bind());
+/// The argv of the card's engine in a new session `tag` on the test image, less the device and the
+/// driver's files, which this host may not have: every other option and the engine's command are as
+/// the builder wrote them. Makes the session's folders.
+pub fn cardless_argv(x: &Lx, tag: &str) -> Vec<String> {
+    let paths = x.paths(tag);
+    let dirs = SessionDirs::create(&paths, &x.xdg, &[], 0).unwrap();
+    let mut spec = engine_spec(paths.id().as_str(), x.model().bind());
     spec.engine = Engine::Card(Box::new(card_with(DRIVER)));
-    let argv = inference_argv(&x.common_args(dirs), &spec).unwrap();
-    let image = argv.iter().position(|a| ImageRef::parse(a).is_ok());
-    let image = image.unwrap();
-    let (mut kept, mut options) = (Vec::new(), argv[..image].iter());
-    while let Some(option) = options.next() {
-        let paired = matches!(option.as_str(), "--mount" | "-v");
-        let value = paired.then(|| options.next().unwrap());
-        let gone = value.is_some_and(|v| option == "--mount" || v.starts_with("/usr/lib/wsl/"));
-        if !gone {
-            kept.push(option.clone());
-            kept.extend(value.cloned());
-        }
+    let mut argv = inference_argv(&x.common_args(&dirs), &spec).unwrap();
+    let at = argv.iter().position(|a| a == "--mount").unwrap();
+    let gone: Vec<String> = argv.drain(at..at + 2 * 6).collect();
+    let (device, files) = gone.split_at(2);
+    assert_eq!(device, ["--mount", DEVICE_MOUNT]);
+    for (pair, path) in files.chunks(2).zip(DRIVER) {
+        let own = pair[0] == "-v" && pair[1].starts_with(&format!("{path}:"));
+        assert!(own, "{gone:?}");
     }
-    assert_eq!(
-        kept.len() + 2 * 6,
-        image,
-        "one device and five files: {argv:?}"
-    );
-    kept.extend_from_slice(&argv[image..]);
-    kept
+    argv
 }
 
 /// Finds the card of [`DRIVER`], as a launcher's search does.
