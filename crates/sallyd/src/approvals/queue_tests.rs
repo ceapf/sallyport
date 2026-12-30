@@ -1864,39 +1864,45 @@ fn an_action_with_no_form_is_audited_as_its_cut_action_text() {
     }
 }
 
-/// A raw piece is never cut before the mask; at the tool-call frame cap,
-/// a form at its start and one at its end are both masked, and the text stays bounded.
-#[test]
-fn a_frame_sized_piece_is_masked_whole_and_cut_once() {
+/// A piece as large as the tool-call frame cap, with a form at its start and one at its end.
+fn frame_sized_piece() -> String {
     let fill = "z".repeat(crate::rpc::agent::MAX_FRAME - 2 * FORM.len());
-    let big = format!("{FORM}{fill}{FORM}");
-    let r = form_redactor();
-    for action in [
-        Action::Shell {
-            argv: vec![big.clone()],
-            cwd: "/w".to_owned(),
+    format!("{FORM}{fill}{FORM}")
+}
+
+/// A raw piece is never cut before the mask: both forms of `action`'s [`frame_sized_piece`] are
+/// masked, the text stays bounded, and a real writer stores the entry as resolved.
+fn assert_masked_whole_and_cut_once(action: Action) {
+    let b = on_call(1, action);
+    let got = crate::written::assert_stored_as_resolved(
+        || {
+            Fields::of(&recorder("s-1").1, &b, &KEY.mac(&b))
+                .on(NewEntry::new(Actor::Harness, "tool.pending"))
         },
-        Action::Mcp {
-            server: "s".to_owned(),
-            tool: "t".to_owned(),
-            args: Payload::new(big.clone().into_bytes()),
-        },
-    ] {
-        let got = audited(&on_call(1, action.clone()), &r);
-        let shown = got["action"].as_str().unwrap();
-        assert_no_form(shown);
-        assert!(shown.contains("[REDACTED:Y]"), "{shown}");
-        assert!(shown.len() < AUDIT_ACTION_CHARS + 100, "{}", shown.len());
-        assert_eq!(shown, masked_by_hand(&action));
-        let b = on_call(1, action);
-        crate::written::assert_stored_as_resolved(
-            || {
-                Fields::of(&recorder("s-1").1, &b, &KEY.mac(&b))
-                    .on(NewEntry::new(Actor::Harness, "tool.pending"))
-            },
-            form_redactor,
-        );
-    }
+        form_redactor,
+    );
+    let shown = got["action"].as_str().unwrap();
+    assert_no_form(shown);
+    assert!(shown.contains("[REDACTED:Y]"), "{shown}");
+    assert!(shown.len() < AUDIT_ACTION_CHARS + 100, "{}", shown.len());
+    assert_eq!(shown, masked_by_hand(&b.action));
+}
+
+#[test]
+fn a_frame_sized_shell_word_is_masked_whole_and_cut_once() {
+    assert_masked_whole_and_cut_once(Action::Shell {
+        argv: vec![frame_sized_piece()],
+        cwd: "/w".to_owned(),
+    });
+}
+
+#[test]
+fn a_frame_sized_mcp_payload_is_masked_whole_and_cut_once() {
+    assert_masked_whole_and_cut_once(Action::Mcp {
+        server: "s".to_owned(),
+        tool: "t".to_owned(),
+        args: Payload::new(frame_sized_piece().into_bytes()),
+    });
 }
 
 /// The tool name a refused call carries is the harness's, so it is
