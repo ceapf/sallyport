@@ -188,10 +188,12 @@ async fn a_full_recording_takes_no_shorter_chat() {
     let longest = Bytes::from(vec![b'x'; 5 * MIB]);
     let refused = k.recording.frame(Kind::Request, longest).await;
     assert_eq!(refused, Err(RecordFault::Full));
+    let said = k.said().await;
+    assert_eq!(said.matches("the recording is full").count(), 1, "{said}");
     let short = k.recording.frame(Kind::Request, "hi".into()).await;
     assert_eq!(short, Err(RecordFault::Full), "nothing failed");
     let said = k.said().await;
-    assert_eq!(said.matches("the recording is full").count(), 1, "{said}");
+    assert!(!said.contains("the recording is full"), "{said}");
     assert_eq!(k.recording.close().await.unwrap().frames, 5);
 }
 

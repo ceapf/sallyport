@@ -72,15 +72,17 @@ pub(crate) async fn kept(name: &str) -> Kept {
 }
 
 impl Kept {
-    /// What the operator's log has so far. It is written by a thread of its own, in order, so a
-    /// last line is waited for.
+    /// What the operator's log got since this was asked last. It is written by a thread of its own,
+    /// in order, so a last line is waited for.
     pub(crate) async fn said(&self) -> String {
         const LAST: &str = "the test reads the log";
         self.recording.0.log.info(LOG, LAST, &[]);
         let read = async {
+            let mut said = String::new();
             loop {
-                let said = String::from_utf8(self.said.0.lock().unwrap().clone()).unwrap();
-                if said.contains(LAST) {
+                let more = std::mem::take(&mut *self.said.0.lock().unwrap());
+                said.push_str(std::str::from_utf8(&more).unwrap());
+                if said.contains(LAST) && said.ends_with('\n') {
                     return said;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
