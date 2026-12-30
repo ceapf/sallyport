@@ -785,8 +785,8 @@ fn require(seen: &Seen, role: Role) -> Result<(), ArgvError> {
 
 /// The image (digest-pinned) and the role's fixed command (AMENDMENTS-01 §2, §6.2): for the
 /// workspace and the harness, equal token for token to [`entry_command`] for the role and the
-/// network mode; for inference, to [`engine_command`] for the policy's kind, context and CPU limit. No
-/// prefix, no pattern.
+/// network mode; for inference, to [`engine_command`] for the policy's kind, context and CPU limit.
+/// No prefix, no pattern.
 fn check_tail(tail: &[String], a: &Allowed) -> Result<(), ArgvError> {
     let Some((image, cmd)) = tail.split_first() else {
         return forbid("no image");

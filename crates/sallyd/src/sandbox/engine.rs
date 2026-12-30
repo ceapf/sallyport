@@ -131,8 +131,8 @@ const fn placement(kind: EngineKind) -> &'static [&'static str] {
 /// engine's HTTP client cannot be left out of its build, and with that flag three of its download
 /// options, measured, make no request (PROBE_NOTES). `--memory` is computed for exactly this
 /// command, so it writes out:
-/// - where the model goes ([`placement`]), one slot, no cache of earlier prompts (`--cache-ram`, 8 GiB by default)
-///   and no context checkpoints (32 by default);
+/// - where the model goes ([`placement`]), one slot, no cache of earlier prompts (`--cache-ram`,
+///   8 GiB by default) and no context checkpoints (32 by default);
 /// - flash attention on, and the engine's own default batch sizes: the compute buffers follow
 ///   from them.
 ///

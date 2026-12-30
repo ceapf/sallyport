@@ -3,70 +3,55 @@
 //! a card or a file of its driver: the launcher is told of one that does not exist, and the podman
 //! wrapper takes the device and the files out of every command.
 //!
+//! So every launch here ends at the latest when the device is looked at again on the host. What
+//! comes after that needs a card, and no test does it yet (TODO(#116)): the comparison in the
+//! container, whose decision `sandbox/launch/recheck.rs` and `sandbox/card.rs` have unit tests of,
+//! the card's config, and an engine that ends as soon as it is started.
+//!
 //! The fixture is `common::container`; these tests never skip.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use sally_core::model::hash::Digest;
-use sallyd::sandbox::card::{Card, CardError, DevicePin, DriverFile};
+use sallyd::sandbox::card::{Card, CardError};
 use sallyd::sandbox::{EngineKind, ImageRef, InstanceClaimError, LaunchError};
 
 mod common;
+use common::card::{DRIVER, made_up};
 use common::container::*;
 
 /// The label of the card's engine image.
 const LABEL: &str = "LABEL sallyport.engine-kind=card\n";
 
-/// The five files of the driver, by hand; `drv.1` is the driver's folder.
-const DRIVER: [&str; 5] = [
-    "/usr/lib/wsl/lib/libdxcore.so",
-    "/usr/lib/wsl/lib/libcuda.so.1",
-    "/usr/lib/wsl/drivers/drv.1/libcuda.so.1.1",
-    "/usr/lib/wsl/drivers/drv.1/libnvdxgdmal.so.1",
-    "/usr/lib/wsl/drivers/drv.1/nvcubins.bin",
-];
-
-/// A card that no host has: every one of its numbers is made up.
-#[allow(clippy::unnecessary_wraps)] // A `FindCard`.
-fn made_up() -> Result<Card, CardError> {
-    let digest = Digest::parse(&"a".repeat(64)).unwrap();
-    Ok(Card {
-        device: DevicePin {
-            dev: 1,
-            ino: 2,
-            rdev: 3,
-        },
-        folder: "drv.1".into(),
-        files: DRIVER.map(|path| DriverFile {
-            path: path.into(),
-            dev: 4,
-            ino: 5,
-            digest: digest.clone(),
-        }),
-    })
-}
-
 /// A podman wrapper that appends each call's arguments to `<at>/argv`, one line each, and runs the
-/// real podman without the graphics card: `--device` and every `-v` of a file of WSL's are left
-/// out, whatever they name.
+/// real podman without the graphics card: podman's own `--device` and every `-v` of a file of WSL's
+/// are left out, whatever they name. The image and the engine's command after it stay as they are.
+/// Once `<at>/swap` names a file, a copy of that file takes its place after the next `create` that
+/// is not a probe's.
 fn cardless_podman(at: &Path, real: &Path) -> PathBuf {
     wrap_podman(at, real, |at, real| {
         format!(
             "#!/bin/sh\nprintf '%s\\n' \"$*\" >>'{at}/argv'\n\
-             n=$#\n\
+             n=$#; command=\n\
              while [ $n -gt 0 ]; do\n\
              a=$1; shift; n=$((n-1))\n\
+             if [ -n \"$command\" ]; then set -- \"$@\" \"$a\"; continue; fi\n\
              case \"$a\" in\n\
              --device) shift; n=$((n-1)) ;;\n\
              --device=*) ;;\n\
              -v) v=$1; shift; n=$((n-1))\n\
              case \"$v\" in /usr/lib/wsl/*) ;; *) set -- \"$@\" -v \"$v\" ;; esac ;;\n\
+             *@sha256:*) command=1; set -- \"$@\" \"$a\" ;;\n\
              *) set -- \"$@\" \"$a\" ;;\n\
              esac\n\
              done\n\
-             exec '{real}' \"$@\"\n"
+             '{real}' \"$@\"\nrc=$?\n\
+             case \" $* \" in *sp-probe-*) exit $rc ;; *' create '*) ;; *) exit $rc ;; esac\n\
+             if [ $rc -eq 0 ] && [ -e '{at}/swap' ]; then\n\
+             f=$(cat '{at}/swap'); rm '{at}/swap'; cp -p \"$f\" \"$f.new\" && mv \"$f.new\" \"$f\"\n\
+             fi\n\
+             exit $rc\n"
         )
     })
 }
@@ -275,6 +260,39 @@ fn a_device_that_is_another_one_is_refused_before_the_containers_init() {
             !matches!(e, LaunchError::Instance(InstanceClaimError::Busy(_))),
             "the slot is free again: {e:?}"
         );
+    });
+}
+
+/// RT-FS-26, the model blob of an engine on the card: replaced by a copy of itself (same bytes,
+/// another inode) after `create`, it is caught by the host re-check as `mount-changed`, before the
+/// container's init, and nothing is left. Control, first: with nothing swapped the same launch gets
+/// past the model and is refused for its device.
+#[test]
+fn rt_fs_26_a_swapped_model_blob_is_refused_for_an_engine_on_the_card() {
+    let (dir, _cleanup) = scratch("blob");
+    rt().block_on(async {
+        let x = Lx::with_podman_and_card(|real| cardless_podman(&dir, real), made_up);
+        x.live_session("card-blob");
+        let image = image_with(LABEL);
+        let (e, _) = refused(&x, &dir, "card-blob", image.clone()).await;
+        let device = matches!(e, LaunchError::Card(CardError::Unsupported(_)));
+        assert!(device, "control: {e:?}");
+
+        let blob = x.model().bind().path().display().to_string();
+        std::fs::write(dir.join("swap"), blob).unwrap();
+        let (e, calls) = refused(&x, &dir, "card-blob", image).await;
+        assert!(!dir.join("swap").exists(), "not swapped: {e:?}");
+        assert!(matches!(e, LaunchError::Pin(_)), "{e:?}");
+        let (event, args) = last(&x);
+        assert_eq!(event, "sandbox.refuse");
+        assert_eq!(args["reason"], "mount-changed", "{args}");
+        let on = |verb: &str| calls.iter().any(|c| is_on(&x, "card-blob", c, verb));
+        assert!(on("create"), "{calls:?}");
+        let begun = |c: &String| c.split(' ').any(|w| w == "init" || w == "start");
+        let begun: Vec<_> = calls.iter().filter(|c| begun(c)).collect();
+        assert_eq!(begun.len(), 1, "the probe's init alone: {calls:?}");
+        assert!(begun[0].contains("sp-probe-infer-"), "{begun:?}");
+        x.assert_instance_gone("card-blob");
     });
 }
 

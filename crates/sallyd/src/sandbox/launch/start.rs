@@ -33,15 +33,15 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use rustix::fd::OwnedFd;
-use sally_core::manifest::{AuditLevel, ValidatedManifest};
+use sally_core::manifest::AuditLevel;
 use serde_json::Value;
 
 use super::error::{naming_the_card, running_as};
 use super::parts::{
-    CleanupTries, Ended, EndedSlot, HandOff, HostPin, Made, OnDrop, Owner, Subject, Unwind,
-    Unwound, containers_gone, free_claim_once, lost_detail, made_name, on_drop,
+    CleanupTries, Ended, EndedSlot, HandOff, Made, OnDrop, Owner, Subject, Unwind, Unwound,
+    containers_gone, free_claim_once, lost_detail, made_name, on_drop,
 };
+use super::recheck::Recheck;
 use super::{
     HarnessRequest, InferenceRequest, LaunchError, Launcher, Progress, Running, START_GRACE,
     Stopper, WorkspaceRequest, blocking,
@@ -51,7 +51,6 @@ use crate::daemon::startup::check_core_pattern;
 use crate::egress::net::EgressHandle;
 use crate::egress::thread::Kept;
 use crate::llm::engine::Loss;
-use crate::sandbox::card::Card;
 use crate::sandbox::cgroup::cgroup_root;
 use crate::sandbox::commands::container_id;
 use crate::sandbox::ending::{Ending, Stand};
@@ -64,7 +63,6 @@ use crate::sandbox::harness_output::OutputLink;
 use crate::sandbox::images::Chosen;
 use crate::sandbox::images::PresentImage;
 use crate::sandbox::infer_thread::{self, Way};
-use crate::sandbox::inside::{Expect, check_in_container};
 use crate::sandbox::mount_probe::{
     IMAGE_FORMAT, PID_IMAGE_FORMAT, WalkError, parse_image, parse_pid_image, walk_in,
 };
@@ -72,56 +70,9 @@ use crate::sandbox::observer::{Eye, InstanceObserver, Observer, open_pidfd};
 use crate::sandbox::oci::intent::Built;
 use crate::sandbox::oci::mounts::destinations;
 use crate::sandbox::overlap::RoleWork;
-use crate::sandbox::scan::LaunchScan;
 use crate::sandbox::types::{CheckedRuntime, CommonArgs, ModelLease, Role, SessionPaths};
 use crate::sandbox::watchdog::{Observed, Watch, WatchPlan};
 use crate::tools::ops::Ops;
-
-/// What a launch pinned: re-checked on the host after `podman create`, and every bind pin
-/// compared inside the container after `init`. One list serves both, so no pin can be left out
-/// of either, for every role (RT-FS-26: a pin swapped between launch and run).
-pub(super) enum Recheck {
-    /// The workspace's launch scan (mount roots, `.git` shields and their parents).
-    Scan(LaunchScan, Arc<ValidatedManifest>),
-    /// The objects a harness or inference launch binds (its socket directory, the model blob).
-    Pins(Vec<HostPin>),
-    /// The model blob of an engine on the graphics card, and that card. Its device and its driver's
-    /// files are no pins: the card compares them itself, with its own refusals.
-    Card(HostPin, Box<Card>),
-}
-
-impl Recheck {
-    /// Every bind pin, as the container must show it after `init`.
-    fn expect(&self) -> Vec<Expect> {
-        match self {
-            Self::Scan(scan, _) => scan.bind_expects(),
-            Self::Pins(pins) => pins.iter().map(HostPin::expect).collect(),
-            Self::Card(model, _) => vec![model.expect()],
-        }
-    }
-
-    /// Step 4, blocking: everything pinned is on the host as it was, the card's device too.
-    fn on_the_host(&self) -> Result<(), LaunchError> {
-        match self {
-            Self::Scan(scan, v) => Ok(scan.recheck_host(v)?),
-            Self::Pins(pins) => Ok(pins.iter().try_for_each(HostPin::recheck)?),
-            Self::Card(model, card) => {
-                model.recheck()?;
-                Ok(card.recheck_host()?)
-            }
-        }
-    }
-
-    /// Step 6, blocking: the card's device and its driver's files are, in the container whose
-    /// `/proc/<pid>` is `init_dir`, the ones that were found, each file with the same content.
-    /// Nothing to do without a card.
-    fn card_inside(&self, init_dir: &OwnedFd) -> Result<(), LaunchError> {
-        match self {
-            Self::Scan(..) | Self::Pins(_) => Ok(()),
-            Self::Card(_, card) => Ok(card.check_in_container(init_dir)?),
-        }
-    }
-}
 
 /// One role's launch, ready to start.
 pub(super) struct Prepared {
@@ -821,7 +772,6 @@ impl Launcher {
         } = p;
         image.matches(&built.intent.image)?;
         let role = built.intent.role;
-        let expect = recheck.expect();
         self.audit(
             subject
                 .entry("sandbox.launch", role, launch_args)
@@ -842,12 +792,7 @@ impl Launcher {
             .await?;
         let pid = self.init_pid(&container).await?;
         let id = container.clone();
-        let opened = blocking(move || {
-            let opened = inside(pid, &id, &expect, role)?;
-            recheck.card_inside(&opened.init_dir)?;
-            Ok(opened)
-        })
-        .await?;
+        let opened = blocking(move || inside(pid, &id, &recheck, role)).await?;
         let Inside {
             init_dir,
             observed,
@@ -1194,10 +1139,10 @@ struct Inside {
 }
 
 /// Step 6, blocking: opens `/proc/<pid>`, and for an inference instance or a harness a pidfd of it
-/// (both then name the process whose mounts are checked next), compares every pin inside, and
-/// opens the cgroup event files, and the workspace's scope: that of the container `id`, or the
-/// launch is refused.
-fn inside(pid: u32, id: &str, expect: &[Expect], role: Role) -> Result<Inside, LaunchError> {
+/// (both then name the process whose mounts are checked next), compares what was pinned inside, a
+/// card too, and opens the cgroup event files, and the workspace's scope: that of the container
+/// `id`, or the launch is refused.
+fn inside(pid: u32, id: &str, recheck: &Recheck, role: Role) -> Result<Inside, LaunchError> {
     let failed = |msg| LaunchError::Command { verb: "init", msg };
     let dir = open_proc(pid).map_err(failed)?;
     let init = match role {
@@ -1208,7 +1153,7 @@ fn inside(pid: u32, id: &str, expect: &[Expect], role: Role) -> Result<Inside, L
             Init::Harness(Arc::new(HarnessInit::of(pidfd)))
         }
     };
-    check_in_container(&dir, expect).map_err(LaunchError::MountMismatch)?;
+    recheck.in_the_container(&dir)?;
     let observed = Observed::at_launch(&dir).map_err(LaunchError::CgroupEvents)?;
     let freezer = match role {
         Role::Workspace => Some(

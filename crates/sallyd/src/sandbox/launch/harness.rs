@@ -24,7 +24,8 @@ use std::sync::Arc;
 use sally_core::manifest::ValidatedManifest;
 
 use super::parts::{HostPin, Subject, role_containers};
-use super::start::{Extra, Prepared, Recheck, Request, RoleRunning};
+use super::recheck::Recheck;
+use super::start::{Extra, Prepared, Request, RoleRunning};
 use super::{LaunchError, Launcher, blocking};
 use crate::sandbox::argv::{SOCKETS_GUEST, harness_build};
 use crate::sandbox::dirs::check_harness_dirs;

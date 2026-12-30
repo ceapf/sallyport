@@ -194,7 +194,7 @@ commit named beside it (`Bundled::engine`); outside the tests only the lock's re
 belong together are refused `engine-mismatch` too, and so is an image without the label. A second
 label, `sallyport.engine-kind`, stands on the graphics card's engine image alone, with the value
 `card`: an engine for the processor is refused `engine-mismatch` when its image has that label,
-whatever it says.
+whatever it says, and one for the graphics card when its image does not say `card`.
 
 A fifth key, `inference-gpu`, in the same form, names the engine image for the graphics card. It
 stands only in a lock that `make images-gpu` wrote. `sallyd` reads the key and counts its digest
@@ -378,13 +378,13 @@ The engine is built without TLS, so an `https` download fails.
 
 **An engine on the graphics card** differs from the processor's in these things and in nothing else
 (`EngineKind`, `sandbox/engine.rs`). No session asks for one yet (#116):
-```
-  --security-opt seccomp=<data>/sessions/<id>/profiles/seccomp-inference-gpu.json   # §3.4
-  --device /dev/dxg
-  -v <file>:<file>:ro,…                  # five times: the driver's files, each at its own path
-  <the card's inference image>@sha256:<digest>          # label sallyport.engine-kind=card
-  llama-server … -ngl all --device CUDA0 --split-mode none --fit off …    # in place of -ngl 0
-```
+- the seccomp filter: `<data>/sessions/<id>/profiles/seccomp-inference-gpu.json` (§3.4);
+- `--device /dev/dxg`;
+- five more binds, `-v <file>:<file>:ro,nosuid,nodev,bind`: the driver's files, each at its own path;
+- the image, one with the label `sallyport.engine-kind=card`;
+- in the engine's command, `-ngl all --device CUDA0 --split-mode none --fit off` in place of
+  `-ngl 0`.
+
 `--device CUDA0` is what keeps it on the card: without it the same engine, given no card, answers on
 the processor (measured). With it, an engine that cannot use the card ends before it is ready, and
 the start fails. `--fit off` keeps the engine from changing settings so that they fit the card. The
@@ -414,8 +414,8 @@ all three. The list was measured and is a constant. `find_card` finds and checks
 - The launch (§3.5) looks for them anew each time, before `infer.load`, and compares them again
   before anything runs: the device on the host, after `podman create`, then the device and every
   file in the container's own root, after `podman init`. Each must be the object that was checked
-  (the device by its number too), and each file is hashed again. Another device is `gpu-unsupported`; another file, or other
-  content in the same one, is `gpu-driver`. When the container has ended meanwhile, or its root
+  (the device by its number too), and each file is hashed again. Another device is
+  `gpu-unsupported`; another file, or other content in the same one, is `gpu-driver`. When the container has ended meanwhile, or its root
   cannot be opened, it is `mount-mismatch` instead. A change during the session is not seen.
 - The card's engine image may hold nothing at eight paths, where the engine, the loader or the
   driver's libraries would read it: the processor's two config files (below),
@@ -684,8 +684,9 @@ has removed it, below).
    keep-id map shape, the seccomp filter by content (the embedded profile converted for the
    native architecture), exactly the mounts with their options (each overlay's `lowerdir`
    included, parents before children), the args and environment as built plus the image's
-   `Env` (an inference image declares `PATH`, with one committed value, and nothing else: the
-   engine takes settings from its environment, and `PATH` picks its file),
+   `Env` (an inference image declares `PATH`, the graphics card's `LD_LIBRARY_PATH` too, each with
+   one committed value, and nothing else: the engine takes settings from its environment, and
+   `PATH` picks its file),
    the working directory `/` whatever the image declares (`--workdir /`), rlimits
    (exactly these four: CORE 1/1, NOFILE exactly 512/512, MSGQUEUE 0/0, NPROC within `sallyd`'s
    own hard limit), cgroup limits with swap equal to memory, `cgroupsPath` in the systemd form only (doctor
@@ -702,7 +703,8 @@ has removed it, below).
    must report the container running as the pid checked in step 7. `start` succeeds even when
    the entry point exits at once, and a container that exited is already gone (`--rm`). Either
    way the launch is refused (`not-running`), and everything it created is removed. For an engine on
-   the graphics card the text names the card and its driver as a possible cause.
+   the graphics card the text names the card and its driver as a possible cause. One that ends
+   after the grace is lost, not refused, and that text does not name them yet (TODO(#116)).
 
 **One launch path for every role** (#123). The workspace,
 harness (`Launcher::launch_harness`) and inference (`Launcher::launch_inference`) launches

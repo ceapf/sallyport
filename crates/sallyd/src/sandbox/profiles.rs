@@ -130,8 +130,20 @@ mod tests {
         // Flags in memory seccomp cannot read; ENOSYS makes libc fall back to `clone`.
         "clone3",
     ];
-    /// Every profile, by its role and its engine's kind.
-    const ROLES: [(Role, EngineKind); 4] = PROFILES;
+    /// Every profile, by its role and its engine's kind: written out here, so that one that the
+    /// product's own list lacks is missed.
+    const EVERY: [(Role, EngineKind); 4] = [
+        (Role::Workspace, EngineKind::Processor),
+        (Role::Harness, EngineKind::Processor),
+        (Role::Inference, EngineKind::Processor),
+        (Role::Inference, EngineKind::Card),
+    ];
+
+    /// A session's folder gets every profile.
+    #[test]
+    fn the_products_list_is_whole() {
+        assert_eq!(PROFILES, EVERY);
+    }
 
     fn rules(role: (Role, EngineKind)) -> Vec<Value> {
         let p: Value = serde_json::from_str(profile(role.0, role.1)).unwrap();
@@ -180,7 +192,7 @@ mod tests {
             json!([{"index": 1, "value": 0xffff_ffff_u64, "valueTwo": number,
                     "op": "SCMP_CMP_MASKED_EQ"}])
         };
-        for role in ROLES {
+        for role in EVERY {
             let found: Vec<Value> = rules(role)
                 .into_iter()
                 .filter(|r| names(r, "ioctl"))
@@ -239,7 +251,7 @@ mod tests {
 
     #[test]
     fn no_rule_of_any_role_allows_a_removed_syscall_under_any_condition() {
-        for role in ROLES {
+        for role in EVERY {
             for rule in rules(role) {
                 // Every non-errno rule is a plain allow: no trace, log or user notification.
                 if rule["action"] != "SCMP_ACT_ERRNO" {
@@ -291,7 +303,7 @@ mod tests {
                 eq(2, protocol),
             ])
         });
-        for role in ROLES {
+        for role in EVERY {
             let got: Vec<Value> = rules(role)
                 .into_iter()
                 .filter(|r| allows(r, "socket"))
@@ -317,7 +329,7 @@ mod tests {
     /// AF_UNIX, so every other family gets the profile's default error.
     #[test]
     fn socketpair_is_allowed_for_af_unix_only() {
-        for role in ROLES {
+        for role in EVERY {
             let pairs: Vec<Value> = rules(role)
                 .into_iter()
                 .filter(|r| allows(r, "socketpair"))
@@ -371,7 +383,7 @@ mod tests {
     /// is not on the list.
     #[test]
     fn socket_options_are_an_allowlist_of_level_and_option_pairs() {
-        for role in ROLES {
+        for role in EVERY {
             let mut pairs: Vec<(u64, u64)> = rules(role)
                 .into_iter()
                 .filter(|r| allows(r, "setsockopt"))
@@ -420,7 +432,7 @@ mod tests {
             .into_iter()
             .chain([json!([eq(1, 4), eq(2, 0)])])
             .collect();
-        for role in ROLES {
+        for role in EVERY {
             for (name, want) in [("setrlimit", &set[..]), ("prlimit64", &either[..])] {
                 let got: Vec<Value> = rules(role)
                     .into_iter()
@@ -441,7 +453,7 @@ mod tests {
     /// namespace, so no CAP_NET_ADMIN over nf_tables); exactly Docker's mask.
     #[test]
     fn clone_is_allowed_only_without_namespace_flags() {
-        for role in ROLES {
+        for role in EVERY {
             let clone: Vec<Value> = rules(role)
                 .into_iter()
                 .filter(|r| allows(r, "clone"))
@@ -461,7 +473,7 @@ mod tests {
     /// `socketcall`) never matches an allow rule.
     #[test]
     fn only_native_architectures_are_listed() {
-        for role in ROLES {
+        for role in EVERY {
             let p: Value = serde_json::from_str(profile(role.0, role.1)).unwrap();
             let arches: Vec<&str> = p["archMap"]
                 .as_array()
@@ -488,7 +500,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let fd = std::fs::File::open(&dir).unwrap();
         write_profiles(&fd).unwrap();
-        for (role, kind) in ROLES {
+        for (role, kind) in EVERY {
             let p = dir.join(role.profile(kind));
             assert_eq!(std::fs::read_to_string(&p).unwrap(), profile(role, kind));
             let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;

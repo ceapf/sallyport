@@ -34,7 +34,8 @@ use sally_core::manifest::{AuditLevel, ByteSize, Cpus, Duration};
 
 use super::error::{known_engine, labelled_engine, labelled_kind};
 use super::parts::{HostPin, Subject, role_containers};
-use super::start::{Extra, Prepared, Recheck, Request, RoleRunning};
+use super::recheck::Recheck;
+use super::start::{Extra, Prepared, Request, RoleRunning};
 use super::{LaunchError, Launcher, Progress, blocking};
 use crate::daemon::bundled::{EngineCommit, EngineImage};
 use crate::egress::pair::ProxyHalf;
@@ -104,9 +105,9 @@ impl Launcher {
         self.spawn_role(Request::Inference(req), work).await
     }
 
-    /// Step 0: an engine the model checks know, the session's directories checked, then the model slot claimed (only while the session is live). The claim comes last, with no
-    /// await after it, so a launch task cut short here never holds the slot without the guard
-    /// that frees it.
+    /// Step 0: an engine the model checks know, the session's directories checked, then the model
+    /// slot claimed (only while the session is live). The claim comes last, with no await after it,
+    /// so a launch task cut short here never holds the slot without the guard that frees it.
     pub(super) async fn admit_inference(
         &self,
         req: &InferenceRequest,
@@ -150,10 +151,6 @@ impl Launcher {
         labelled_kind(present.config(), req.kind)?;
         let bind = req.model.bind();
         let model_pin = HostPin::model(&bind, MODEL_GUEST);
-        let recheck = match &engine {
-            Engine::Processor => Recheck::Pins(vec![model_pin]),
-            Engine::Card(card) => Recheck::Card(model_pin, card.clone()),
-        };
         let spec = InferenceSpec {
             session: sid.clone(),
             model: bind,
@@ -167,6 +164,10 @@ impl Launcher {
         };
         let common = self.common_args(runtime, req.paths.data_root().join("profiles"));
         let built = inference_build(&common, &spec)?;
+        let recheck = match spec.engine {
+            Engine::Processor => Recheck::Pins(vec![model_pin]),
+            Engine::Card(card) => Recheck::Card(model_pin, card),
+        };
         let [_, name] = role_containers(Role::Inference, sid.as_str());
         let prepared = Prepared {
             subject,
@@ -240,8 +241,9 @@ impl RoleRunning {
     }
 }
 
-/// The args of a model's `infer.load` entry, but for the card's (`Card::load_args`): what the hand-off checked, the image it is loaded
-/// into with the engine commit its lock names, and what the engine is given.
+/// The args of a model's `infer.load` entry, but for the card's (`Card::load_args`): what the
+/// hand-off checked, the image it is loaded into with the engine commit its lock names, and what the
+/// engine is given.
 fn load_args(req: &InferenceRequest) -> [(&'static str, serde_json::Value); 9] {
     let e = req.model.entry();
     [

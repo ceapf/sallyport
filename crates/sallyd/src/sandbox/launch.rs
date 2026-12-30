@@ -75,6 +75,7 @@ mod error;
 mod harness;
 mod inference;
 mod parts;
+mod recheck;
 mod start;
 mod teardown;
 mod unconfirmed;
@@ -95,8 +96,9 @@ pub use parts::{
 pub(crate) use parts::{Directories, Made, abandoned_entry, refusal, stop_failed_entry};
 use parts::{Ended, EndedSlot, OnDrop, Owner, on_drop};
 pub(crate) use parts::{logs_a_failed_round, logs_failed_stop_attempt, role_containers};
+use recheck::Recheck;
 pub use start::RoleRunning;
-use start::{Extra, Launched, Prepared, Recheck, Request};
+use start::{Extra, Launched, Prepared, Request};
 pub use teardown::Sweep;
 
 /// Longest free-text value in an audit entry (CONTRIBUTING.md: nothing above 4 KiB is logged).

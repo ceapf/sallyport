@@ -11,8 +11,6 @@ use std::path::PathBuf;
 
 use proptest::prelude::*;
 use sally_core::manifest::{ByteSize, Cpus, Duration, NetworkMode};
-use sally_core::model::hash::Digest;
-use sallyd::sandbox::card::{Card, DevicePin, DriverFile};
 use sallyd::sandbox::{
     Allowed, ArgvError, Engine, EngineKind, EnginePolicy, Grant, ImageRef, InferenceSpec,
     Installation, Role, SessionId, Source, check_argv, harness_argv, harness_build, inference_argv,
@@ -20,6 +18,7 @@ use sallyd::sandbox::{
 };
 
 mod common;
+use common::card::{DRIVER, card_with};
 use common::*;
 
 // ---- snapshots: workspace, every mount mode -------------------------------------------------
@@ -309,32 +308,9 @@ fn snapshot_inference_cpu() {
     assert!(!a.iter().any(|x| x.starts_with("--device")), "{a:?}");
 }
 
-/// The five files of the driver, by hand; `drv.1` is the driver's folder.
-const DRIVER: [&str; 5] = [
-    "/usr/lib/wsl/lib/libdxcore.so",
-    "/usr/lib/wsl/lib/libcuda.so.1",
-    "/usr/lib/wsl/drivers/drv.1/libcuda.so.1.1",
-    "/usr/lib/wsl/drivers/drv.1/libnvdxgdmal.so.1",
-    "/usr/lib/wsl/drivers/drv.1/nvcubins.bin",
-];
-
 /// A card as it is found, with `files`: the builder and the gate look at no file.
 fn card_of(files: [&str; 5]) -> Engine {
-    let digest = Digest::parse(&"a".repeat(64)).unwrap();
-    Engine::Card(Box::new(Card {
-        device: DevicePin {
-            dev: 1,
-            ino: 2,
-            rdev: 3,
-        },
-        folder: "drv.1".into(),
-        files: files.map(|path| DriverFile {
-            path: path.into(),
-            dev: 4,
-            ino: 5,
-            digest: digest.clone(),
-        }),
-    }))
+    Engine::Card(Box::new(card_with(files)))
 }
 
 /// [`inference`] on the graphics card.
@@ -723,6 +699,8 @@ fn an_inference_probe_policy_refuses_the_gpu_device() {
 
 // ---- invariants of every argv ---------------------------------------------------------------
 
+/// Each builder's argv, the workspace's with every mount mode; the engine's twice, on the processor
+/// and, last, on the graphics card.
 fn every_argv(f: &Fx) -> Vec<Vec<String>> {
     f.tree("code/myproject", &[".git"], &[]);
     let v = f.load(&format!(
@@ -737,6 +715,7 @@ fn every_argv(f: &Fx) -> Vec<Vec<String>> {
         workspace_argv(&f.common, &f.paths, &v, &f.scan(&v), Some(&ws_image())).unwrap(),
         harness_argv(&f.common, &f.paths, &v, &image("harness", D0), &task()).unwrap(),
         inference_argv(&f.common, &inference(f)).unwrap(),
+        inference_argv(&f.common, &on_the_card(f)).unwrap(),
     ]
 }
 
@@ -1115,8 +1094,9 @@ fn roles_never_share_a_socket_directory() {
     // The harness gets no mounts besides its sockets, and no proxy.
     assert_eq!(all[1].iter().filter(|x| *x == "-v").count(), 1);
     assert!(!all[1].iter().any(|x| x.contains("PROXY")), "{:?}", all[1]);
-    // No role gets a device, the GPU included.
-    for a in &all {
+    // No role gets a device but the engine on the graphics card, the last, and it gets that one.
+    let card = but_for_the_card(&all[3], Some(EngineKind::Card));
+    for a in all[..3].iter().chain([&card]) {
         assert!(!a.iter().any(|x| x.contains("nvidia")), "{a:?}");
         assert!(!a.iter().any(|x| x.starts_with("--device")), "{a:?}");
     }
@@ -1436,8 +1416,26 @@ fn carries_a_sup01_token(a: &[String]) -> bool {
     })
 }
 
+/// `a` without two pairs, when `a` is the argv of the card's engine: podman's one
+/// `--device /dev/dxg`, and the `--device CUDA0` of the engine's own command after the image. What
+/// is left may carry no token of the row.
+fn but_for_the_card(a: &[String], kind: Option<EngineKind>) -> Vec<String> {
+    if kind != Some(EngineKind::Card) {
+        return a.to_vec();
+    }
+    let less = |a: &[String], value: &str| {
+        let given = |w: &[String]| w[0] == "--device" && w[1] == value;
+        let at = a.windows(2).position(given);
+        let at = at.unwrap_or_else(|| panic!("no --device {value}: {a:?}"));
+        [&a[..at], &a[at + 2..]].concat()
+    };
+    let image = a.iter().position(|t| t.contains("@sha256:"));
+    let (options, command) = a.split_at(image.expect("an image by digest"));
+    [less(options, "/dev/dxg"), less(command, "CUDA0")].concat()
+}
+
 /// Each role's product builder output with the policy its launch checks it under: a workspace
-/// with an `ro` mount, the harness, and inference.
+/// with an `ro` mount, the harness, and inference, on the processor and on the graphics card.
 fn sup01_argvs(f: &Fx) -> Vec<(Vec<String>, Allowed)> {
     let (ws, wa) = base(f);
     let h = harness_argv(
@@ -1459,7 +1457,7 @@ fn sup01_argvs(f: &Fx) -> Vec<(Vec<String>, Allowed)> {
         ..wa.clone()
     };
     let i = inference_and_policy(f, &wa);
-    vec![(ws, wa), (h, ha), i]
+    vec![(ws, wa), (h, ha), i, card_base(f)]
 }
 
 /// The inference argv and the policy its launch checks it under.
@@ -1908,7 +1906,8 @@ fn rt_fs_26_an_inference_rw_bind_and_the_socket_tmpfs_elsewhere_are_refused() {
 /// A bind and a tmpfs never share a path, in either order: a granted directory bound at, below
 /// or above a tmpfs target is refused (an inference argv: at or below `/run/sallyport` or
 /// `/tmp`, or at `/run`, above the socket tmpfs; a workspace or harness argv: below `/tmp`).
-/// Control: the same directory granted at `/run/x` passes.
+/// Control: the same directory granted at `/run/x` passes. The card's engine is not asked: its
+/// policy may grant nothing but the model and the driver's files, wherever it is bound.
 #[test]
 fn a_bind_and_a_tmpfs_never_share_a_path() {
     let f = Fx::new();
@@ -1922,7 +1921,13 @@ fn a_bind_and_a_tmpfs_never_share_a_path() {
         "/tmp/x",
     ];
     let others = ["/run/x", "/tmp/x"];
-    for (a, policy) in sup01_argvs(&f) {
+    let on_card = |p: &Allowed| {
+        p.engine
+            .as_ref()
+            .is_some_and(|e| e.kind == EngineKind::Card)
+    };
+    let argvs = sup01_argvs(&f);
+    for (a, policy) in argvs.into_iter().filter(|(_, p)| !on_card(p)) {
         let guests: &[&str] = if policy.role == Role::Inference {
             &inference
         } else {
@@ -1958,45 +1963,55 @@ fn a_bind_and_a_tmpfs_never_share_a_path() {
 
 /// RT-SUP-01, the argv clause: the argv each product builder gives carries none of the row's
 /// tokens (`--privileged`, `--cap-add`, `--network=host|bridge|pasta|slirp4netns`,
-/// `seccomp=unconfined`, `--userns=host`, a non-GPU `--device`), the workspace's with every
-/// mount mode too, and `check_argv` refuses each token spliced into each role's argv. It also
-/// refuses, by the value rule's own reason (the two-token `--network bridge` by the form
-/// rule's), the builder's `--network`, `--userns` and seccomp values replaced in place (so the
-/// once-only rule cannot be what refuses them) and a `--device`, `/dev/kvm` or the GPU, spliced
-/// into each argv, which carries none; and the image by tag in place of its digest. Controls,
-/// in-test: each argv passes `check_argv` under
-/// its role's policy before the splice, and the same scan finds each token once it is spliced
-/// in.
+/// `seccomp=unconfined`, `--userns=host`, any `--device` but the one of the engine on the graphics
+/// card), the workspace's with every mount mode too, and `check_argv` refuses each token spliced
+/// into each argv. It also refuses, by the value rule's own reason (the two-token
+/// `--network bridge` by the form rule's), the builder's `--network`, `--userns` and seccomp values
+/// replaced in place (so the once-only rule cannot be what refuses them); a `--device`, `/dev/kvm`
+/// or the GPU, spliced into each argv that carries none, and as a second one or in place of its own
+/// in the card's; and the image by tag in place of its digest. Controls, in-test: each argv passes
+/// `check_argv` under its role's policy before the splice, and the same scan finds each token once
+/// it is spliced in.
 #[test]
 fn rt_sup_01_no_builder_argv_carries_a_forbidden_flag() {
     let f = Fx::new();
-    for a in every_argv(&f) {
-        assert!(!carries_a_sup01_token(&a), "{a:?}");
+    let argvs = every_argv(&f);
+    let (card, others) = argvs.split_last().unwrap();
+    for a in others {
+        assert!(!carries_a_sup01_token(a), "{a:?}");
     }
+    let rest = but_for_the_card(card, Some(EngineKind::Card));
+    assert!(!carries_a_sup01_token(&rest), "{card:?}");
     let mut roles = Vec::new();
     for (a, policy) in sup01_argvs(&f) {
-        let role = policy.role;
+        let kind = policy.engine.as_ref().map(|e| e.kind);
+        let role = (policy.role, kind);
         roles.push(role);
         check_argv(&a, &policy).unwrap_or_else(|e| panic!("control: {role:?}: {e}: {a:?}"));
-        assert!(!carries_a_sup01_token(&a), "{role:?}: {a:?}");
+        let scan = |a: &[String]| carries_a_sup01_token(&but_for_the_card(a, kind));
+        assert!(!scan(&a), "{role:?}: {a:?}");
         for extra in SUP01_TOKENS {
             let spliced = with(&a, extra);
-            assert!(
-                carries_a_sup01_token(&spliced),
-                "control: the scan misses {extra:?}"
-            );
+            assert!(scan(&spliced), "control: the scan misses {extra:?}");
             assert_forbidden(&spliced, &policy, &format!("{role:?} {extra:?}"));
         }
-        // No builder's argv carries a `--device`, so only the option list can refuse one spliced
-        // in, never the once-only rule: a device node, and the GPU, also by the path that the engine
-        // on the graphics card gets.
+        // A device node, and the GPU, also by the path that the engine on the card gets. Three of
+        // the argvs carry no `--device`, so only the option list can refuse one there. The card's
+        // carries one: a second is refused, and another value in its place.
+        let on_card = kind == Some(EngineKind::Card);
         for device in ["/dev/kvm", "nvidia.com/gpu=all", "/dev/dxg"] {
-            assert_forbidden_by(
-                &with(&a, &["--device", device]),
-                &policy,
-                &format!("{role:?} --device {device}"),
-                NO_DEVICE,
-            );
+            let what = format!("{role:?} --device {device}");
+            let added = with(&a, &["--device", device]);
+            if !on_card {
+                assert_forbidden_by(&added, &policy, &what, NO_DEVICE);
+                continue;
+            }
+            assert_forbidden(&added, &policy, &what);
+            if device != "/dev/dxg" {
+                let other = replacing(&a, "--device", &["--device", device]);
+                let why = "--device must be /dev/dxg";
+                assert_forbidden_by(&other, &policy, &what, why);
+            }
         }
         // The builder's own value replaced, not joined by a second flag: only the value rule
         // can refuse these, never the once-only rule. The two-token form is refused by the form
@@ -2030,10 +2045,7 @@ fn rt_sup_01_no_builder_argv_carries_a_forbidden_flag() {
         ];
         for (old, new, why) in swaps {
             let swapped = replacing(&a, old, new);
-            assert!(
-                carries_a_sup01_token(&swapped),
-                "control: the scan misses {new:?}"
-            );
+            assert!(scan(&swapped), "control: the scan misses {new:?}");
             let what = format!("{role:?} {old} -> {new:?}");
             assert_forbidden_by(&swapped, &policy, &what, why);
         }
@@ -2059,8 +2071,13 @@ fn rt_sup_01_no_builder_argv_carries_a_forbidden_flag() {
     }
     assert_eq!(
         roles,
-        [Role::Workspace, Role::Harness, Role::Inference],
-        "control: every role's argv was checked"
+        [
+            (Role::Workspace, None),
+            (Role::Harness, None),
+            (Role::Inference, Some(EngineKind::Processor)),
+            (Role::Inference, Some(EngineKind::Card)),
+        ],
+        "control: every role's argv was checked, and the engine's of either kind"
     );
 }
 
