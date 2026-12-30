@@ -53,7 +53,7 @@ Everything that does not serve that sentence is v2+.
 - Markdown rendering sanitized; strict CSP; UI reaches nothing but `sallyd`
 
 ### Ops
-- `sally doctor` + `install.sh` (checks Podman, crun, cgroup v2, NVIDIA CDI, generates CDI spec)
+- `sally doctor` + `install.sh` (checks Podman, crun, cgroup v2, the graphics card as WSL gives it)
 - Linux `.deb` + AppImage; "Windows via WSL2" docs
 - `SECURITY.md`, `THREAT_MODEL.md`, README with the invariant list
 

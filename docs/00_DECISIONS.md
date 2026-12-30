@@ -33,6 +33,10 @@ already that user". Daemonless means `sallyd` spawns containers directly and not
 host exposes a privileged socket. Docker Engine was the fallback had the M0 spike failed; v1 does
 not abstract over both engines.
 
+*Changed since: the card does not come through CDI. The engine gets the device `/dev/dxg` and five
+files of the driver, each checked, and podman reads no CDI spec (`ARCHITECTURE.md` §3.3). V2 below
+records what the spike measured; `scripts/doctor.sh` now looks for the device and the five files.*
+
 ## D4. Platform — Linux first, Windows via WSL2
 
 The Tauri app runs inside WSL and displays through WSLg. This is honest about what the sandbox is

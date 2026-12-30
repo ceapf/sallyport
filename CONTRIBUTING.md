@@ -146,7 +146,8 @@ Container tests are run-scoped (`scripts/test-run.sh`), so two worktrees may run
   `docs/ARCHITECTURE.md §3` omits it on purpose.
 - Resource limits need cgroup v2. If `podman info` reports v1, `sally doctor` must fail — Podman
   drops `--memory`/`--pids-limit` silently on v1. RT-AG-09 is blocked, never skipped, until v2.
-- The NVIDIA CDI spec is auto-generated at `/var/run/cdi/nvidia.yaml`; never generate a second one.
+- The graphics card does not come through CDI: the engine gets one device and five driver files
+  (`docs/ARCHITECTURE.md §3.3`), and podman reads no CDI spec of the host.
 - A mount made inside `podman unshare` persists in the rootless pause namespace, so every later
   podman call sees it. Always `podman unshare umount` it. `CONTAINERS_CONF` replaces (does not
   merge) the system and user `containers.conf` on 4.9.3.
