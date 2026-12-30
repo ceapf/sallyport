@@ -282,7 +282,7 @@ async fn a_create_without_a_library_model_is_refused_the_card_too() {
 /// when its `model.ref` is wrong too. Control: with a memory and the model on the list the image is
 /// asked for, and with one the library.
 #[tokio::test]
-async fn the_card_is_refused_by_the_settings_before_the_hash() {
+async fn rt_gpu_12_the_card_is_refused_by_the_settings_before_the_hash() {
     let m = (sha(b"absent"), sha(b"templates"));
     let other = sha(b"another model");
     let all = "  gpu_layers: all\n";
@@ -358,7 +358,7 @@ async fn an_engine_never_gets_the_other_kinds_image() {
 /// before the entry is written. Control: `auto` starts the same model on the processor, whatever
 /// the settings.
 #[tokio::test]
-async fn a_listed_model_is_started_on_the_card_within_its_memory() {
+async fn rt_gpu_08_a_listed_model_is_started_on_the_card_within_its_memory() {
     let bytes = gguf("card");
     // A host's share is 12 GiB here, and this one needs 13.
     let large = gguf_sized(

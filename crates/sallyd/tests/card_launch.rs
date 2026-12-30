@@ -15,15 +15,18 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use sallyd::sandbox::card::{Card, CardError, Looking};
-use sallyd::sandbox::{EngineKind, ImageRef, InstanceClaimError, LaunchError};
+use sallyd::sandbox::{
+    Engine, EngineKind, ImageRef, InstanceClaimError, LaunchError, SessionDirs, inference_argv,
+};
 
 mod common;
-use common::card::{DRIVER, made_up};
+use common::card::{DRIVER, card_with, made_up};
 use common::container::*;
 
 /// The label of the card's engine image.
@@ -116,7 +119,7 @@ fn counted(_: &Looking) -> Result<Card, CardError> {
 /// engine never goes on with the processor instead. It is looked for only in a live session, and
 /// never for an engine on the processor, which launches: the control.
 #[test]
-fn a_card_that_cannot_be_used_is_refused_before_anything_is_made() {
+fn rt_gpu_06_a_card_that_cannot_be_used_is_refused_before_anything_is_made() {
     let (dir, _cleanup) = scratch("none");
     rt().block_on(async {
         let x = Lx::with_podman_and_card(|real| cardless_podman(&dir, real), counted);
@@ -376,6 +379,106 @@ async fn slot_is_free(x: &Lx, sid: &str) {
         !matches!(e, LaunchError::Instance(InstanceClaimError::Busy(_))),
         "the slot is not free: {e:?}"
     );
+}
+
+/// The calls to the device that the filter of the card's engine lets through, by hand
+/// (`docs/dev/PROBE_NOTES.md`): each number's whole, in the order the probe goes through them.
+const DEVICE_CALLS: [&str; 19] = [
+    "0xc0044705",
+    "0xc00c4749",
+    "0xc0184709",
+    "0xc0184713",
+    "0xc0184720",
+    "0xc0184736",
+    "0xc018473e",
+    "0xc0204707",
+    "0xc020470d",
+    "0xc0284704",
+    "0xc030470b",
+    "0xc0304718",
+    "0xc038470a",
+    "0xc0384734",
+    "0xc0404702",
+    "0xc0484706",
+    "0xc0484708",
+    "0xc0604710",
+    "0xc068470c",
+];
+
+/// Of the podman options of `argv`, before its image, the device and the driver's files are left
+/// out: this host may have neither.
+fn cardless(argv: Vec<String>) -> Vec<String> {
+    let image = argv
+        .iter()
+        .position(|a| ImageRef::parse(a).is_ok())
+        .unwrap();
+    let (mut kept, mut options) = (Vec::new(), argv[..image].iter());
+    while let Some(option) = options.next() {
+        let paired = matches!(option.as_str(), "--device" | "-v");
+        let value = paired.then(|| options.next().unwrap());
+        let gone = value.is_some_and(|v| v == "/dev/dxg" || v.starts_with("/usr/lib/wsl/"));
+        if !gone {
+            kept.push(option.clone());
+            kept.extend(value.cloned());
+        }
+    }
+    assert_eq!(
+        kept.len() + 2 * 6,
+        image,
+        "one device and five files: {argv:?}"
+    );
+    kept.extend_from_slice(&argv[image..]);
+    kept
+}
+
+/// RT-GPU-05, the filter of the engine on the graphics card, as far as it shows without a card: in
+/// a container with that engine's own argv, less the device and the driver's files, `ioctl` is
+/// called on a descriptor that does not exist, where the kernel itself says 9. Of every number of
+/// the device's type exactly the nineteen get that far, and every other one ends in the filter
+/// (38). `0x5410`, which the container's init asks, gets the filter's own 25, and the terminal's
+/// other calls 38. The filter compares the 32 bits that the kernel reads: with a bit above them a
+/// listed number still passes and another one does not. Control, first: the same probe on the host,
+/// with no filter, gets 9 for every one of them.
+#[test]
+fn rt_gpu_05_the_cards_filter_lets_nineteen_calls_of_the_device_through() {
+    const ALL: [(&str, &str); 7] = [
+        ("ioctl 0x5410", "errno=25"),
+        ("ioctl 0x5401", "errno=38"),
+        ("ioctl 0x5412", "errno=38"),
+        ("ioctl 0xc0404702", "errno=9"),
+        ("ioctl 0xc0404703", "errno=38"),
+        ("ioctl 0x7fffffffc0404702", "errno=9"),
+        ("ioctl 0x7fffffffc0404703", "errno=38"),
+    ];
+    rt().block_on(async {
+        let x = Lx::new();
+        let probe = x.f.root.join("probe");
+        probe_binary(&probe);
+        let on_host = |call: &str| {
+            let out = Command::new(&probe).args(call.split(' ')).output().unwrap();
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        for (call, _) in ALL {
+            assert_eq!(on_host(call), "errno=9", "control: {call}");
+        }
+        let every = on_host("ioctls 0x47");
+        assert_eq!(every.lines().last(), Some("count 16777216"), "control");
+
+        let paths = x.paths("card-filter");
+        let dirs = SessionDirs::create(&paths, &x.xdg, &[], 0).unwrap();
+        let mut spec = engine_spec(paths.id().as_str(), x.model().bind());
+        spec.engine = Engine::Card(Box::new(card_with(DRIVER)));
+        let argv = inference_argv(&x.common_args(&dirs), &spec).unwrap();
+        let id = x.create_and_start(cardless(argv)).await;
+        for (call, want) in ALL {
+            let (_, got) = exec_in(&id, &["sh", "-c", &format!("{PROBE} {call}")]);
+            assert_eq!(got.trim(), want, "{call}");
+        }
+        let (_, got) = exec_in(&id, &["sh", "-c", &format!("{PROBE} ioctls 0x47")]);
+        let mut want = DEVICE_CALLS.map(|n| format!("{n} errno=9")).to_vec();
+        want.push("count 19".to_owned());
+        assert_eq!(got.lines().collect::<Vec<_>>(), want);
+    });
 }
 
 /// A digest-pinned image that is not in local storage.

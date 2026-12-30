@@ -1139,7 +1139,7 @@ fn summary_of_chat_only() {
 /// The graphics card is asked for by `all` alone, and a number above 0 is refused at the start:
 /// each has one line, right after the model's. `auto` and 0 are the processor and say nothing.
 #[test]
-fn summary_names_the_graphics_card_only_when_it_is_asked_for() {
+fn rt_gpu_13_the_summary_names_the_graphics_card_only_when_it_is_asked_for() {
     let f = Fixture::new();
     let said = |more: &str| summary(&f.load(more).unwrap().manifest);
     let plain = said("");

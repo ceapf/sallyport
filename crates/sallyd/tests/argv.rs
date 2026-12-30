@@ -418,7 +418,7 @@ const NO_MOUNT: &str = "podman option --mount is not allowed here";
 /// source or target; and `--device`, beside it and in its place, whatever its value. Control: the
 /// builder's argv passes.
 #[test]
-fn the_cards_engine_has_the_one_device_by_the_one_mount() {
+fn rt_gpu_03_the_cards_engine_has_the_one_device_by_the_one_mount() {
     let f = Fx::new();
     let (a, policy) = card_base(&f);
     check_argv(&a, &policy).unwrap();
@@ -483,7 +483,7 @@ fn the_cards_engine_has_the_one_device_by_the_one_mount() {
 /// It has all five files, each read-only at its own path. Refused: a file missing, writable,
 /// elsewhere, or a sixth. Control: the builder's argv passes.
 #[test]
-fn the_cards_engine_has_the_five_files_exactly() {
+fn rt_gpu_03_the_cards_engine_has_the_five_files_exactly() {
     let f = Fx::new();
     let (a, policy) = card_base(&f);
     check_argv(&a, &policy).unwrap();
