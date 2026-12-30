@@ -18,7 +18,7 @@ use super::{
 };
 use crate::sandbox::commands::rm_args;
 use crate::sandbox::ending::{Ending, Stand};
-use crate::sandbox::floor_threads::Floor;
+use crate::sandbox::floor_threads::{Floor, READER_GRACE};
 use crate::sandbox::harness_exit::HarnessInit;
 use crate::sandbox::orphans::{
     Orphan, not_removed, orphans, ps_args, removal_entry, removal_failed_entry,
@@ -729,8 +729,9 @@ impl Launcher {
     }
 
     /// The end of a session whose container is gone, whichever way the stop learned it. Nothing
-    /// is left to watch, and no client is left for the proxy, whose open tunnels end with
-    /// `session-stopped`. Until here a failed stop hands the handle back alive, so the policy
+    /// is left to watch: the thread that read the free space is told to end and has
+    /// [`READER_GRACE`] for it, beside the proxy's end. No client is left for the proxy, whose open
+    /// tunnels end with `session-stopped`. Until here a failed stop hands the handle back alive, so the policy
     /// holds while the container may still exist. Then the last operation ends, the scratch goes,
     /// and the folders are released, also when the scratch could not be removed. A second call
     /// does only what is left.
@@ -738,11 +739,23 @@ impl Launcher {
     /// # Errors
     /// When the scratch could not be removed.
     async fn release_gone(&self, r: &mut Running) -> Result<(), LaunchError> {
-        drop(r.watchdog.take());
-        if let Some(egress) = r.egress.take() {
-            let left = egress.shutdown().await;
-            self.egress_left(r.paths.id().as_str(), left);
-        }
+        let id = r.paths.id().as_str();
+        // The watch is over here, before anything is waited for.
+        let reader = r.watchdog.take().map(|w| w.end(READER_GRACE));
+        let reader = async {
+            if let Some(ended) = reader
+                && !ended.await
+            {
+                self.reader_left(id);
+            }
+        };
+        let egress = r.egress.take();
+        let proxy = async {
+            if let Some(egress) = egress {
+                self.egress_left(id, egress.shutdown().await);
+            }
+        };
+        tokio::join!(reader, proxy);
         self.operations_ended(r).await;
         let cleaned = self.remove_scratch(&r.paths).await;
         self.sessions.release(r.paths.id().as_str());

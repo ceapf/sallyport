@@ -1,24 +1,27 @@
-//! The threads that own a sandbox's streams (`egress::thread` for a workspace's, `infer_thread.rs`
-//! for an inference instance's), counted until each has ended.
+//! Threads that the kernel can hold, counted until each has ended: those that own a sandbox's
+//! streams (`egress::thread` for a workspace's, `infer_thread.rs` for an inference instance's), and
+//! the reader of every session's floor (`floor_threads.rs`). The one that writes the note of a
+//! floor's act can wait for a disk too, and is not counted (TODO(#651)).
 //!
-//! A thread can wait in the kernel for as long as the close of something a sandbox sent it takes,
-//! and nothing can end it then. So a session lets go of its workspace's thread after a limit, and
-//! of its instance's once that container is gone, and the thread stays behind: counted from that
-//! moment, and with it the session's descriptors, some of which it may still hold. With
-//! [`MAX_STUCK_THREADS`] of them no session that needs such a thread starts, and no instance.
-//! The live sessions are left alone: ending them would only add to the number.
+//! The first two can wait in the kernel for as long as the close of something a sandbox sent them
+//! takes, the reader for as long as a filesystem does not answer, and nothing can end them then. So
+//! a session lets go of its workspace's thread and of its floor's reader after a limit, and of its
+//! instance's once that container is gone, and the thread stays behind: counted from that moment,
+//! and with it the session's descriptors, some of which it may still hold. With
+//! [`MAX_STUCK_THREADS`] of them no session starts, since each has a floor, and no instance. The
+//! live sessions are left alone: ending them would only add to the number.
 //!
-//! Nobody waits for the end of an instance's thread, so one that nothing holds counts too, for the
-//! moment its end takes: a session can be refused then with one less really held, and that
-//! instance's session keeps its descriptors as long.
+//! Nobody waits for the end of an instance's thread, nor for that of the reader of a launch that
+//! failed, so one that nothing holds counts too, for the moment its end takes: a session can be
+//! refused then with one less really held, and the thread's session keeps its descriptors as long.
 //!
 //! Pure bookkeeping, under the lock of [`super::Sessions`].
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
-/// Threads left behind at which no further session with one starts. Together with those of the live
-/// sessions (`budget::MAX_LIVE_SESSIONS`), one of which has an instance, there are at most 72.
+/// Threads left behind at which no further session starts. Together with those of the live sessions
+/// (`budget::MAX_LIVE_SESSIONS`), two each and the instance's of one, there are at most 136.
 pub const MAX_STUCK_THREADS: usize = 8;
 
 /// A session refused because too many threads were left behind (reason `stuck-threads`): in
@@ -26,16 +29,16 @@ pub const MAX_STUCK_THREADS: usize = 8;
 /// of a session with a model exists.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error(
-    "{left} threads of ended sessions still wait for the kernel to close what their sandboxes had \
-     sent, and at {MAX_STUCK_THREADS} no session with network access or a model starts (wait for \
-     them; if a disk hangs, restart the machine); they are of {}",
+    "{left} threads of ended sessions still wait for the kernel, and at {MAX_STUCK_THREADS} no \
+     session starts (wait for them; if a disk hangs, restart the machine); they are of {}",
     .sessions.join(", ")
 )]
 pub struct StuckThreads {
     /// The threads left behind.
     pub left: usize,
-    /// The sessions they were of, each once. An instance's thread that waits for good is told
-    /// nowhere else. Last in the text, which its entry cuts at a fixed length.
+    /// The sessions they were of, each once. An instance's thread that waits for good, or the
+    /// reader of a launch that failed, is told nowhere else. Last in the text, which its entry cuts
+    /// at a fixed length.
     pub sessions: Vec<String>,
 }
 
@@ -74,7 +77,7 @@ pub(crate) struct Freed {
 }
 
 impl Threads {
-    /// Whether one more session with a thread may start.
+    /// Whether one more session, or an instance, may start.
     ///
     /// # Errors
     /// [`StuckThreads`] when [`MAX_STUCK_THREADS`] are left behind.
@@ -113,11 +116,13 @@ impl Threads {
         n
     }
 
-    /// Its session lets go of thread `n` at `now`: it is left behind, unless it has ended.
-    pub(crate) fn leave(&mut self, n: u64, now: Instant) {
-        if let Some(t) = self.running.get_mut(&n) {
-            t.left.get_or_insert(now);
-        }
+    /// Its session lets go of thread `n` at `now`: whether it is left behind, or has ended.
+    pub(crate) fn leave(&mut self, n: u64, now: Instant) -> bool {
+        let Some(t) = self.running.get_mut(&n) else {
+            return false;
+        };
+        t.left.get_or_insert(now);
+        true
     }
 
     /// `session` is released with `fds` descriptors: how many of them are free now. All, unless a
@@ -190,8 +195,8 @@ mod tests {
         assert_eq!(t.left(), 0);
     }
 
-    /// A session may have two threads, its workspace's and its instance's: whichever ends last gives
-    /// the descriptors back, and all of them.
+    /// A session may have more than one thread, its workspace's and its floor's: whichever ends last
+    /// gives the descriptors back, and all of them.
     #[test]
     fn the_last_of_a_sessions_threads_gives_its_descriptors_back() {
         let now = Instant::now();
@@ -241,7 +246,7 @@ mod tests {
             text.ends_with("are of s-0, s-1, s-2, s-3, s-4, s-5, s-6"),
             "{text}"
         );
-        assert!(text.contains("network access or a model"), "{text}");
+        assert!(text.contains("at 8 no session starts"), "{text}");
         assert!(text.contains("wait for them"), "{text}");
         assert!(text.contains("restart the machine"), "{text}");
         assert_eq!(MAX_STUCK_THREADS, 8);

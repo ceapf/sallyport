@@ -820,7 +820,7 @@ mod tests {
     use crate::rpc::listen::STOP_GRACE as LISTENER_STOP_GRACE;
     use crate::sandbox::{
         BACKSTOP_GRACE, END_WAIT, ENTRIES_WAIT, EVENTS_TIMEOUT, LONGEST_STOP, PODMAN_TIMEOUT,
-        RM_ATTEMPTS, RM_RETRY, START_GRACE, WALK_DEADLINE,
+        READER_GRACE, RM_ATTEMPTS, RM_RETRY, START_GRACE, WALK_DEADLINE,
     };
     use crate::session::exit::EXIT_POLL;
     use crate::session::instance::INSTANCE_WAIT;
@@ -850,7 +850,8 @@ mod tests {
     /// - `STOP_ATTEMPTS - 1` pauses of [`STOP_RETRY`];
     /// - the egress server's stop grace, then its wait for the entries still asked for, both after
     ///   the container is gone. The wait for the thread of `net.sock` ([`THREAD_GRACE`]) runs beside
-    ///   the second and adds no term while it is at most that, which the test asserts.
+    ///   the second and adds no term while it is at most that, which the test asserts; and so does
+    ///   the wait for the floor's reader ([`READER_GRACE`]), beside both.
     ///
     /// A session with an inference instance reads its engine's counters twice before either
     /// removal begins: before the seal, and with the try at the instance's entries after it. One
@@ -882,6 +883,11 @@ mod tests {
         assert!(
             THREAD_GRACE <= EGRESS_ENTRY_GRACE,
             "{THREAD_GRACE:?} > {EGRESS_ENTRY_GRACE:?}"
+        );
+        // Also for a session without a proxy, whose sum counts the proxy's waits all the same.
+        assert!(
+            READER_GRACE <= EGRESS_STOP_GRACE,
+            "{READER_GRACE:?} > {EGRESS_STOP_GRACE:?}"
         );
         let reading = EVENTS_TIMEOUT * 3;
         // Before any removal begins.

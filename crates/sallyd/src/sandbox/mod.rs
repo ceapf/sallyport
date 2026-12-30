@@ -87,7 +87,7 @@ pub(crate) use launch::{
 #[cfg(test)]
 pub(crate) use limit::tests as limit_kit;
 pub use overlap::{
-    Claim, Conflict, HarnessClaimError, InstanceClaimError, Needs, ReserveError, Sessions, claims,
+    Claim, Conflict, HarnessClaimError, InstanceClaimError, ReserveError, Sessions, claims,
 };
 pub(crate) use overlap::{ModelRefusal, RoleState, ThreadHeld, ThreadRuns};
 pub use podman::{PODMAN_PATH_VAR, Podman, PodmanError, PodmanHost};
@@ -106,6 +106,7 @@ pub use unload::{UNLOAD_EVENT, UnloadReason};
 pub(crate) use {
     argv::{BACKSTOP_GRACE, LONGEST_STOP},
     commands::{PODMAN_TIMEOUT, RM_ATTEMPTS, RM_RETRY},
+    floor_threads::READER_GRACE,
     launch::START_GRACE,
     patience::ENTRIES_WAIT,
     stage::WALK_DEADLINE,

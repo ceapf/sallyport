@@ -47,13 +47,14 @@ use crate::egress::net::{
 };
 
 use super::argv::workspace_build;
+use super::budget::session_cost;
 use super::dirs::{DirError, MadeDirs, SessionDirs, staged_indices};
 use super::disk::DiskFloor;
 use super::ending::{Ending, Endings, Handing, Heard, Stand};
 use super::floor_threads::Floor;
 use super::images::Chosen;
 use super::oci::intent::Built;
-use super::overlap::{ModelRefusal, Needs, RoleWork, Sessions, claims};
+use super::overlap::{ModelRefusal, RoleWork, Sessions, claims};
 use super::podman::Podman;
 use super::scan::{LaunchScan, ScanLimits, scan_mounts};
 use super::storage::StorageCheck;
@@ -567,8 +568,9 @@ impl Launcher {
         self.sessions.admits_model(workspace, engine, host)
     }
 
-    /// How many threads of ended sessions wait for the kernel now, those of a `net.sock` and those
-    /// of an `infer.sock` (RT-NET-15). Shutdown says it, and waits for none.
+    /// How many threads of ended sessions wait for the kernel now: those of a `net.sock` and of an
+    /// `infer.sock` (RT-NET-15), and the readers of their floors. Shutdown says it, and waits for
+    /// none.
     #[must_use]
     pub fn threads_left(&self) -> usize {
         self.sessions.threads_left()
@@ -838,6 +840,17 @@ impl Launcher {
         }
     }
 
+    /// The oplog line for the reader of a stopped session's floor that had not ended when the stop
+    /// went on.
+    pub(super) fn reader_left(&self, sid: &str) {
+        self.oplog.warn(
+            "sandbox",
+            "a stopped session's reader of the free space has not ended: it is left behind, and \
+             counted",
+            &[("session", sid)],
+        );
+    }
+
     pub(super) async fn audit(
         &self,
         entry: NewEntry,
@@ -980,9 +993,9 @@ impl Launcher {
     async fn admit_workspace(&self, req: &WorkspaceRequest) -> Result<Chosen, LaunchError> {
         let image = req.image()?;
         let v = Arc::clone(&req.manifest);
-        let needs = Needs::of(&req.manifest.manifest().network);
+        let fds = session_cost(req.manifest.manifest().network.max_connections);
         let c = blocking(move || claims(&v).map_err(LaunchError::Claims)).await?;
-        self.sessions.reserve(req.paths.id().as_str(), c, needs)?;
+        self.sessions.reserve(req.paths.id().as_str(), c, fds)?;
         Ok(image)
     }
 

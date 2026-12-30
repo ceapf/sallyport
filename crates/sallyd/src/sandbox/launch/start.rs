@@ -865,10 +865,11 @@ impl Launcher {
     ) -> Result<Floor, LaunchError> {
         let sid = subject.id().as_str().to_owned();
         let ending = self.ending(&sid);
+        let counted = self.sessions.thread_of(&sid);
         let of = Floored { sid, level, ending };
         let gauge = plan.stage.map(Arc::new);
         let watched = (plan.watched, self.disk_floor);
-        Floor::start(self.scribe(), of, watched, gauge, freezer, &crash)
+        Floor::start(self.scribe(), of, watched, gauge, freezer, &crash, counted)
     }
 
     /// Step 2 (RT-FS-02): the mount-link probe, created, inited, read, walked and then

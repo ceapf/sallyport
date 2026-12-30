@@ -85,6 +85,8 @@ struct Told {
     slot: Option<Arc<Slot>>,
     acted: Mutex<Vec<Held>>,
     again: Mutex<Vec<Held>>,
+    /// The number that each of `again` came with.
+    kills: Mutex<Vec<u32>>,
     before: Mutex<Vec<Option<Breach>>>,
 }
 
@@ -99,8 +101,9 @@ impl Tell for Told {
         self.acted.lock().unwrap().push(held);
     }
 
-    fn again(&self, held: Held, _: u32) {
+    fn again(&self, held: Held, kills: u32) {
         self.again.lock().unwrap().push(held);
+        self.kills.lock().unwrap().push(kills);
     }
 }
 
@@ -262,7 +265,8 @@ fn a_repeated_kill_is_told_ever_less_often() {
     judge(&rx, &hold, &slot, &tell, &times);
     let killed = hold.did().iter().filter(|d| **d == "kill").count();
     assert_eq!(killed, 101, "the last found it gone");
-    assert_eq!(tell.again.lock().unwrap().len(), 13);
+    let told: Vec<u32> = (1..=10).chain([20, 40, 80]).collect();
+    assert_eq!(*tell.kills.lock().unwrap(), told);
 }
 
 /// The end of the watch ends the judge while it waits for the session's end.

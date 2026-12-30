@@ -6,7 +6,7 @@
 //! - The **reader** ([`read_on`]) looks at every watched filesystem, hands on what it saw and
 //!   waits [`Times::poll`]. A `statfs` can hang (a network filesystem under an `rw` mount), and
 //!   then this thread hangs with it: of the session it holds the watched descriptors and the
-//!   stage's account, and nothing of its container.
+//!   stage's account, and nothing of its container. So it is counted (`threads.rs`).
 //! - The **judge** ([`judge`]) waits for the reader. Below the floor, on a reading that failed, and
 //!   when none came for 5 s, it acts: it freezes the container through its scope cgroup
 //!   (`freezer.rs`) and, when that is refused or not confirmed within [`Times::confirm`], kills
