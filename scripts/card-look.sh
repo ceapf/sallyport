@@ -4,7 +4,8 @@
 #
 # It only looks. It starts no container, downloads nothing, opens neither the device nor a file and
 # runs nothing of the driver's. `sallyd` checks more when it starts an engine on the card: owners,
-# modes, mounts and what the files hold. tests/scripts/card_look_test.sh holds both to be true.
+# modes, mounts and what the files hold. tests/scripts/card_look_test.sh tests what it answers, and
+# that no line of it names a device option or a tool of the driver's.
 #
 # Usage: scripts/card-look.sh [<device> <wsl folder>]
 #   Prints one line. Exit status: 0 when all of it is there, 1 when not, 64 for a wrong use.
@@ -19,11 +20,12 @@ esac
 LIB_FILES=(libdxcore.so libcuda.so.1)
 DRIVER_FILES=(libcuda.so.1.1 libnvdxgdmal.so.1 nvcubins.bin)
 
-no() { echo "$*"; exit 1; }
+no() { printf '%s\n' "$*"; exit 1; }
+shown() { printf '%q' "$1"; } # a path as text: Windows names the driver's folder
 there() { [ -e "$1" ] || [ -L "$1" ]; }
 regular() { # regular <path>: a file of its own, no link
-  there "$1" || no "$1: missing"
-  { [ -f "$1" ] && [ ! -L "$1" ]; } || no "$1: not a regular file"
+  there "$1" || no "$(shown "$1"): missing"
+  { [ -f "$1" ] && [ ! -L "$1" ]; } || no "$(shown "$1"): not a regular file"
 }
 
 there "$device" || no "$device: no such device"
@@ -35,7 +37,7 @@ drivers="$wsl/drivers"
 found=()
 for dir in "$drivers"/*; do
   if [ -L "$dir" ] || [ ! -d "$dir" ]; then continue; fi
-  [ -x "$dir" ] || no "$dir: cannot be looked into"
+  [ -x "$dir" ] || no "$(shown "$dir"): cannot be looked into"
   for name in "${DRIVER_FILES[@]}"; do there "$dir/$name" || continue 2; done
   found+=("$dir")
 done

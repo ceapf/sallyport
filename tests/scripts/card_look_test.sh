@@ -63,6 +63,16 @@ if [ "$(id -u)" != 0 ]; then
   expect 1 "$wsl/drivers/printer.inf_amd64_2: cannot be looked into"
 fi
 
+# A folder's name is shown so that a terminal does nothing with it, and on one line.
+odd=$'nv\n\e[31mred'
+fresh; mv "$driver" "$wsl/drivers/$odd"
+rm "$wsl/drivers/$odd/nvcubins.bin"; ln -s /dev/null "$wsl/drivers/$odd/nvcubins.bin"
+expect 1 "/nv\\n\\E[31mred/nvcubins.bin': not a regular file"
+if [ "$(id -u)" != 0 ]; then
+  fresh; mkdir -m 000 "$wsl/drivers/$odd"
+  expect 1 "/nv\\n\\E[31mred': cannot be looked into"
+fi
+
 # Wrong use.
 status=0; bash "$root/scripts/card-look.sh" /dev/null >/dev/null 2>&1 || status=$?
 [ "$status" = 64 ] || bad "one argument: status $status, not 64"
