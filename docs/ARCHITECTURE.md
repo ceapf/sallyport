@@ -1277,11 +1277,11 @@ request is `-32000` with `data`
     it, broken before the terminal would break it, on standard output and on standard error
     alike. A row belongs to one of the two: text of the other ends it first. When standard output
     or standard error is a terminal that tells a width under 40 columns, nothing is started: exit
-    1, before the manifest is read. One that does not tell its width counts as 40. The mark does not
-    hold against what the terminal does by itself: Enter typed while a row is open lets the next
-    text start without it (#581), the ordinary case with `--stdin`, and a terminal made narrower
-    breaks rows that are there already. A stream that is no terminal is written as it came, with
-    no mark.
+    1, before the manifest is read. One that does not tell its width counts as 40. A row can lack
+    the mark where anything but `sally` moves the cursor (a key typed there included, #581, the
+    ordinary case with `--stdin`), on a terminal made narrower, and on one that does not tell its
+    width and has under 40 columns (THREAT_MODEL §6). A stream that is no terminal is written as it
+    came, with no mark.
   - `sally run --manifest <file> [--model <name|sha256>] "<task>"` is the CLI's use of a session
     with a harness: the manifest checked, the model looked up, the consent of a launch over both
     (MANIFEST_SPEC §1.2), a bound create with the two digests shown and the task, then

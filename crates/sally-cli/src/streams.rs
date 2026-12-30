@@ -1,8 +1,8 @@
 //! What a sandbox prints on its two streams, drawn on `sally`'s own two. On a terminal each row of
-//! it is marked as it is printed ([`crate::marked`]). The mark does not hold against what the
-//! terminal does by itself: Enter typed there while a row is open (#581), or a terminal made
-//! narrower afterwards. A stream that goes anywhere else is written as it came, with no mark, so a
-//! pipe that ends on a screen shows none.
+//! it is marked as it is printed ([`crate::marked`]). A row can lack the mark where anything but
+//! `sally` moves the cursor (a key typed there included, #581), on a terminal made narrower, and on
+//! one that does not tell its width and has under 40 columns (THREAT_MODEL §6). A stream that goes
+//! anywhere else is written as it came, with no mark, so a pipe that ends on a screen shows none.
 //!
 //! The two may be one terminal. Then a row belongs to one stream: text of the other ends it first,
 //! and begins a marked row of its own.
@@ -175,8 +175,9 @@ impl<'w, 's> Streams<'w, 's> {
             Stream::Stderr => (&mut self.err, &mut self.out),
         };
         match side {
-            // TODO(#581): Enter typed on the terminal while a row is open moves its cursor, and
-            // what comes next of that row then stands on one without the mark.
+            // TODO(#581): anything but `sally` that moves the terminal's cursor (a key typed there,
+            // between two rows too; another program; Ctrl-Z and then `fg`) is not seen here, and
+            // what comes next can then stand on a row without the mark.
             Side::Marked(rows) => {
                 let ended = match other {
                     Side::Marked(other) => other.end(),

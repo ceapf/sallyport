@@ -77,12 +77,13 @@ enum Cmd {
     /// Approvals are answered in another terminal, never here: start `sally approve` there first,
     /// since while none runs each request is denied at once. The harness's output is shown as it
     /// comes. On a terminal each row is printed with a mark before it, and sally's own lines have
-    /// none; pressing Enter here while a row is open can leave the text after it without one. Off
-    /// a terminal nothing is marked: trust the exit status and `sally session changes`, not the
-    /// text. The run ends with how the harness ended and what it staged. Exit 0 means that the
-    /// harness reported it finished, not that the task was done well. Interrupting this command
-    /// stops the session. A paused reader of its output stops it too once the output has backed up
-    /// for over 10 s.
+    /// none. A row can lack the mark where anything but sally moves the cursor (a key typed here
+    /// included), on a terminal made narrower, and on one that does not tell its width and has
+    /// under 40 columns. Off a terminal nothing is marked: trust the exit status and
+    /// `sally session changes`, not the text. The run ends with how the harness ended and what it
+    /// staged. Exit 0 means that the harness reported it finished, not that the task was done well.
+    /// Interrupting this command stops the session. A paused reader of its output stops it too once
+    /// the output has backed up for over 10 s.
     Run {
         /// The manifest.
         #[arg(long)]
@@ -284,7 +285,8 @@ enum SandboxCmd {
     /// session stops when the command ends or this command is interrupted. Exits with the
     /// command's code (137 if it was killed). Approvals are answered in another terminal
     /// (`sally approve`); anything prompt-like here is the command's output. On a terminal its rows
-    /// are printed with a mark, off one they are not: the exit status and `sally audit tail` are
+    /// are printed with a mark, which a row can lack where anything but sally moves the cursor (a
+    /// key typed here included); off one they are not: the exit status and `sally audit tail` are
     /// what to trust. A paused reader gets the command killed once its output has backed up for
     /// over 10 s.
     Run {
