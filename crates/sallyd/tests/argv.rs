@@ -1755,7 +1755,8 @@ fn barred_options(command: &[String]) -> Vec<&str> {
 /// CPUs. The builder's argv ends in exactly these words after the image, and they are the
 /// command ARCHITECTURE §3.3 shows, with this launch's context and threads put in. No option
 /// that serves other models, writes slots to disk or turns the web interface on is among them.
-/// Control, in-test: the same scan finds each such option once it is spliced in, alone or with
+/// RT-GPU-14: the command on the graphics card is this one with the words that place the model
+/// there, by hand too. Control, in-test: the same scan finds each such option once it is spliced in, alone or with
 /// its value in the same word.
 #[test]
 fn rt_sup_03_the_engines_command_is_the_one_written_by_hand() {
@@ -1770,6 +1771,14 @@ fn rt_sup_03_the_engines_command_is_the_one_written_by_hand() {
     let a = inference_argv(&f.common, &spec).unwrap();
     let image = a.iter().position(|x| x == spec.image.as_str()).unwrap();
     assert_eq!(a[image + 1..], by_hand, "the builder's command");
+
+    let placed = "-ngl all --device CUDA0 --split-mode none --fit off";
+    let on_card = BY_HAND.replace("-ngl 0", placed);
+    let on_card: Vec<&str> = on_card.split_whitespace().collect();
+    let spec = on_the_card(&f);
+    let a = inference_argv(&f.common, &spec).unwrap();
+    let image = a.iter().position(|x| x == spec.image.as_str()).unwrap();
+    assert_eq!(a[image + 1..], on_card, "the card's command");
 
     let doc = include_str!("../../../docs/ARCHITECTURE.md");
     let shown: Vec<&str> = doc.split("\n  llama-server ").skip(1).collect();
