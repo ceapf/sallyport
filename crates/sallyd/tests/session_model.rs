@@ -942,8 +942,9 @@ fn leaves_through_the_relay(image: ImageRef) {
         m.limits.gap = Duration::from_secs(20);
         let s = start(&x, &reg, m).await.unwrap();
         let next = Duration::from_secs(10);
+        let (leaves, proof) = (Leaves::OnTime, Proof::Text);
         let (began, left) =
-            is_freed_by_a_harness_that_leaves(&x, &s, image, next, Proof::Text).await;
+            is_freed_by_a_harness_that_leaves(&x, &s, image, leaves, next, proof).await;
         let ended = ["cat", "/tmp/ended"];
         let (code, ended) = exec_in(&format!("sp-infer-{}", s.id), &ended);
         assert_eq!(code, 0, "{ended}");
@@ -1041,9 +1042,10 @@ fn a_model_that_thinks_is_known_by_its_tokens() {
     });
 }
 
-/// The same for a harness that leaves while the model thinks: it had the stream's first event, and
-/// the next chat is answered long before that stream would have ended: about 5 s of its 10 are
-/// left. By hand, with the broker reading on when nobody takes the stream any more, it is not.
+/// The same for a harness that leaves while the model thinks, once it has the stream's first event,
+/// as `tests/engine_rows.rs` has it: the next chat is answered long before that stream would have
+/// ended, which takes 10 s. By hand, with the broker reading on when nobody takes the stream any
+/// more, it is not.
 #[test]
 fn a_harness_that_leaves_a_model_that_thinks_frees_the_engine() {
     rt().block_on(async {
@@ -1051,7 +1053,8 @@ fn a_harness_that_leaves_a_model_that_thinks_frees_the_engine() {
         let reg = registry(&x);
         let s = start(&x, &reg, model(&x, "thinks")).await.unwrap();
         let next = Duration::from_secs(3);
-        let _ = is_freed_by_a_harness_that_leaves(&x, &s, test_image(), next, Proof::Tokens).await;
+        let (leaves, proof) = (Leaves::Begun, Proof::Tokens);
+        let _ = is_freed_by_a_harness_that_leaves(&x, &s, test_image(), leaves, next, proof).await;
         stop(&reg, &s).await;
     });
 }

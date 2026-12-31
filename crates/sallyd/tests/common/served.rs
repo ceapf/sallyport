@@ -353,24 +353,43 @@ pub async fn refuses(x: &Lx, s: &SessionInfo, body: fn(bool) -> Value, status: u
     }
 }
 
-/// Leg: a harness on `image` that leaves in the middle of a long reply, through the relay in its
-/// own container, frees the engine: the next chat is answered inside `next`. Control: the harness
-/// had a part of the stream before it left, as `proof` shows. When its client began and when it
-/// had left, on the kernel's clock ([`uptime`]); it stays [`STAYS`] seconds.
+/// When a harness leaves its stream.
+#[derive(Clone, Copy, Debug)]
+pub enum Leaves {
+    /// After [`STAYS`] seconds, whatever it had by then.
+    OnTime,
+    /// Once it has the stream's first event. An engine on the graphics card can be done with a long
+    /// reply before any fixed time is over.
+    Begun,
+}
+
+/// Leg: a harness on `image` that leaves in the middle of a long reply, as `leaves` says and
+/// through the relay in its own container, frees the engine: the next chat is answered inside
+/// `next`, which the rest of the reply must outlast. Control: the harness had a part of the stream
+/// before it left, as `proof` shows. When its client began and when it had left, on the kernel's
+/// clock ([`uptime`]).
 pub async fn is_freed_by_a_harness_that_leaves(
     x: &Lx,
     s: &SessionInfo,
     image: ImageRef,
+    leaves: Leaves,
     next: Duration,
     proof: Proof,
 ) -> (f64, f64) {
     let h = harness(x, s, image).await;
-    let long = chat("Count from one to one thousand, in words.", true);
+    let chat = wget_chat(&chat("Count from one to one thousand, in words.", true));
     // Killed in the middle of the stream.
+    let client = match leaves {
+        Leaves::OnTime => format!("timeout {STAYS} {chat}"),
+        // By a file: the harness's filter refuses to make a fifo. 30 s at most, then the proof fails.
+        Leaves::Begun => format!(
+            "{chat} >/tmp/stream & n=0; \
+             until grep -q '^data: .*}}$' /tmp/stream || [ $((n += 1)) -gt 300 ]; do sleep 0.1; done; \
+             kill $!; wait; cat /tmp/stream"
+        ),
+    };
     let script = format!(
-        "echo \"began $(cat /proc/uptime)\"; timeout {STAYS} {}; echo; \
-         echo \"left $(cat /proc/uptime)\"",
-        wget_chat(&long)
+        "echo \"began $(cat /proc/uptime)\"; {client}; echo; echo \"left $(cat /proc/uptime)\""
     );
     let (_, got) = within(h.name(), &script).await;
     assert!(proof.holds_streamed(&got), "{proof:?}: {got}");

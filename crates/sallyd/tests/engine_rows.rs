@@ -72,14 +72,16 @@ fn a_schema_of_an_unknown_type_is_a_500() {
 }
 
 /// It stops its work when its client leaves: the next chat does not wait for the rest of a long
-/// reply.
+/// reply. The context has room for one that takes the card longer than the next chat may: it wrote
+/// about 155 tokens a second, so 10 s are some 1600 of them.
 #[test]
 fn a_harness_that_leaves_frees_the_engine() {
     rt().block_on(async {
-        let (x, reg, s) = begun().await;
+        let (x, reg, s) = begun_within(8192).await;
         // When the bundled engine saw its connection end is not read: it says so nowhere.
-        let next = Duration::from_secs(20);
-        let _ = is_freed_by_a_harness_that_leaves(&x, &s, test_image(), next, Proof::Tokens).await;
+        let next = Duration::from_secs(10);
+        let (leaves, proof) = (Leaves::Begun, Proof::Tokens);
+        let _ = is_freed_by_a_harness_that_leaves(&x, &s, test_image(), leaves, next, proof).await;
         stop(&reg, &s).await;
     });
 }
