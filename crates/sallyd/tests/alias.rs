@@ -148,8 +148,12 @@ fn in_private_mounts(inner: &str, name: &str, done: &str, prefix: &str) {
     assert!(text.contains(done), "the inner run happened: {text}");
     let read = podman(&["unshare", "cat", "/proc/self/mountinfo"]);
     let info = String::from_utf8_lossy(&read.stdout);
-    let whole = read.status.success() && info.contains(" / / ");
-    assert!(whole, "control: the root's mount is read: {read:?}");
+    // The fifth field is where it is mounted; the one before it is not `/` for a subvolume.
+    let root = info.lines().any(|l| l.split(' ').nth(4) == Some("/"));
+    assert!(
+        read.status.success() && root,
+        "control: the root's mount is read: {read:?}"
+    );
     // Only this test's prefix: other tests' overlays live in the pause namespace meanwhile.
     assert!(
         !info.contains(prefix),

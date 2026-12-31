@@ -2169,7 +2169,7 @@ start is answered.
 **Stop reasons:**
 - `request`: a client asked.
 - `timeout`: `runtime.timeout`, counted from the workspace's `podman init`; `session.timeout` is
-  audited first.
+  audited first, or the kill goes on after 1 s without an answer from the log.
 - `crash`: a session task panicked, including a panic anywhere in a tool call, its prepare and
   gate half included, a panic in a tool call's blocking section, in the accept loop of any of the
   session's sockets, in the relay of an engine's streamed reply and in the unpause that a cut
