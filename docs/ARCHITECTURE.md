@@ -411,8 +411,9 @@ all three. The list was measured and is a constant. `find_card` finds and checks
   eight folders at most.
 - Every folder from `/` down and every file is root's and not writable by group or others, each
   opened beneath the one before with no link followed. A file is a regular one of at most 256 MiB,
-  opened on its folder's mount and hashed. On the `9p` mount the owner and mode are no defence:
-  Windows decides what is behind it. The files are trusted as the kernel is.
+  opened on its folder's mount and hashed. The owner and mode are no defence against Windows, which
+  decides what is behind all five (the two of `/usr/lib/wsl/lib` come from it through an overlay).
+  The files are trusted as the kernel is.
 - The launch (§3.5) looks for them anew each time, before `infer.load`, and compares them again
   before anything runs: the device on the host, after `podman create`, then the device and every
   file in the container's own root, after `podman init`. Each must be the object that was checked
@@ -543,8 +544,8 @@ review). Every remaining non-errno rule is a plain `SCMP_ACT_ALLOW`, and:
   the kernel reads. Every other one is `ENOSYS`, but for `0x5410`: the container's init asks it of
   `/dev/null` and would end on that, so it gets the kernel's own answer there, `ENOTTY`, and never
   passes. It narrows the way to the drivers and is no wall: it cannot see what a call carries, one
-  of the 19 lists and opens every graphics adapter of the computer, and one carries the maker's own
-  data. A driver that needs another number fails the start.
+  of the 19 lists and opens every graphics adapter of the computer, and six carry a block of the
+  maker's own data. A driver that needs another number fails the start.
 
 The profiles are `profiles/seccomp-{workspace,harness,inference,inference-gpu}.json`, derived by
 `scripts/gen_seccomp.py` from containers-common's profile and committed. They are embedded in

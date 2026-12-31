@@ -18,8 +18,8 @@
 //! - **The device** is looked at and never opened. Its owner and mode are not checked: the mode
 //!   measured is 666, and only root can put another device there.
 //!
-//! These files are trusted as the kernel is. Their owner and mode are what the mount shows; on the
-//! `9p` mount Windows decides what is behind it, so there they are no defence.
+//! These files are trusted as the kernel is. Their owner and mode are what the mounts show. Windows
+//! decides what is behind both, the overlay too, so against Windows they are no defence.
 //!
 //! What is refused, in the order it is looked at:
 //!

@@ -1456,7 +1456,9 @@ By listing only; no program of the card was run (2026-12-29, WSL2, kernel 6.18).
   `librt.so.1`; `libdxcore.so` also `libm.so.6`. No RPATH, no RUNPATH. No file needs a C++ library
   by this table. What they load by themselves while running is not in it.
 - `/usr/lib/wsl/drivers` is a 9p mount, `ro,nosuid,nodev`. `/usr/lib/wsl/lib` is an overlay,
-  `rw,nosuid,nodev`, with an upper folder of its own.
+  `rw,nosuid,nodev`, with an upper folder of its own. Its lower folders, `/gpu_lib_packaged` and
+  `/gpu_lib_inbox`, are WSL's and cannot be seen from here; the inode numbers of the two files taken
+  from it are Windows' file numbers in form, so what they hold is Windows' to decide too.
 - A read of `libcuda.so.1.1` on the 9p mount (`msize=65536`) failed once with `ENOMEM`
   (2026-12-31, kernel 6.18). The kernel's log at that moment:
   `page allocation failure: order:4, mode:GFP_NOFS|__GFP_COMP`, in `p9_tag_alloc`: it wanted 64 KiB
@@ -1508,8 +1510,9 @@ helper for containers was not used.
   numbers, all with the upper 32 bits zero:
   `0xc0404702 0xc0284704 0xc0044705 0xc0484706 0xc0204707 0xc0484708 0xc0184709 0xc038470a
   0xc030470b 0xc068470c 0xc020470d 0xc0604710 0xc0184713 0xc0304718 0xc0184720 0xc0384734
-  0xc0184736 0xc018473e 0xc00c4749`. One of them (0x3e) lists every adapter of the computer; one
-  (0x0d) carries the maker's own data.
+  0xc0184736 0xc018473e 0xc00c4749`. One of them (0x3e) lists every adapter of the computer; six
+  (0x04, 0x06, 0x09, 0x0d, 0x18, 0x34) carry a block of the maker's own data, by the kernel's
+  header.
 - **Other calls of `ioctl` in the container:** 0x5401 on its two outputs; 0x30000002 on the
   descriptor -2, which fails; and, by the container's init, 0x5410 on `/dev/null`, answered "not a
   terminal" (25). If a filter answers that last one with 38, the init ends and nothing starts. A
@@ -1530,8 +1533,8 @@ helper for containers was not used.
 - **The speed,** 8 processors and 6 GiB in both, prompts of about 1,660 tokens, 200 tokens written,
   two starts on the card with three prompts each: it reads about 8,800 tokens a second (the first
   prompt after a start 1,300 to 1,600) and writes 155 to 166. The processor, measured on a quiet
-  machine: 231 and 20.9; beside these runs, with other work going on, about 120 and 18. Ready after
-  2.0 to 3.5 s on the card, 1.4 s on the processor.
+  machine: 151 and 20.9 (with 16 processors it read 231); beside these runs, with other work going
+  on, about 120 and 18. Ready after 2.0 to 3.5 s on the card, 1.4 s on the processor.
 
 ## Hugging Face Hub API shapes (for the HF client)
 
