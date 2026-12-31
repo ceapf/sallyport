@@ -10,8 +10,8 @@ from the YAML text, so it cannot drift. It never claims less than the manifest g
 setting that widens the blast radius is named in it in plain words (SI-5). When private data and
 an outward channel coexist, it opens with the `[data-can-leave]` finding (§1.1).
 
-A session has three containers (AMENDMENTS-01 §2): **inference** (GPU, weights), **workspace**
-(the mounts, the egress socket and the `runtime.image` toolchain; only the broker acts in it) and
+A session has three containers (AMENDMENTS-01 §2): **inference** (the weights, and the graphics card
+when the session's engine runs there), **workspace** (the mounts, the egress socket and the `runtime.image` toolchain; only the broker acts in it) and
 **harness** (the model-steered code; it has only the model socket, the MCP tool socket and the
 socket of its own output — no mounts, no network). `runtime` describes the workspace; `harness`
 picks the harness image.

@@ -7,7 +7,7 @@
 //! ```
 //!
 //! It parses with the verifier's strict parser, so a config with a field the verifier does not
-//! know (hooks or devices of GPU inference, say) prints that field and exits non-zero. The home
+//! know (a hook or a device under `linux`, say) prints that field and exits non-zero. The home
 //! directory is printed as `$HOME` in every path, as the public repository rules require.
 #![forbid(unsafe_code)]
 
