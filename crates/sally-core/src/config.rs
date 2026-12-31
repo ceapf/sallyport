@@ -72,7 +72,7 @@ pub struct GpuConfig {
     pub models: Vec<Digest>,
 }
 
-/// `gpu.memory`. 0 is refused: podman reads a memory limit of 0 as none.
+/// `gpu.memory`. 0 is refused: it reads like no limit, and would let no model on.
 fn card_memory<'de, D: Deserializer<'de>>(d: D) -> Result<Option<ByteSize>, D::Error> {
     let memory = ByteSize::deserialize(d)?;
     if memory.bytes() == 0 {
