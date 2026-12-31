@@ -355,7 +355,7 @@ def mutants_of_change(listed: Listed, base: str, file: str, diff: Path) -> int:
     """
     count = mutants(listed.package, file, diff)
     if count and (bare := without_comments(base, file)):
-        code = OUT / "code.diff"
+        code = diff.with_stem(f"{diff.stem}-code")
         code.write_text(bare, encoding="utf-8")
         return count if mutants(listed.package, file, code) else 0
     return count
@@ -517,7 +517,8 @@ def main() -> int:
         stop(f"the tree has changes that are not committed:\n{left}")
     base = output("git", "merge-base", *(arguments or ["origin/main"]), "HEAD").strip()
     OUT.mkdir(parents=True, exist_ok=True)
-    diff = OUT / "change.diff"
+    # A batch hands its file to each run: a plan that is printed beside it writes one of its own.
+    diff = OUT / ("plan.diff" if only_list else "change.diff")
     try:
         # With the lines around each change: cargo-mutants finds a removed line by them.
         diff.write_text(difference(base, "-U3", "--", "crates"), encoding="utf-8")

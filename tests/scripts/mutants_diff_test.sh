@@ -331,7 +331,7 @@ for text in '// Words.\nfn c() {} // MUT\nconst K: u8 = 2;\n// In a function. MU
   plan "a line with no mutant, and a comment in a function" 0 "$(no_line "$D/bare.rs" 2)"
 done
 # The last of these took a comment out, which the stand-in does not see: it is no change either.
-[ "$(grep -c '^-[^-]' target/mutants-diff/code.diff)" -eq 1 ] || bad "a comment that is gone counts as code"
+[ "$(grep -c '^-[^-]' target/mutants-diff/plan-code.diff)" -eq 1 ] || bad "a comment that is gone counts as code"
 printf '// Words. MUT\nfn c() {} // MUT\nfn n() {} // MUT\nconst K: u8 = 2;\n' >"$D/bare.rs"
 plan "a mutant, a line with none, and a comment" 0 "$(in_change "$D/bare.rs" 2)"
 printf '// Other words.\n\nfn c() {} // MUT\nconst K: u8 = 1;\n' >"$D/bare.rs"
@@ -438,6 +438,13 @@ $P
 mutants-wide-daemon $D/sub/y.rs whole"
 grep -q '^+fn n() {} // MUT' "$diff_file" || bad "the diff does not hold the change"
 grep -q '^ fn b() {} // MUT' "$diff_file" || bad "the diff has no lines around the change"
+# A plan that is only printed leaves alone what a batch beside it reads.
+cp -r target/mutants-diff "$tmp/batch"
+echo 'fn n() {} // MUT' >>"$C/deny/b.rs"
+echo '// Words.' >>"$C/deny/b.rs"
+plan "a plan beside a batch" 0 "$(in_change "$C/deny/b.rs" 1)"
+changed="$(diff -rq -x plan.diff -x plan-code.diff "$tmp/batch" target/mutants-diff || true)"
+[ -z "$changed" ] || bad "a plan changed what a batch reads: $changed"
 # Nothing outside narrows a run or the plan: not the environment, not the outer make's own words.
 two_files
 echo 'const N: u8 = 1;' >>"$D/sub/y.rs"
