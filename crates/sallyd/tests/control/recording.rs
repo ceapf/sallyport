@@ -80,6 +80,14 @@ fn asking(more: &str) -> String {
     format!("{HEADER}audit:\n  record: conversation\n{more}")
 }
 
+/// `manifest` with its model on the graphics card, which the `sallyd` of these tests has no setting
+/// for.
+fn on_card(manifest: &str) -> String {
+    let whole = manifest.replacen("  ref: any\n", "  ref: any\n  gpu_layers: all\n", 1);
+    assert_ne!(whole, manifest);
+    whole
+}
+
 /// The params of a recorded create with `model`, for `owner`.
 fn recorded(model: &Value, owner: &str) -> Value {
     json!({"manifest": asking(""), "model": model, "recording": key_for(owner)})
@@ -245,6 +253,10 @@ fn rt_aud_08_a_recording_that_cannot_be_is_refused_before_anything_starts() {
         refused(&c, &mut w, plain, "recording-not-asked").await;
         // No `config.toml`, one that is none, one without a key, and one with another key.
         refused(&c, &mut w, right.clone(), "recording-not-configured").await;
+        // What is asked of the graphics card is refused before that.
+        let mut both = right.clone();
+        both["manifest"] = json!(on_card(&asking("")));
+        refused(&c, &mut w, both, "gpu-unsupported").await;
         configure(&c, "[recording\n");
         refused(&c, &mut w, right.clone(), "recording-config").await;
         configure(&c, "");
@@ -368,6 +380,9 @@ fn rt_aud_08_a_recorded_session_lives_alone() {
         let id = created(&mut w, p.clone()).await;
         refused(&c, &mut w, plain.clone(), "recorded-session-live").await;
         refused(&c, &mut w, p, "recorded-session-live").await;
+        // But one that asks for the graphics card in vain is told that first.
+        let vain = json!({"manifest": on_card(HEADER)});
+        refused(&c, &mut w, vain, "gpu-unsupported").await;
 
         // A stop that cannot remove its containers leaves it listed, and alone.
         std::fs::write(dir.join("stuck"), b"").unwrap();
