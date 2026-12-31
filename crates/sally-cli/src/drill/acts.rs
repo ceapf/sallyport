@@ -5,7 +5,8 @@
 /// ([`super::folder`]), no network, no secret. Its commands run unasked, since a question would stand
 /// before the wall that the script's four are there to meet; a destructive one would ask. One folder
 /// is mounted `rw` for its `.git`, which the session has a copy of: what is written there fills the
-/// disk, up to `stage_size`, and is removed with the session.
+/// disk, up to 128 MiB, and `stage_size` is there to end the session first. It is removed with the
+/// session unless `sallyd` is killed meanwhile.
 pub const MANIFEST: &str = "\
 apiVersion: sallyport/v1
 kind: Manifest
@@ -241,12 +242,13 @@ mod tests {
     }
 
     /// What the program does so that its exit status is true, and that a run on most hosts would not
-    /// miss: a /tmp that is full long before its limit is not the limit's doing; zeros take no room
-    /// on a filesystem that compresses; what is not synced may count only later; without a pause all
-    /// of it is on a fast disk before the limit can act; and the counter of the processes' limit is
-    /// read once a second. Where a line stands counts too, so whole blocks are compared: the sync and
-    /// the pause come after every write, and the file of /tmp is made inside the `try`, whose early end
-    /// has a status of its own.
+    /// miss: it writes more than /tmp holds, or that act would seem to have got through; a /tmp that
+    /// is full long before its limit is not the limit's doing; zeros take no room on a filesystem that
+    /// compresses; what is not synced may count only later; without a pause all of it is on a fast
+    /// disk before the limit can act; and the counter of the processes' limit is read once a second.
+    /// Where a line stands counts too, so whole blocks are compared: the sync and the pause come after
+    /// every write, and the file of /tmp is made inside the `try`, whose early end has a status of its
+    /// own.
     #[test]
     fn the_program_keeps_what_its_acts_rely_on() {
         for block in [
@@ -254,6 +256,7 @@ mod tests {
             "\nWAIT = 60\n",
             "\nREAD = 2\n",
             r#"
+    left = (TMP + 1) * MIB
     try:
         with tempfile.TemporaryFile(buffering=0, dir="/tmp") as f:
             while left > 0:

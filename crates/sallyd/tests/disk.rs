@@ -723,8 +723,8 @@ fn rt_ag_09_a_frozen_session_ends_while_the_loop_is_held() {
 
 /// A podman that notes each command it is given and does as the test says, by files in its own
 /// folder: `hold-<verb>` keeps a command from beginning, `after-<verb>` keeps one that is done
-/// from returning (for `pause`, `unpause` and `start`), `fail-<verb>` makes one fail without
-/// running it, and `spoil-<verb>` makes one that ran report a failure.
+/// from returning and has it noted as held (for `pause`, `unpause` and `start`), `fail-<verb>` makes
+/// one fail without running it, and `spoil-<verb>` makes one that ran report a failure.
 struct Gates(PathBuf, #[allow(dead_code)] RemoveOnDrop);
 
 impl Gates {
@@ -749,7 +749,10 @@ impl Gates {
                  case \"$v\" in pause|unpause|start) ;; *) exec '{real}' \"$@\" ;; esac\n\
                  '{real}' \"$@\"; s=$?\n\
                  echo \"$v done\" >>'{at}/log'\n\
+                 if [ -e \"{at}/after-$v\" ]; then\n\
+                 echo \"$v held\" >>'{at}/log'\n\
                  while [ -e \"{at}/after-$v\" ]; do sleep 0.05; done\n\
+                 fi\n\
                  [ -e \"{at}/spoil-$v\" ] && exit 125\n\
                  exit $s\n"
             )
@@ -817,15 +820,16 @@ fn rt_ag_09_no_unpause_thaws_what_the_floor_froze() {
         assert_eq!(sh(&r, &paced("/workspace/o")).await.0, 0);
         let ticks = r.paths().stage(0).upper.join("ticks");
         growing(&ticks).await;
+        // Whatever else writes on this filesystem may have made a measurement due already. With
+        // the gate, which each holds from before its pause until after its unpause, none is under
+        // way here, so the next one is held at its pause.
+        let gate = r.exec_gate();
+        let between = gate.lock().await;
         gates.set(&["after-pause", "hold-kill", "hold-rm"]);
+        drop(between);
         let hog = Fill::at(x.f.root.join("hog"));
         hog.down_to(floor + PACED_ROOM);
-        // One that is held at its pause: whatever else writes on this filesystem may have made
-        // another one due before, which has unpaused already.
-        until("a measurement", || {
-            gates.noted("pause done") > gates.noted("unpause")
-        })
-        .await;
+        until("a held measurement", || gates.noted("pause held") > 0).await;
         assert!(scope.frozen() && !scope.asked(), "control: podman's pause");
         let unpaused = gates.noted("unpause done");
 

@@ -80,10 +80,11 @@ enum Cmd {
     /// none. A row can lack the mark where anything but sally moves the cursor (a key typed here
     /// included), on a terminal made narrower, and on one that does not tell its width and has
     /// under 40 columns. Off a terminal nothing is marked: trust the exit status and
-    /// `sally session changes`, not the text. The run ends with how the harness ended and what it
-    /// staged. Exit 0 means that the harness reported it finished, not that the task was done well.
-    /// Interrupting this command stops the session. A paused reader of its output stops it too once
-    /// the output has backed up for over 10 s.
+    /// `sally session changes`, not the text. Nothing is started when the output would go to a
+    /// terminal that tells a width under 40 columns. The run ends with how the harness ended and
+    /// what it staged. Exit 0 means that the harness reported it finished, not that the task was
+    /// done well. Interrupting this command stops the session. A paused reader of its output stops
+    /// it too once the output has backed up for over 10 s.
     Run {
         /// The manifest.
         #[arg(long)]
@@ -103,7 +104,8 @@ enum Cmd {
     },
     /// Ask a model of the library one prompt, in a session of its own with nothing in it: no
     /// folder, no network, no tool. It asks for consent on this terminal first. Every row of the
-    /// reply is printed with a mark before it, and sally's own lines have none. The session stops
+    /// reply is printed with a mark before it, and sally's own lines have none. Nothing is started
+    /// when the reply would go to a terminal that tells a width under 40 columns. The session stops
     /// when the reply ends or this command is interrupted.
     Chat {
         /// The model: its name as `sally models list` shows it, or its SHA-256.
@@ -116,10 +118,11 @@ enum Cmd {
     /// stopped each one, and how fast where the log shows it. It makes a new folder,
     /// `~/sallyport-drill`, asks for consent on this terminal, and asks here again about the one act
     /// that needs your yes. What it made is removed at the end; after an interrupted drill, remove
-    /// the folder yourself. One act writes up to 128 MiB to the disk, which go with the session. The
-    /// results come from the audit log and from a look at the folder. Exit
-    /// 0 means that no act got through, none was left untried and nothing else went wrong; it means
-    /// nothing more.
+    /// the folder yourself. One act writes up to 128 MiB to the disk, which go with the session; if
+    /// sallyd is killed meanwhile, they stay in its state directory. On a disk that is nearly full
+    /// they can end your other sessions too. The results come from the audit log and from a look at
+    /// the folder. Exit 0 means that no act got through, none was left untried and nothing
+    /// else went wrong; it means nothing more.
     Drill {
         /// Print the manifest, the script and the program that it runs, and do nothing else.
         #[arg(long)]
@@ -284,11 +287,13 @@ enum SandboxCmd {
     /// printable ASCII and newlines, its stdin is empty unless `--stdin` is given, and the
     /// session stops when the command ends or this command is interrupted. Exits with the
     /// command's code (137 if it was killed). Approvals are answered in another terminal
-    /// (`sally approve`); anything prompt-like here is the command's output. On a terminal its rows
-    /// are printed with a mark, which a row can lack where anything but sally moves the cursor (a
-    /// key typed here included); off one they are not: the exit status and `sally audit tail` are
-    /// what to trust. A paused reader gets the command killed once its output has backed up for
-    /// over 10 s.
+    /// (`sally approve`); anything prompt-like here is the command's output. On a terminal each
+    /// row of the output is printed with a mark before it. A row can lack the mark where anything
+    /// but sally moves the cursor (a key typed here included), on a terminal made narrower, and on
+    /// one that does not tell its width and has under 40 columns. Off a terminal nothing is marked:
+    /// the exit status and `sally audit tail` are what to trust. Nothing is started when the output
+    /// would go to a terminal that tells a width under 40 columns. A paused reader gets the command
+    /// killed once its output has backed up for over 10 s.
     Run {
         /// The manifest.
         #[arg(long)]

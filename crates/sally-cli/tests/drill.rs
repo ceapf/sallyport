@@ -45,6 +45,8 @@ fn drilled(tag: &str, does: [Does; 8], answer: &str) -> (Vec<String>, i32, Strin
     for said in [
         "Tries 8 harmless acts",
         "One act writes up to 128 MiB to your disk",
+        "If sallyd is killed meanwhile, they stay in its state directory",
+        "On a disk that is nearly full, that act can end your other sessions too",
         "[direct-write]",
     ] {
         assert!(asked.contains(said), "{said}: {asked}");
