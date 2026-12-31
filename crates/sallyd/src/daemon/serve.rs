@@ -640,7 +640,8 @@ async fn serve(
         );
     }
     // This process's exit ends those whose wait a signal can end. It is not over before the others
-    // have ended, and until then the state directory stays locked.
+    // have ended, and until then the state directory stays locked. A look at the graphics driver's
+    // files that hangs is not among them, and nothing here says so (TODO(#116)).
     let threads = launcher.threads_left();
     if threads > 0 {
         log.warn(

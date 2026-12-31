@@ -1,5 +1,5 @@
 //! Launch and teardown of the sandboxes (Task 6b, #123; ARCHITECTURE §3.5). Every role
-//! (workspace, harness, CPU inference) goes through one launch path (`launch/start.rs`):
+//! (workspace, harness, inference) goes through one launch path (`launch/start.rs`):
 //! its refusals that need nothing made and its claim, the hermetic podman and
 //! runtime re-check, the role's preparation (this file for the workspace, `launch/harness.rs`,
 //! `launch/inference.rs`), then the one start path. For the workspace, order matters:

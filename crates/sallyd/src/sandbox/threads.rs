@@ -1,7 +1,8 @@
 //! Threads that the kernel can hold, counted until each has ended: those that own a sandbox's
 //! streams (`egress::thread` for a workspace's, `infer_thread.rs` for an inference instance's), and
 //! the reader of every session's floor (`floor_threads.rs`). The one that writes the note of a
-//! floor's act can wait for a disk too, and is not counted (TODO(#651)).
+//! floor's act can wait for a disk too, and is not counted (TODO(#651)). Nor is a look at the
+//! graphics driver's files that hangs: there is never more than one (`look.rs`).
 //!
 //! The first two can wait in the kernel for as long as the close of something a sandbox sent them
 //! takes, the reader for as long as a filesystem does not answer, and nothing can end them then. So
