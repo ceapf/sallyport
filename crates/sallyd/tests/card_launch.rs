@@ -30,9 +30,9 @@ const LABEL: &str = "LABEL sallyport.engine-kind=card\n";
 
 /// A podman wrapper that appends each call's arguments to `<at>/argv`, one line each, and runs the
 /// real podman without the graphics card: podman's `--mount`, a `--device`, which no argv has, and
-/// every `-v` of a file of WSL's are left out, whatever they name. The image and the engine's command after it stay as they are.
-/// Once `<at>/swap` names a file, a copy of that file takes its place after the next `create` that
-/// is not a probe's.
+/// every `-v` of a file of WSL's are left out, whatever they name. The image and the engine's
+/// command after it stay as they are. Once `<at>/swap` names a file, a copy of that file takes its
+/// place after the next `create` that is not a probe's.
 fn cardless_podman(at: &Path, real: &Path) -> PathBuf {
     wrap_podman(at, real, |at, real| {
         format!(

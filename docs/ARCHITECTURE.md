@@ -433,9 +433,9 @@ all three. The list was measured and is a constant. `find_card` finds and checks
 - The config verifier (§3.5) knows the device as one mount of its own kind, for the card's engine
   alone and exactly once: `/dev/dxg` bound from `/dev/dxg`, with the options that podman was seen to
   write for that `--mount` (`rprivate`, `bind`, `noexec`, `nosuid`, `dev`, `rw`) and no other. It is
-  the argv's one bind without `nodev`; every `-v` bind keeps it. `linux.devices` stays an unknown key, refused
-  even when empty, and so does `linux.rootfsPropagation`, whatever its value. Rootless podman writes
-  that one as soon as it is given a `--device`, which is why the device is a mount.
+  the argv's one bind without `nodev`; every `-v` bind keeps it. `linux.devices` stays an unknown
+  key, refused even when empty, and so does `linux.rootfsPropagation`, whatever its value. Rootless
+  podman writes that one as soon as it is given a `--device`, which is why the device is a mount.
 
 The CPU image holds the engine as one static executable and nothing else, each path, variable,
 label and library compared with a committed list by the build. The engine is compiled for x86-64
