@@ -146,7 +146,8 @@ if [ -s "$out/unviable.txt" ]; then
   unlogged="$(grep -Fxv -f <(printf '%s' "$logged") "$out/unviable.txt" || true)"
   if [ -n "$crashed" ]; then
     echo "mutants-gate: the build of these mutants crashed, so they were never tested; run them" \
-      "again (without cargo's incremental cache if it is the compiler's own error):" >&2
+      "again (if it is the compiler's own error, see that nothing in the environment switches" \
+      "cargo's incremental cache on):" >&2
     printf '%s' "$crashed" >&2
     fail=1
   fi
