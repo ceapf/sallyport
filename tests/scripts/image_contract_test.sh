@@ -258,8 +258,11 @@ for file in images/pins images/pins-gpu images/bases images/env images/contract 
   crates/sallyd/src/sandbox/hermetic.rs; do
   listed "$file" || bad "the list lacks $file"
 done
-# The helper's two modules are watched as one file each: a part split off must join the list.
-parts="$(cd "$root" && git ls-files -- crates/sallyd/src/daemon/helper crates/sallyd/src/sandbox/hermetic)"
+# The helper's two modules are watched as one file each: a part split off, into a folder or beside
+# them, must join the list. A `*` of git's matches a `/` too.
+parts="$(cd "$root" && git ls-files -- 'crates/sallyd/src/daemon/helper*' 'crates/sallyd/src/sandbox/hermetic*' \
+  ':!crates/sallyd/src/daemon/helper.rs' ':!crates/sallyd/src/sandbox/hermetic.rs' \
+  ':!crates/sallyd/src/sandbox/hermetic_tests.rs')"
 [ -z "$parts" ] || bad "the build's helper has parts that the list may lack: $parts"
 # The relay's crate: every file but its tests and its example, and what is left out by its name is
 # compiled for the tests only.

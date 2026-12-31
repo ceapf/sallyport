@@ -149,14 +149,15 @@ tool=none
 refused "no argument" "usage"
 refused "an empty tool" "unknown tool" "" 1.2.3 "$(printf '0%.0s' {1..64})" "$tmp/to"
 
-# ci.yml: the three jobs that use a tool take it from the script, with the version and the sum above
-# them, look at what they got, and build neither. A line is compared whole, but for its indentation.
-ci="$root/.github/workflows/ci.yml"
-job() { awk -v j="  $1:" '/^  [a-z]/ { on = ($0 == j) } on' "$ci"; }
-# takes <job> <tool> <its variables' prefix> <the line that looks at the version>
+# ci.yml and images.yml: the four jobs that use a tool take it from the script, with the version and
+# the sum above them, look at what they got, and build neither. A line is compared whole, but for its
+# indentation.
+workflows="$root/.github/workflows"
+job() { awk -v j="  $1:" '/^  [a-z]/ { on = ($0 == j) } on' "$workflows/$file.yml"; }
+# takes <job> <tool> <its variables' prefix> <the line that looks at the version>, in $file.yml
 takes() {
   local line
-  tool="ci.yml, job $1"
+  tool="$file.yml, job $1"
   # shellcheck disable=SC2016 # the expressions are the workflow's, not this script's
   for line in "run: bash scripts/install-release.sh $2 \"\$$3_VERSION\" \"\$$3_SHA256\" "'"${CARGO_HOME:-$HOME/.cargo}/bin"' \
     "$4"; do
@@ -168,11 +169,19 @@ takes() {
 # shellcheck disable=SC2016
 {
   nextest='run: cargo nextest --version | grep -Fw "$CARGO_NEXTEST_VERSION"'
+  file=images
+  takes images cargo-nextest CARGO_NEXTEST "$nextest"
+  file=ci
   takes rust cargo-nextest CARGO_NEXTEST "$nextest"
   takes redteam-part cargo-nextest CARGO_NEXTEST "$nextest"
   takes fuzz-part cargo-fuzz CARGO_FUZZ \
     'run: cargo "+$FUZZ_NIGHTLY" fuzz --version | grep -Fw "$CARGO_FUZZ_VERSION"'
 }
+# One version and one sum in both files: a sum that was looked at in one is the other's too.
+tool="ci.yml and images.yml"
+pins() { grep -E '^  CARGO_NEXTEST_(VERSION|SHA256): ' "$workflows/$1.yml"; }
+[ "$(pins ci | wc -l)" -eq 2 ] || bad "ci.yml has not one version and one sum of cargo-nextest"
+[ "$(pins images)" = "$(pins ci)" ] || bad "they pin cargo-nextest differently"
 
 [ "$fail" -eq 0 ] && echo "install_release_test: ok"
 exit "$fail"
