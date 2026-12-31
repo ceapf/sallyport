@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
-# images/build.sh [all|fetch|build|install]: the image build behind `make images` (all) and
-# `make images-install` (install). Run as a script, or sourced for its functions (the tests); every
-# seam is a function argument that main wires once, never a variable read from the environment
-# (env_state_dir, which main calls, is its one read of XDG_DATA_HOME and HOME). The tools the
-# script runs itself (sha256sum, tar, stat, cp, mv, the context check's find, ...) are found on
-# the invoking shell's PATH, as make finds cargo, and the record names sha256sum and tar by the
-# path this shell found; the walk's find and getcap and the sha256sum that reads the finished image
-# (inside `podman unshare`, under the helper's environment) and the base check's python3 (under
-# `env -i`) are absolute paths, since no shell PATH reaches them. The other tools of a script
-# inside `podman unshare` (stat, cp, mv, ...) are found on the helper's own PATH.
+# images/build.sh [all|fetch|build|gpu|gpu-build|install]: the image build behind `make images`
+# (all), `make images-gpu` (gpu) and `make images-install` (install). Run as a script, or sourced
+# for its functions (the tests); every seam is a function argument that main wires once, never a
+# variable read from the environment (env_state_dir, which main calls, is its one read of
+# XDG_DATA_HOME and HOME). The tools the script runs itself (sha256sum, tar, stat, cp, mv, the
+# context check's find, ...) are found on the invoking shell's PATH, as make finds cargo, and the
+# record names sha256sum and tar by the path this shell found; the walk's find and getcap and the
+# sha256sum that reads the finished image (inside `podman unshare`, under the helper's environment)
+# and the base check's python3 (under `env -i`) are absolute paths, since no shell PATH reaches
+# them. The other tools of a script inside `podman unshare` (stat, cp, mv, ...) are found on the
+# helper's own PATH.
 #
 # Every podman call runs through the build helper (crates/sallyd/examples/build_podman.rs):
 # sallyd's own hermetic podman setup, in a state directory of this checkout (never sallyd's),
@@ -59,19 +60,33 @@
 #          lock's lines, and each host tool by the path that ran and its version. A developer
 #          machine's record holds host paths (its home, its user name): never publish one
 #          unredacted. A CI runner's holds the runner's paths only.
+# gpu      fetch and build, and the engine image for the graphics card besides (images/card.sh);
+#          gpu-build is the same without the fetch. Refused at once, before anything is moved, where
+#          sallyd's state directory is missing or the disk has too little room. The card's own
+#          inputs are those of images/pins-gpu, compared with images/pins first. After the
+#          processor's engine the card's is compiled, into target/images/engine-gpu/ with a record
+#          of its own, and its tables are compared with the same snapshots. The card's image is
+#          built last, and its checks differ: the loader and the C libraries are compared by their
+#          bytes as the engine is, what each of those files would load is on the list
+#          images/inference-gpu/libs, a second variable names the folder of the driver, and a third
+#          label says what the image is for. One images.lock at the end names all the images; a
+#          failure once the fetch or the build has started leaves none.
 # install  Copies a checked images.lock into sallyd's state directory (separate from build). A
 #          lock that names the inference image without the engine's commit, or the commit alone,
-#          is refused.
+#          or the card's image without those two, is refused.
 #
 # Output: target/images/. Nothing is deleted there; fetch and the install unlink only their own
 # temporary file, and podman_tools removes the fresh HOME it made for one call (outside this
-# folder). A fetch or a build that starts first moves an earlier images.lock to
-# images.lock.previous and the records images.fetched and engine/record to their .previous names
-# (retire_lock: renames, never a delete), so a fetch or build that fails leaves no images.lock
-# for the install to copy and no record. A run stopped before either starts (a failed shim or
-# helper build in `make images`, no build helper) moves nothing: the earlier lock stays. Each
-# context goes into a directory named by its key and is reused only when identical; a differing
-# one is refused by name. The key covers the context's inputs (bytes and modes), the pins,
+# folder). A fetch that is interrupted leaves its unfinished file, `.<name>.part.*`, in
+# image-inputs, up to 944 MB for the card's image: nothing reads it, and you may delete it. A fetch
+# or a build that starts first moves an earlier images.lock to images.lock.previous and the records
+# images.fetched and engine/record (for the card's image engine-gpu/record too) to their .previous
+# names (retire_lock: renames, never a delete), so a fetch or build that fails leaves no
+# images.lock for the install to copy and no record. A run
+# stopped before either starts (a failed shim or helper build in `make images`, no build helper, and
+# for `gpu` no state directory or too little room) moves nothing: the earlier lock stays. Each
+# context goes into a directory named by its key and is reused only when identical; a differing one
+# is refused by name. The key covers the context's inputs (bytes and modes), the pins,
 # images/contract and build_context's own text, so a changed build flag never reuses an older tag.
 # It does not cover the helper's generated containers.conf, its environment allowlist, podman or
 # the runtime: a tag of the same key is reused whatever those were when it was built, and the record's tool
@@ -86,6 +101,8 @@ source "$IMAGES_SRC/lib.sh"
 source "$IMAGES_SRC/fetch.sh"
 # shellcheck source=images/engine.sh
 source "$IMAGES_SRC/engine.sh"
+# shellcheck source=images/card.sh
+source "$IMAGES_SRC/card.sh"
 
 # The entry the launch argv runs in the workspace and harness images, the relay
 # (crates/sallyd/src/sandbox/argv.rs SHIM; a test compares them).
@@ -96,7 +113,7 @@ HARNESS_COMMAND=/opt/sallyport/harness
 # The user every image declares (the launch sets the session's own with --user).
 IMAGE_USER=65534:65534
 # The keys of images.lock and the form of each value.
-LOCK_DIGEST_RE='^(workspace|harness|inference)=localhost/sallyport-(workspace|harness|inference)@sha256:[0-9a-f]{64}$'
+LOCK_DIGEST_RE='^(workspace|harness|inference|inference-gpu)=localhost/sallyport-(workspace|harness|inference|inference-gpu)@sha256:[0-9a-f]{64}$'
 LOCK_COMMIT_RE='^engine_commit=[0-9a-f]{40}$'
 # The folder of sallyd's state directory that holds the fetched inputs.
 INPUTS_DIR=image-inputs
@@ -140,9 +157,9 @@ print("clean")
 # Compares an image's decoded environment and labels (argv[1], argv[2]: JSON from `image
 # inspect`) with the committed list (argv[3]: read_env's lines) and the contract (argv[4]), and
 # prints `equal` only when the environment is that list in that order and the labels are exactly
-# the contract label and, when the engine's commit is given (argv[5]), its label. The arrays are
-# compared decoded, so a value holding a newline cannot pass as two entries. Any exception
-# refuses: nothing is printed.
+# the contract label and, when the engine's commit is given (argv[5]), its label, and when a kind of
+# engine is given too (argv[6]), the kind's. The arrays are compared decoded, so a value holding a
+# newline cannot pass as two entries. Any exception refuses: nothing is printed.
 # shellcheck disable=SC2016 # Python source
 IMAGE_CONFIG_PY='
 import json, sys
@@ -164,6 +181,8 @@ if env != want:
 want = {"sallyport.contract": sys.argv[4]}
 if len(sys.argv) > 5:
     want["sallyport.engine-commit"] = sys.argv[5]
+if len(sys.argv) > 6:
+    want["sallyport.engine-kind"] = sys.argv[6]
 if labels != want:
     raise ValueError("labels " + repr(labels))
 print("equal")
@@ -327,14 +346,22 @@ retire_lock() {
   done
 }
 
-# fetch_inputs <pins> <out> <state dir> <helper> <curl> <max bytes> <timeout s>: pulls the bases
-# and downloads each pinned file into <state dir>/INPUTS_DIR, which it creates (0700, one level)
-# when absent; the state directory itself must exist.
+# fetch_inputs <pins> <out> <state dir> <helper> <curl> <max bytes> <timeout s> [<pins fetched
+# before>]: pulls the bases and downloads each pinned file into <state dir>/INPUTS_DIR, which it
+# creates (0700, one level) when absent; the state directory itself must exist. What stands in the
+# pins fetched before is not asked for again (fetch_card, which has compared the two files).
 fetch_inputs() (
   set -euo pipefail
   local pins="$1" out="$2" state="$3" helper="$4" curl="$5" max="$6" timeout="$7" i ref got
   local inputs="$state/$INPUTS_DIR"
+  local -A had=()
   retire_lock "$out" engine/record || exit 1
+  if [[ -n "${8:-}" ]]; then
+    read_pins "$8" || exit 1
+    for i in "${PIN_BASE_NAMES[@]}" "${PIN_FILE_NAMES[@]}"; do
+      had["$i"]=1
+    done
+  fi
   read_pins "$pins" || exit 1
   _state_dir_ok "$state" || exit 1
   if [[ ! -e "$inputs" && ! -L "$inputs" ]]; then
@@ -345,6 +372,7 @@ fetch_inputs() (
   printf '{}\n' >"$out/auth.json" || exit 1
   chmod 600 "$out/auth.json" || exit 1
   for i in "${!PIN_BASE_REFS[@]}"; do
+    [[ -z "${had[${PIN_BASE_NAMES[$i]}]:-}" ]] || continue
     ref="${PIN_BASE_REFS[$i]}"
     "$helper" pull -q --authfile "$out/auth.json" "$ref" >/dev/null || exit 1
     got="$("$helper" image inspect --format '{{.Digest}}' "$ref")" || exit 1
@@ -354,6 +382,7 @@ fetch_inputs() (
     fi
   done
   for i in "${!PIN_FILE_NAMES[@]}"; do
+    [[ -z "${had[${PIN_FILE_NAMES[$i]}]:-}" ]] || continue
     fetch_file "$curl" "$max" "$timeout" "${PIN_FILE_NAMES[$i]}" "${PIN_FILE_URLS[$i]}" \
       "${PIN_FILE_SHAS[$i]}" "${PIN_FILE_BYTES[$i]}" "$inputs" || exit 1
   done
@@ -367,12 +396,20 @@ _has_command() {
 
 # _launched <image>: "name path" lines: each file of the context that the launch starts, and where
 # it lies in the image. The relay, and in the harness image its command; in the inference image
-# the engine. The walk from outside and the comparison of the bytes both take their paths here.
+# the engine, and in the graphics card's the loader and the libraries too. The walk from outside and
+# the comparison of the bytes both take their paths here.
 _launched() {
-  if [[ "$1" == inference ]]; then
-    printf 'llama-server %s\n' "$ENGINE_ENTRY"
-    return
-  fi
+  case "$1" in
+    inference)
+      printf 'llama-server %s\n' "$ENGINE_ENTRY"
+      return
+      ;;
+    inference-gpu)
+      printf 'llama-server %s\n' "$ENGINE_ENTRY"
+      card_libs_at
+      return
+      ;;
+  esac
   printf 'sally-shim %s\n' "$ENTRY"
   if _has_command "$1"; then
     printf 'harness %s\n' "$HARNESS_COMMAND"
@@ -392,7 +429,19 @@ _sources() {
       printf 'compile.sh 644 %s\n' "$src/$img/compile.sh"
       printf 'tables.cpp 644 %s\n' "$src/$img/tables.cpp"
       ;;
+    engine-gpu)
+      printf 'compile.sh 644 %s\n' "$src/$img/compile.sh"
+      printf 'libc-header-start.h 644 %s\n' "$src/$img/libc-header-start.h"
+      printf 'tables.cpp 644 %s\n' "$src/engine/tables.cpp"
+      ;;
     inference) printf 'llama-server 755 %s\n' "$entry" ;;
+    inference-gpu)
+      printf 'llama-server 755 %s\n' "$entry"
+      # From the folder of the engine, where its build left them.
+      for i in "${CARD_LIBS[@]}"; do
+        printf '%s 755 %s\n' "$i" "${entry%/*}/$i"
+      done
+      ;;
     *) printf 'sally-shim 755 %s\n' "$entry" ;;
   esac
   if _has_command "$img"; then
@@ -482,7 +531,7 @@ assemble() (
       _input_ok "$name" "$file" || exit 1
       got="$(_sha "$file")" || exit 1
       if [[ "$got" != "$want" ]]; then
-        echo "images: $img: $name differs from images/pins" >&2
+        echo "images: $img: $name differs from images/${pins##*/}" >&2
         exit 1
       fi
     elif [[ ! -f "$file" || -L "$file" ]]; then
@@ -574,14 +623,14 @@ check_base() (
   printf '%s\n' "$id"
 )
 
-# check_image <helper> <image> <ref> <contract> <env list> [<engine commit>]: the image's config,
-# labels and environment, then its files from outside, running nothing from it. The walk mounts
-# the image under `podman unshare`, unmounts it on exit, and then confirms its mount point is no
-# longer listed (another image's mount is not its own).
+# check_image <helper> <image> <ref> <contract> <env list> [<engine commit> [<kind of engine>]]: the
+# image's config, labels and environment, then its files from outside, running nothing from it. The
+# walk mounts the image under `podman unshare`, unmounts it on exit, and then confirms its mount
+# point is no longer listed (another image's mount is not its own).
 check_image() (
   set -euo pipefail
   local helper="$1" img="$2" ref="$3" contract="$4" envfile="$5" commit="${6:-}" cfg want mounted
-  local list env labels verdict
+  local list env labels verdict kind="${7:-}"
   # No health check and no volume (RT-SUP-05); no entrypoint and the non-root user (no row yet).
   cfg="$("$helper" image inspect --format \
     'entrypoint={{json .Config.Entrypoint}} health={{json .Config.Healthcheck}} volumes={{len .Config.Volumes}} user={{.Config.User}}' \
@@ -599,10 +648,10 @@ check_image() (
   env="$("$helper" image inspect --format '{{json .Config.Env}}' "$ref")" || exit 1
   labels="$("$helper" image inspect --format '{{json .Config.Labels}}' "$ref")" || exit 1
   verdict="$(env -i /usr/bin/python3 -I -c "$IMAGE_CONFIG_PY" "$env" "$labels" "$list" \
-    "$contract" ${commit:+"$commit"})" || verdict=""
+    "$contract" ${commit:+"$commit"} ${kind:+"$kind"})" || verdict=""
   if [[ "$verdict" != equal ]]; then
     echo "images: $img: environment $env and labels $labels: want $envfile's list in order and" \
-      "exactly $CONTRACT_LABEL=$contract${commit:+ and $ENGINE_LABEL=$commit}" >&2
+      "exactly $CONTRACT_LABEL=$contract${commit:+ and $ENGINE_LABEL=$commit}${kind:+ and $CARD_LABEL=$kind}" >&2
     exit 1
   fi
   if [[ ! -x /usr/bin/find || ! -x /usr/sbin/getcap ]]; then
@@ -804,14 +853,15 @@ podman_tools() (
 # and every tool line reads writes <out>/images.lock (one <image>=<repo>@<digest> line each) and
 # the record <out>/images.fetched. The inference image needs build_engine to have run: it holds
 # the engine of <out>/engine and is checked against <src>/inference besides, and its lock line is
-# followed by the engine's commit.
+# followed by the engine's commit. The graphics card's (inference-gpu) comes after it, goes by pins
+# of its own (images/card.sh) and holds the engine of <out>/engine-gpu, at the same commit.
 build_images() (
   set -euo pipefail
   local pins="$1" src="$2" out="$3" inputs="$4" helper="$5" mounts="$6" shim="$7" repo="$8"
   local prefix="$9"
   shift 9
   local img line ctx key name tag digest lock=() rec=() i id contract file t sha
-  local entry envfile commit held launched runs=()
+  local entry envfile commit held launched runs=() by kind plain=""
   local -A sums=()
   local tools=(/usr/bin/find /usr/sbin/getcap /usr/bin/python3)
   # The comparison's own (launched_bytes), named beside the one this shell finds when they differ.
@@ -832,14 +882,23 @@ build_images() (
   for i in "${!PIN_FILE_NAMES[@]}"; do
     rec+=("file ${PIN_FILE_NAMES[$i]} ${PIN_FILE_SHAS[$i]} ${PIN_FILE_URLS[$i]}")
   done
+  if [[ " $* " == *" inference-gpu "* ]]; then
+    line="$(card_inputs "$pins" "$src")" || exit 1
+    while IFS= read -r line; do
+      [[ -z "$line" ]] || rec+=("$line")
+    done <<<"$line"
+  fi
   for img in "$@"; do
-    entry="$shim" envfile="$src/env" commit=""
-    if [[ "$img" == inference ]]; then
-      entry="$out/engine/llama-server" envfile="$src/inference/env"
-    fi
-    line="$(assemble "$pins" "$src" "$img" "$entry" "$inputs" "$out")" || exit 1
+    entry="$shim" envfile="$src/env" commit="" kind="" by="$(pins_of "$pins" "$img")"
+    case "$img" in
+      inference) entry="$out/engine/llama-server" envfile="$src/inference/env" ;;
+      inference-gpu)
+        entry="$out/engine-gpu/llama-server" envfile="$src/inference-gpu/env" kind="$CARD_KIND"
+        ;;
+    esac
+    line="$(assemble "$by" "$src" "$img" "$entry" "$inputs" "$out")" || exit 1
     read -r ctx key <<<"$line"
-    held="$(context_at_use "$pins" "$src" "$img" "$entry" "$inputs" "$ctx")" || exit 1
+    held="$(context_at_use "$by" "$src" "$img" "$entry" "$inputs" "$ctx")" || exit 1
     sums=()
     while read -r name sha; do
       rec+=("context $img $name $sha")
@@ -849,6 +908,9 @@ build_images() (
       line="$(engine_built "$out" "$ctx/llama-server")" || exit 1
       read -r commit sha <<<"$line"
       sums[llama-server]="$sha"
+      plain="$commit"
+    elif [[ "$img" == inference-gpu ]]; then
+      commit="$(card_built "$out" "$held" "$plain")" || exit 1
     fi
     # A file with no hash here has none to equal, and is refused.
     launched="$(_launched "$img")" || exit 1
@@ -856,7 +918,7 @@ build_images() (
     while read -r name file; do
       runs+=("$file=${sums["$name"]:-}")
     done <<<"$launched"
-    bash "$IMAGES_SRC/check-containerfile.sh" "$ctx/Containerfile" "$pins" "$img" "$src/bases" ||
+    bash "$IMAGES_SRC/check-containerfile.sh" "$ctx/Containerfile" "$by" "$img" "$src/bases" ||
       exit 1
     name="${repo//\{\}/$img}"
     tag="$name:$prefix$key"
@@ -871,8 +933,8 @@ build_images() (
       echo "images: $img: digest '$digest'" >&2
       exit 1
     fi
-    check_image "$helper" "$img" "$name@$digest" "$contract" "$envfile" ${commit:+"$commit"} ||
-      exit 1
+    check_image "$helper" "$img" "$name@$digest" "$contract" "$envfile" ${commit:+"$commit"} \
+      ${kind:+"$kind"} || exit 1
     lock+=("$img=$name@$digest")
     if [[ "$img" == inference ]]; then
       check_engine_image "$helper" "$name@$digest" "$src/inference" "$out/engine" || exit 1
@@ -881,6 +943,11 @@ build_images() (
         rec+=("$line")
       done <"$out/engine/record" || exit 1
       tools+=(/usr/bin/readelf)
+    elif [[ "$img" == inference-gpu ]]; then
+      check_engine_image "$helper" "$name@$digest" "$src/$img" "$out/engine-gpu" "$img" || exit 1
+      while IFS= read -r line; do
+        rec+=("$line")
+      done <"$out/engine-gpu/record" || exit 1
     fi
     launched_bytes "$helper" "$img" "$name@$digest" "${runs[@]}" || exit 1
   done
@@ -964,6 +1031,10 @@ install_lock() (
     echo "images: $lock: inference and engine_commit come together" >&2
     exit 1
   fi
+  if ((engine == 0)) && [[ " ${seen[*]} " == *" inference-gpu "* ]]; then
+    echo "images: $lock: inference-gpu stands beside inference and engine_commit only" >&2
+    exit 1
+  fi
   _state_dir_ok "$dir" || exit 1
   tmp="$(mktemp "$dir/.images.lock.XXXXXX")" || exit 1
   if ! { chmod 600 "$tmp" && cat -- "$lock" >"$tmp" && mv -f -T -- "$tmp" "$dir/images.lock"; }; then
@@ -974,10 +1045,13 @@ install_lock() (
     "at its next start"
 )
 
-# main [all|fetch|build|install]: the checkout's paths, wired once.
+# main [all|fetch|build|gpu|gpu-build|install]: the checkout's paths, wired once. `gpu` is `all` with
+# the graphics card's engine image besides (images/card.sh), and `gpu-build` the same without the
+# fetch.
 main() {
   set -euo pipefail
-  local root out helper_bin pstate shim h state inputs
+  local root out helper_bin pstate shim h state inputs word="${1:-all}"
+  local images=(workspace harness inference)
   root="$(cd "$IMAGES_SRC/.." && pwd)"
   out="$root/target/images"
   helper_bin="$root/target/debug/examples/build_podman"
@@ -986,14 +1060,21 @@ main() {
   h="$out/helper"
   state="$(env_state_dir)"
   inputs="$state/$INPUTS_DIR"
-  case "${1:-all}" in
+  case "$word" in
     install)
       install_lock "$out/images.lock" "$state"
       return
       ;;
     fetch | build | all) ;;
+    gpu | gpu-build)
+      images+=(inference-gpu)
+      _state_dir_ok "$state" || exit 1
+      # The folder that is written to: it may be on another disk than the checkout.
+      mkdir -p "$out" || exit 1
+      card_room "$CARD_ROOM_BYTES" "$out" "$state" || exit 1
+      ;;
     *)
-      echo "usage: build.sh [all|fetch|build|install]" >&2
+      echo "usage: build.sh [all|fetch|build|gpu|gpu-build|install]" >&2
       exit 2
       ;;
   esac
@@ -1006,15 +1087,35 @@ main() {
   printf '#!/usr/bin/env bash\nexec %q %q "$@"\n' "$helper_bin" "$pstate" >"$h.tmp"
   chmod 755 "$h.tmp"
   mv -f -T -- "$h.tmp" "$h"
-  if [[ "${1:-all}" != build ]]; then
-    fetch_inputs "$IMAGES_SRC/pins" "$out" "$state" "$h" "$FETCH_CURL" "$FETCH_MAX_BYTES" \
-      "$FETCH_TIMEOUT"
-  fi
-  if [[ "${1:-all}" != fetch ]]; then
+  # Each step's failure is checked explicitly, as in the functions: a caller's `||` turns off
+  # `set -e` in here.
+  case "$word" in
+    fetch | all)
+      fetch_inputs "$IMAGES_SRC/pins" "$out" "$state" "$h" "$FETCH_CURL" "$FETCH_MAX_BYTES" \
+        "$FETCH_TIMEOUT" || exit 1
+      ;;
+    gpu)
+      fetch_card "$IMAGES_SRC/pins" "$out" "$state" "$h" "$FETCH_CURL" "$FETCH_MAX_BYTES" \
+        "$CARD_FETCH_TIMEOUT" || exit 1
+      ;;
+    gpu-build)
+      # As the card's fetch does before it asks for anything.
+      retire_lock "$out" engine/record || exit 1
+      retire_lock "$out" engine-gpu/record || exit 1
+      card_pins_agree "$IMAGES_SRC/pins" "$IMAGES_SRC/pins-gpu" || exit 1
+      ;;
+  esac
+  [[ "$word" != fetch ]] || return 0
+  build_engine "$IMAGES_SRC/pins" "$IMAGES_SRC" "$out" "$inputs" "$h" "$pstate/mounts.conf" \
+    "$root/crates/sally-core/src/model/mod.rs" 'localhost/sallyport-{}' '' || exit 1
+  if [[ "$word" == gpu* ]]; then
     build_engine "$IMAGES_SRC/pins" "$IMAGES_SRC" "$out" "$inputs" "$h" "$pstate/mounts.conf" \
-      "$root/crates/sally-core/src/model/mod.rs" 'localhost/sallyport-{}' ''
-    build_images "$IMAGES_SRC/pins" "$IMAGES_SRC" "$out" "$inputs" "$h" \
-      "$pstate/mounts.conf" "$shim" 'localhost/sallyport-{}' '' workspace harness inference
+      "$root/crates/sally-core/src/model/mod.rs" 'localhost/sallyport-{}' '' engine-gpu || exit 1
+  fi
+  build_images "$IMAGES_SRC/pins" "$IMAGES_SRC" "$out" "$inputs" "$h" "$pstate/mounts.conf" \
+    "$shim" 'localhost/sallyport-{}' '' "${images[@]}" || exit 1
+  if [[ "$word" != gpu* ]]; then
+    echo "images: the lock has no engine image for a graphics card; make images-gpu builds one"
   fi
 }
 

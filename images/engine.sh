@@ -43,7 +43,7 @@ engine_commit() {
     fi
   done
   if [[ -z "$commit" ]]; then
-    echo "images: engine: images/pins has no engine-source at one commit of ggml-org/llama.cpp" >&2
+    echo "images: engine: no engine-source at one commit of ggml-org/llama.cpp is pinned" >&2
     return 1
   fi
   while IFS= read -r line || [[ -n "$line" ]]; do
@@ -66,12 +66,14 @@ engine_commit() {
   printf '%s' "$commit"
 }
 
-# engine_outputs <helper> <ref> <dir>: copies the engine and its tables out of the image into
-# <dir>, from outside (`podman unshare`): each one a regular file with no link on its path, no
-# set-id bit and 1 to ENGINE_FILE_MAX_BYTES bytes, copied under a temporary name and renamed.
+# engine_outputs <helper> <ref> <dir> <image> <max bytes> <file>...: copies the files, the engine
+# and its tables, out of the image into <dir>, from outside (`podman unshare`): each one a regular
+# file with no link on its path, no set-id bit and 1 to <max> bytes, copied under a temporary name
+# and renamed.
 engine_outputs() (
   set -euo pipefail
-  local helper="$1" ref="$2" dir="$3" mounted
+  local helper="$1" ref="$2" dir="$3" img="$4" max="$5" mounted
+  shift 5
   mkdir -p "$dir" || exit 1
   # shellcheck disable=SC2016 # expanded by the shell inside podman unshare
   if ! mounted="$("$helper" unshare /bin/sh -c "$FIRST_LINK_SH"'
@@ -93,11 +95,11 @@ engine_outputs() (
       chmod 644 -- "$d/.$f.tmp"
       mv -f -T -- "$d/.$f.tmp" "$d/$f"
     done
-  ' sh "$ref" "$dir" "$ENGINE_OUT" "$ENGINE_FILE_MAX_BYTES" llama-server "${ENGINE_TABLES[@]}")"; then
-    echo "images: engine: its outputs were not taken from the image" >&2
+  ' sh "$ref" "$dir" "$ENGINE_OUT" "$max" "$@")"; then
+    echo "images: $img: its outputs were not taken from the image" >&2
     exit 1
   fi
-  no_mount_left "$helper" engine "$mounted"
+  no_mount_left "$helper" "$img" "$mounted"
 )
 
 # as_committed <image> <committed file> <read file>: the two are the same bytes. Else the first
@@ -111,25 +113,32 @@ as_committed() {
   return 1
 }
 
-# build_engine <pins> <src> <out> <inputs> <helper> <mounts file> <model file> <repo> <tag prefix>:
-# compiles the engine and leaves it with its tables in <out>/engine/, and beside them the record:
-# the commit and the image, the files of the context and the outputs with their sha256. Every
-# output is read again and compared on every run, whether the image was built now or before
-# (#437). Any failure leaves no images.lock and no record.
+# build_engine <pins> <src> <out> <inputs> <helper> <mounts file> <model file> <repo> <tag prefix>
+# [<image>]: compiles the engine and leaves it with its tables in <out>/<image>/, and beside them
+# the record: the commit and the image, the files of the context and the outputs with their sha256.
+# <image> is `engine`, or `engine-gpu` for the graphics card's (images/card.sh), whose tables are
+# compared with the same snapshots. Every output is read again and compared on every run, whether
+# the image was built now or before (#437). Any failure leaves no images.lock and no record.
 build_engine() (
   set -euo pipefail
-  local pins="$1" src="$2" out="$3" inputs="$4" helper="$5" mounts="$6" model="$7" repo="$8"
-  local prefix="$9" dir="$3/engine"
+  local src="$2" out="$3" inputs="$4" helper="$5" mounts="$6" model="$7" repo="$8" prefix="$9"
+  local img="${10:-engine}" pins dir="$3/${10:-engine}" max="$ENGINE_FILE_MAX_BYTES"
   local commit contract line ctx key held name i base="" tag digest sha t rec=()
+  local files=(llama-server "${ENGINE_TABLES[@]}")
+  if is_card "$img"; then
+    max="$CARD_FILE_MAX_BYTES"
+    files+=("${CARD_LIBS[@]}" "$CARD_NOTES")
+  fi
   # Every step's failure is checked explicitly: a caller's `||` turns off `set -e` in here.
-  retire_lock "$out" engine/record || exit 1
+  retire_lock "$out" "$img/record" || exit 1
+  pins="$(pins_of "$1" "$img")" || exit 1
   read_pins "$pins" || exit 1
   commit="$(engine_commit "$src" "$model")" || exit 1
   contract="$(read_contract "$src/contract")" || exit 1
-  line="$(assemble "$pins" "$src" engine "" "$inputs" "$out")" || exit 1
+  line="$(assemble "$pins" "$src" "$img" "" "$inputs" "$out")" || exit 1
   read -r ctx key <<<"$line"
-  held="$(context_at_use "$pins" "$src" engine "" "$inputs" "$ctx")" || exit 1
-  bash "$IMAGES_SRC/check-containerfile.sh" "$ctx/Containerfile" "$pins" engine "$src/bases" ||
+  held="$(context_at_use "$pins" "$src" "$img" "" "$inputs" "$ctx")" || exit 1
+  bash "$IMAGES_SRC/check-containerfile.sh" "$ctx/Containerfile" "$pins" "$img" "$src/bases" ||
     exit 1
   # The file names exactly one pinned base; an ONBUILD trigger in it would be a step of ours.
   for i in "${!PIN_BASE_REFS[@]}"; do
@@ -139,28 +148,31 @@ build_engine() (
     fi
   done
   if [[ -z "$base" ]]; then
-    echo "images: engine: no line is FROM and a pinned base reference" >&2
+    echo "images: $img: no line is FROM and a pinned base reference" >&2
     exit 1
   fi
-  name="${repo//\{\}/engine}"
+  name="${repo//\{\}/$img}"
   tag="$name:$prefix$key"
   if ! "$helper" image exists "$tag"; then
     build_context "$helper" "$mounts" "$ctx" "$tag" "$contract" || exit 1
   fi
   digest="$("$helper" image inspect --format '{{.Digest}}' "$tag")" || exit 1
   if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
-    echo "images: engine: digest '$digest'" >&2
+    echo "images: $img: digest '$digest'" >&2
     exit 1
   fi
-  engine_outputs "$helper" "$name@$digest" "$dir" || exit 1
+  engine_outputs "$helper" "$name@$digest" "$dir" "$img" "$max" "${files[@]}" || exit 1
   for t in "${ENGINE_TABLES[@]}"; do
-    as_committed engine "$src/engine/$t" "$dir/$t" || exit 1
+    as_committed "$img" "$src/engine/$t" "$dir/$t" || exit 1
   done
+  if is_card "$img"; then
+    as_committed "$img" "$src/$img/$CARD_NOTES" "$dir/$CARD_NOTES" || exit 1
+  fi
   rec+=("engine $commit $name@$digest")
   while IFS= read -r line; do
-    rec+=("context engine $line")
+    rec+=("context $img $line")
   done <<<"$held"
-  for t in llama-server "${ENGINE_TABLES[@]}"; do
+  for t in "${files[@]}"; do
     sha="$(_sha "$dir/$t")" || exit 1
     rec+=("output $t $sha")
   done
@@ -188,16 +200,20 @@ engine_built() {
   printf '%s %s' "$commit" "$sha"
 }
 
-# elf_needs <file>: over what readelf printed of a program's header, program headers and dynamic
-# section: what it would load at its start, one line each (a library, a search path, a loader),
-# or `none`. Refused unless it is position-independent, its dynamic section was read and the
-# search itself ran, so an empty answer never stands for a program that could not be read.
+# elf_needs <file> [library]: over what readelf printed of a program's header, program headers and
+# dynamic section: what it would load at its start, one line each (a library, a search path, a
+# loader), or `none`. Refused unless it is position-independent (or, with `library`, a shared
+# library), its dynamic section was read and the search itself ran, so an empty answer never stands
+# for a program that could not be read.
 elf_needs() {
-  local found rc=0
+  local found rc=0 type='Position-Independent Executable' what="the engine" as="program"
   local entries='NEEDED|RPATH|RUNPATH|AUXILIARY|FILTER|AUDIT|DEPAUDIT'
-  if ! grep -Eq '^ *Type: +DYN \(Position-Independent Executable file\)$' "$1" ||
+  if [[ "${2:-}" == library ]]; then
+    type='Shared object' what="a library" as="shared one"
+  fi
+  if ! grep -Eq "^ *Type: +DYN \\($type file\\)\$" "$1" ||
     ! grep -Eq '^Dynamic section at offset 0x[0-9a-f]+ contains [0-9]+ entr(y|ies):$' "$1"; then
-    echo "images: inference: the engine was not read as a position-independent program" >&2
+    echo "images: $what was not read as a position-independent $as" >&2
     return 1
   fi
   found="$(grep -aE "\\(($entries)\\)|^ *INTERP |program interpreter" "$1")" || rc=$?
@@ -207,48 +223,79 @@ elf_needs() {
     1) found=none rc=0 ;;
   esac
   if [[ "$rc" -ne 0 ]]; then
-    echo "images: inference: what the engine would load was not read" >&2
+    echo "images: what $what would load was not read" >&2
     return 1
   fi
   printf '%s\n' "$found"
 }
 
-# check_engine_image <helper> <ref> <committed> <dir>: the inference image from outside, running
-# nothing from it, after check_image: every path in it, with its type, mode, owner and link
-# target, equals <committed>/files, and what the engine would load equals <committed>/libs. What
-# was read stays in <dir>. A byte of a name that is not printable is shown as `?`. The list of
-# libraries does not show what is linked into the program itself. RT-SUP-03, the image build's part.
+# check_engine_image <helper> <ref> <committed> <dir> [<image>]: the inference image from outside,
+# running nothing from it, after check_image: every path in it, with its type, mode, owner and link
+# target, equals <committed>/files, and what the engine would load equals <committed>/libs. With
+# inference-gpu, that list has the needs of each file of ours in the image, the loader and the
+# libraries too, each line after the file's path. What was read stays in <dir>. A byte of a name
+# that is not printable is shown as `?`. The list of libraries does not show what is linked into the
+# program itself. RT-SUP-03, the image build's part.
 check_engine_image() (
   set -euo pipefail
-  local helper="$1" ref="$2" committed="$3" dir="$4" mounted what
+  local helper="$1" ref="$2" committed="$3" dir="$4" img="${5:-inference}" mounted what name path
+  local launched needs n=0 paths=()
   for what in find readelf; do
     if [[ ! -x "/usr/bin/$what" ]]; then
-      echo "images: inference: the checks need /usr/bin/$what" >&2
+      echo "images: $img: the checks need /usr/bin/$what" >&2
       exit 1
     fi
   done
+  launched="$(_launched "$img")" || exit 1
+  while read -r name path; do
+    paths+=("$path")
+  done <<<"$launched"
   # shellcheck disable=SC2016 # expanded by the shell inside podman unshare
   if ! mounted="$("$helper" unshare /bin/sh -c "$FIRST_LINK_SH"'
     set -eu
-    r="$1" d="$2" e="$3"
+    r="$1" d="$2"
+    shift 2
     m="$(podman image mount "$r")"
     trap "podman image umount \"$r\" >/dev/null" EXIT
     printf "%s\n" "$m"
     /usr/bin/find "$m" -xdev \( -type l -printf "%y %m %U:%G /%P -> %l\0" \) \
       -o -printf "%y %m %U:%G /%P\0" >"$d/.paths.tmp"
-    l="$(first_link "$m" "$e")"
-    [ -z "$l" ] || { echo "a link at $l" >&2; exit 1; }
-    # A file readelf cannot read is judged by what it printed, not by its status.
-    LC_ALL=C /usr/bin/readelf -W -h -l -d "$m$e" >"$d/.elf.tmp" 2>&1 || true
-  ' sh "$ref" "$dir" "$ENGINE_ENTRY")"; then
-    echo "images: inference: the image was not read from outside" >&2
+    n=0
+    for e in "$@"; do
+      l="$(first_link "$m" "$e")"
+      [ -z "$l" ] || { echo "a link at $l" >&2; exit 1; }
+      # A file readelf cannot read is judged by what it printed, not by its status.
+      LC_ALL=C /usr/bin/readelf -W -h -l -d "$m$e" >"$d/.elf.$n.tmp" 2>&1 || true
+      n=$((n + 1))
+    done
+  ' sh "$ref" "$dir" "${paths[@]}")"; then
+    echo "images: $img: the image was not read from outside" >&2
     exit 1
   fi
-  no_mount_left "$helper" inference "$mounted" || exit 1
+  no_mount_left "$helper" "$img" "$mounted" || exit 1
   LC_ALL=C tr '\0\001-\037\177-\377' '\n?' <"$dir/.paths.tmp" | LC_ALL=C sort >"$dir/files" ||
     exit 1
-  elf_needs "$dir/.elf.tmp" >"$dir/libs" || exit 1
+  if is_card "$img"; then
+    : >"$dir/libs" || exit 1
+    while read -r name path; do
+      what=""
+      [[ "$name" == llama-server ]] || what=library
+      if ! needs="$(elf_needs "$dir/.elf.$n.tmp" "$what")"; then
+        echo "images: $img: that was $path" >&2
+        exit 1
+      fi
+      while IFS= read -r what; do
+        printf '%s: %s\n' "$path" "$what"
+      done <<<"$needs" >>"$dir/libs" || exit 1
+      n=$((n + 1))
+    done <<<"$launched"
+  else
+    if ! elf_needs "$dir/.elf.0.tmp" >"$dir/libs"; then
+      echo "images: $img: that was ${paths[0]}" >&2
+      exit 1
+    fi
+  fi
   for what in files libs; do
-    as_committed inference "$committed/$what" "$dir/$what" || exit 1
+    as_committed "$img" "$committed/$what" "$dir/$what" || exit 1
   done
 )

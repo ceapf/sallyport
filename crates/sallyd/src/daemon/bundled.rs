@@ -10,8 +10,9 @@
 //!
 //! - `workspace`, `harness`, `inference`: `localhost/sallyport-<key>@sha256:<64 lowercase hex>`,
 //!   the default image of that role;
-//! - `engine_commit`: the 40 lowercase hex digits of the engine commit the inference image was
-//!   built from.
+//! - `inference-gpu`, in the same form: the engine image for the graphics card. No launch uses it;
+//! - `engine_commit`: the 40 lowercase hex digits of the engine commit that both engine images
+//!   were built from.
 //!
 //! Anything else refuses `sallyd`'s start with a reason naming the line and the check. A missing
 //! file is no bundled image at all, and a missing entry no bundled image of that role: a launch
@@ -28,9 +29,11 @@ use crate::sandbox::ImageRef;
 
 /// The lock's name in the state directory.
 pub const IMAGES_LOCK: &str = "images.lock";
-/// Largest accepted lock: four lines of at most 112 bytes fit many times over.
+/// Largest accepted lock: five lines of at most 120 bytes fit many times over.
 pub const MAX_LOCK_BYTES: u64 = 4096;
 
+/// The key of the graphics card's engine image.
+const INFERENCE_GPU: &str = "inference-gpu";
 /// The key of the engine commit.
 const ENGINE_COMMIT: &str = "engine_commit";
 /// The digits of an engine commit.
@@ -65,7 +68,10 @@ pub struct Bundled {
     pub harness: Option<ImageRef>,
     /// The default CPU inference image.
     pub inference: Option<ImageRef>,
-    /// The engine commit the inference image was built from.
+    /// The engine image for the graphics card. It is no role's default and no launch uses it; it
+    /// is here so that its contract number is compared too ([`names`](Self::names)).
+    pub inference_gpu: Option<ImageRef>,
+    /// The engine commit the inference images were built from.
     pub engine_commit: Option<EngineCommit>,
 }
 
@@ -80,14 +86,19 @@ impl Bundled {
         })
     }
 
-    /// Whether one of the three image entries has `digest`, whatever its role here: the digest
+    /// Whether one of the four image entries has `digest`, whatever its role here: the digest
     /// is the image, the name is only where it was found.
     pub(crate) fn names(&self, digest: &str) -> bool {
-        [&self.workspace, &self.harness, &self.inference]
-            .into_iter()
-            .flatten()
-            .filter_map(|entry| entry.as_str().rsplit_once('@'))
-            .any(|(_, d)| d == digest)
+        [
+            &self.workspace,
+            &self.harness,
+            &self.inference,
+            &self.inference_gpu,
+        ]
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.as_str().rsplit_once('@'))
+        .any(|(_, d)| d == digest)
     }
 }
 
@@ -133,7 +144,7 @@ pub enum LockError {
     /// A line with no `=`.
     #[error("line {0}: not KEY=value")]
     NotPair(usize),
-    /// A key that is none of the four.
+    /// A key that is none of the five.
     #[error("line {0}: unknown key")]
     UnknownKey(usize),
     /// A key given before.
@@ -180,6 +191,12 @@ pub fn parse_lock(bytes: &[u8]) -> Result<Bundled, LockError> {
                 image(n, "inference", value)?,
                 n,
                 "inference",
+            )?,
+            INFERENCE_GPU => set(
+                &mut out.inference_gpu,
+                image(n, INFERENCE_GPU, value)?,
+                n,
+                INFERENCE_GPU,
             )?,
             ENGINE_COMMIT => set(&mut out.engine_commit, commit(n, value)?, n, ENGINE_COMMIT)?,
             _ => return Err(LockError::UnknownKey(n)),

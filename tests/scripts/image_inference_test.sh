@@ -201,6 +201,8 @@ differs "a program that is no ELF file" 'printf "#!/bin/sh\n" >"$b/llama-server"
   "was not read as a position-independent program"
 differs "a cut ELF file" 'head -c 100 "$tmp/static" >"$b/llama-server"' \
   "was not read as a position-independent program"
+check "its error names the image and the path" \
+  '[[ "$err" == *"images: inference: that was /usr/local/bin/llama-server"* ]]'
 
 # The two checks after check_image, each alone: a mount of the image left behind refuses it.
 reset
@@ -297,6 +299,30 @@ for part in image commit; do
   check "a lock with the $part alone is refused ($err)" \
     '[ "$rc" -ne 0 ] && [[ "$err" == *"inference and engine_commit"* ]]'
 done
+# The engine image for the graphics card stands only beside those two.
+card="inference-gpu=localhost/sallyport-inference-gpu@$digest"
+{ cat "$tmp/lock" && echo "$card"; } >"$tmp/lock-card"
+check "a lock with the card's image beside both is installed" \
+  'install_lock "$tmp/lock-card" "$state" >/dev/null && cmp -s "$tmp/lock-card" "$state/images.lock"'
+echo "$card" >"$tmp/card-alone"
+{ cat "$tmp/lock-image" && echo "$card"; } >"$tmp/card-image"
+{ cat "$tmp/lock-commit" && echo "$card"; } >"$tmp/card-commit"
+for part in alone image commit; do
+  rc=0
+  err="$(install_lock "$tmp/card-$part" "$state" 2>&1)" || rc=$?
+  check "a lock with the card's image and not both others is refused: $part ($err)" \
+    '[ "$rc" -ne 0 ] && [[ "$err" == *"come together"* || "$err" == *"stands beside"* ]]'
+done
+for pair in "inference-gpu inference" "inference inference-gpu"; do
+  read -r key other <<<"$pair"
+  { grep -v "^$key=" "$tmp/lock-card" && echo "$key=localhost/sallyport-$other@$digest"; } \
+    >"$tmp/crossed"
+  rc=0
+  err="$(install_lock "$tmp/crossed" "$state" 2>&1)" || rc=$?
+  check "$key with the image of $other is refused ($err)" \
+    '[ "$rc" -ne 0 ] && [[ "$err" == *"$key names another image"* ]]'
+done
+check "a refused install leaves the installed lock" 'cmp -s "$tmp/lock-card" "$state/images.lock"'
 
 if [ "$fail" -ne 0 ]; then
   exit 1

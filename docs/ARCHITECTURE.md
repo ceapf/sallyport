@@ -189,14 +189,26 @@ commit named beside it (`Bundled::engine`); outside the tests only the lock's re
 `sallyport.engine-commit`, read by digest from the local store: a lock and an image that do not
 belong together are refused `engine-mismatch` too, and so is an image without the label.
 
+A fifth key, `inference-gpu`, in the same form, names the engine image for the graphics card. It
+stands only in a lock that `make images-gpu` wrote. `sallyd` reads the key and counts its digest
+among the bundled ones, and no launch uses the image: the inference role runs on the processor. A
+`sallyd` that does not know the key refuses its start with such a lock, so `sallyd` is updated
+before such a lock is installed. The image has its engine from the same source at the same commit,
+compiled with NVIDIA's CUDA 12.9. A program that is to load the driver cannot be static, so the
+image holds the loader and five C libraries beside the engine (`images/inference-gpu/files`); what
+the engine needs of CUDA is linked into it. It declares two variables, `PATH` and
+`LD_LIBRARY_PATH=/usr/lib/wsl/lib`, and carries a third label, `sallyport.engine-kind=card`, which
+the processor's image must not have. Its network inputs stand in a file of their own,
+`images/pins-gpu`, so nothing of it changes what the other images are built from.
+
 Every bundled image must also carry this `sallyd`'s contract number, exactly, in its label
 `sallyport.contract` (`images/contract`, `sally_core::image_contract::IMAGE_CONTRACT`), else the
 launch is refused `image-mismatch`, whose text says what to run. Checked are an image taken as a
 role's bundled default, an inference image, and any image of which `images.lock` names a digest,
 whatever name, role and digest it has in the manifest (podman can list two for one image). An
 image that a manifest names is not checked when the lock names none of its digests: it brings its
-own entry. Both labels are the word of whoever built the image. They find a mix-up, not a forged
-image.
+own entry. All three labels are the word of whoever built the image. They find a mix-up, not a
+forged image.
 
 The number goes up in two cases: when what `sallyd` expects of an image changes, and when a security
 fix changes what goes into an image. It is one number for all bundled images. After the second case
@@ -2203,13 +2215,17 @@ sallyport/
 │       └── tests/                   # against a fake model server and a fake tool server
 ├── images/
 │   ├── build.sh  engine.sh  lib.sh  # `make images`: fetch, build and check; writes images.lock
+│   ├── card.sh                      # `make images-gpu`: what the graphics card's image adds
 │   ├── fetch.sh                     # downloads one pinned file, opens nothing
 │   ├── check-containerfile.sh       # what a Containerfile may hold
 │   ├── pins  bases                  # every network input by content; the base each image starts from
+│   ├── pins-gpu                     # the graphics card's, read by `make images-gpu` alone
 │   ├── contract  env                # the images' contract number; the variables they may declare
 │   ├── workspace/  harness/         # python:3.12-slim by digest, non-root, sally-shim; the harness's command
 │   ├── engine/                      # compiles llama.cpp for the CPU; its flags, key names and types
-│   └── inference/                   # that engine and nothing else; its paths, variables, libraries
+│   ├── inference/                   # that engine and nothing else; its paths, variables, libraries
+│   ├── engine-gpu/                  # compiles the same source with CUDA; no launch uses it
+│   └── inference-gpu/               # that engine, the loader and the C libraries
 ├── profiles/                        # embedded in sallyd; derived by scripts/gen_seccomp.py
 │   ├── seccomp-workspace.json
 │   ├── seccomp-harness.json

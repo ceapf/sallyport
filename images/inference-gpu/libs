@@ -1,0 +1,15 @@
+/usr/local/bin/llama-server:  INTERP 0x00043c 0x000000000000043c 0x000000000000043c 0x00001c 0x00001c R 0x1
+/usr/local/bin/llama-server:  [Requesting program interpreter: /lib64/ld-linux-x86-64.so.2]
+/usr/local/bin/llama-server:  0x0000000000000001 (NEEDED) Shared library: [libcuda.so.1]
+/usr/local/bin/llama-server:  0x0000000000000001 (NEEDED) Shared library: [libm.so.6]
+/usr/local/bin/llama-server:  0x0000000000000001 (NEEDED) Shared library: [libc.so.6]
+/usr/local/bin/llama-server:  0x0000000000000001 (NEEDED) Shared library: [ld-linux-x86-64.so.2]
+/lib64/ld-linux-x86-64.so.2: none
+/lib/x86_64-linux-gnu/libc.so.6:  INTERP 0x1e0200 0x00000000001e0200 0x00000000001e0200 0x00001c 0x00001c R 0x10
+/lib/x86_64-linux-gnu/libc.so.6:  [Requesting program interpreter: /lib64/ld-linux-x86-64.so.2]
+/lib/x86_64-linux-gnu/libc.so.6:  0x0000000000000001 (NEEDED) Shared library: [ld-linux-x86-64.so.2]
+/lib/x86_64-linux-gnu/libm.so.6:  0x0000000000000001 (NEEDED) Shared library: [libc.so.6]
+/lib/x86_64-linux-gnu/libm.so.6:  0x0000000000000001 (NEEDED) Shared library: [ld-linux-x86-64.so.2]
+/lib/x86_64-linux-gnu/libdl.so.2:  0x0000000000000001 (NEEDED) Shared library: [libc.so.6]
+/lib/x86_64-linux-gnu/libpthread.so.0:  0x0000000000000001 (NEEDED) Shared library: [libc.so.6]
+/lib/x86_64-linux-gnu/librt.so.1:  0x0000000000000001 (NEEDED) Shared library: [libc.so.6]

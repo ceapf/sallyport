@@ -203,7 +203,7 @@ grep -qxF -- '  group: images-${{ github.event_name }}-${{ github.ref }}' "$root
 # A target that is no phony one does nothing once a file has its name.
 phony="$(grep '^\.PHONY:' "$root/Makefile")"
 for target in redteam redteam-lists redteam-part redteam-joined shim fuzz fuzz-part fuzz-joined nextest nextest-rest coverage deny zizmor \
-  test-scripts test-harness fmt clippy forbid-unsafe mutants-paths shim-check images engine-rows; do
+  test-scripts test-harness fmt clippy forbid-unsafe mutants-paths shim-check images images-gpu engine-rows; do
   [[ " ${phony#*:} " == *" $target "* ]] || bad "Makefile: $target is not phony"
 done
 for name in ci images; do
