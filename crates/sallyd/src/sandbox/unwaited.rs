@@ -64,7 +64,7 @@ struct Counts {
     /// Entries left by their askers that have not ended.
     late: usize,
     /// Whether one that was left could not be written. It stays so: no later entry makes up
-    /// for it.
+    /// for it, and neither does the second try of a `session.stop`, whose note then stays too.
     refused: bool,
     debt: Debt,
 }
