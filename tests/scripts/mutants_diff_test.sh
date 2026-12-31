@@ -50,7 +50,8 @@ EOF
 cat >"$tmp/bin/one-run" <<'EOF'
 #!/usr/bin/env bash
 echo "$1 $2 ${4:-whole}${5:+ shard $5}" >>"$CALLS"
-rm -rf "$3/mutants.out"
+# With a diff that holds no mutant cargo-mutants ends with 0 and touches no output.
+[ "${RESULT:-}" != nothing ] || { bash "$GATE" 0 "$3/mutants.out"; exit; }
 mkdir -p "$3/mutants.out/log"
 cd "$3/mutants.out"
 : >caught.txt; : >missed.txt; : >timeout.txt; : >unviable.txt
@@ -470,6 +471,12 @@ for result in crashed unlogged unsaid; do
 done
 echo 'fn n() {} // MUT' >>"$D/part.rs"
 RESULT=empty runs "a run that found no mutant" 1 "$P"
+# The output of an earlier run says nothing of this one.
+echo 'fn n() {} // MUT' >>"$D/part.rs"
+runs "an earlier run" 0 "$P"
+[ -s target/mutants-diff/daemon-src-part/mutants.out/caught.txt ] || bad "the earlier run left no output"
+echo 'fn n() {} // MUT' >>"$D/part.rs"
+RESULT=nothing runs "a run that writes nothing after an earlier one" 1 "$P"
 echo 'fn n() {} // MUT' >>"$D/part.rs"
 RESULT=broken runs "a run that failed before its first mutant" 1 "$P"
 two_files
