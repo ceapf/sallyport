@@ -1408,8 +1408,7 @@ impl Lx {
     /// failed `ps` panics at the check itself, so it never reads as "nothing was created".
     #[allow(dead_code)] // Only the launch-refusal tests probe for created containers.
     pub fn listed(&self) -> bool {
-        let out = podman(&["ps", "--all", "--format", "{{.Names}}"]);
-        listed_names(&out).iter().any(|n| self.owns(n))
+        listed_names().iter().any(|n| self.owns(n))
     }
 
     /// Whether a container name is one of this fixture's: a known prefix, then the scope and a
@@ -1877,23 +1876,32 @@ fn value_after<'a>(argv: &'a [String], at: usize, what: &str) -> &'a str {
 /// it never reads as "gone".
 #[allow(dead_code)] // Only the launch tests probe one name.
 pub fn listed_name(name: &str) -> bool {
-    let out = podman(&["ps", "--all", "--format", "{{.Names}}"]);
-    listed_names(&out).iter().any(|n| n == name)
+    listed_names().iter().any(|n| n == name)
 }
 
-/// The names a `podman ps --all --format {{.Names}}` run printed. Its status is checked at the
-/// moment of the probe: a failed `ps` panics, so it never reads as "nothing listed".
-fn listed_names(out: &std::process::Output) -> Vec<String> {
+/// The names of every container podman lists. The probe is checked at its own moment: a failed `ps`
+/// panics, and so does one whose output was lost, since no container at all is `[]` there. Neither
+/// ever reads as "nothing listed".
+fn listed_names() -> Vec<String> {
+    let out = podman(&["ps", "--all", "--format", "json"]);
     assert!(
         out.status.success(),
         "podman ps: {} ({})",
         out.status,
         String::from_utf8_lossy(&out.stderr).trim()
     );
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .map(str::to_owned)
-        .collect()
+    names_in(&out.stdout)
+}
+
+/// The names in what `podman ps --format json` printed; panics on anything but its list.
+fn names_in(listed: &[u8]) -> Vec<String> {
+    let all: Vec<serde_json::Value> = serde_json::from_slice(listed)
+        .unwrap_or_else(|e| panic!("podman ps gave no list ({e}): {listed:?}"));
+    let names = all.iter().flat_map(|c| {
+        let names = c["Names"].as_array();
+        names.unwrap_or_else(|| panic!("a container without its names: {c}"))
+    });
+    names.map(|n| n.as_str().unwrap().to_owned()).collect()
 }
 
 pub fn ids() -> UserIds {

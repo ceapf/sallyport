@@ -516,13 +516,14 @@ fn health_of(id: &str) -> String {
     inspect(id, "{{json .Config.Healthcheck}}")
 }
 
-/// The names of the volumes mounted in container `id`.
+/// The names of the volumes mounted in container `id`. The word before them is there with no volume
+/// too, so a lost answer never reads as "none".
 fn volumes_of(id: &str) -> Vec<String> {
-    let t = "{{range .Mounts}}{{if eq .Type \"volume\"}}{{.Name}} {{end}}{{end}}";
-    inspect(id, t)
-        .split_whitespace()
-        .map(str::to_owned)
-        .collect()
+    let t = "volumes: {{range .Mounts}}{{if eq .Type \"volume\"}}{{.Name}} {{end}}{{end}}";
+    let said = inspect(id, t);
+    let names = said.strip_prefix("volumes:");
+    let names = names.unwrap_or_else(|| panic!("podman inspect gave no list: {said:?}"));
+    names.split_whitespace().map(str::to_owned).collect()
 }
 
 /// Whether volume `name` exists: `podman volume exists` exits 0 when it does and 1 when it does
@@ -549,7 +550,8 @@ fn rt_sup_05_the_volume_probe_fails_on_a_podman_error() {
 }
 
 /// Whether a unit of the user's service manager has a name that starts with container `id`. A
-/// failed listing panics, so it never reads as "none".
+/// failed listing panics, and so does an empty one (a manager always has units of its own), so
+/// neither reads as "none".
 fn a_unit_is_named_after(id: &str) -> bool {
     let out = std::process::Command::new("systemctl")
         .args(["--user", "list-units", "--all", "--no-legend", "--plain"])
@@ -560,9 +562,9 @@ fn a_unit_is_named_after(id: &str) -> bool {
         "systemctl --user: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .any(|l| l.starts_with(id))
+    let units = String::from_utf8_lossy(&out.stdout);
+    assert!(!units.trim().is_empty(), "systemctl --user listed no unit");
+    units.lines().any(|l| l.starts_with(id))
 }
 
 /// How long it took [`MARKER`] to appear in container `id`, polled until `limit`; `None` if it
