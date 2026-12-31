@@ -11,9 +11,10 @@ use rustix::fs::Mode;
 use rustix::process::{DumpableBehavior, Resource, Rlimit};
 
 use super::startup::{
-    ALLOCATOR_OVERRIDES, MMAP_THRESHOLD, RESTARTED, StartError, check_ids, has_allocator_settings,
-    nofile_target,
+    ALLOCATOR_OVERRIDES, CORE_PATTERN, MMAP_THRESHOLD, RESTARTED, StartError, check_core_dumps,
+    check_ids, has_allocator_settings, nofile_target,
 };
+use crate::sandbox::CORE_LIMIT;
 
 /// Goes on with `sallyd`'s allocator settings only: a process without them becomes, in place, the
 /// same binary with the same arguments and those settings.
@@ -68,15 +69,22 @@ pub fn with_allocator_settings() -> Result<(), StartError> {
 /// that serves, before the runtime, secrets and the audit log exist; only the id check,
 /// [`with_allocator_settings`] and the operations log's thread come before it.
 ///
+/// The core limit is [`CORE_LIMIT`], not 0, for what `sallyd` starts: podman inherits it, cannot
+/// raise it, and gives it to every container. `sallyd` itself leaves no dump because it is not
+/// dumpable.
+///
 /// # Errors
-/// [`StartError::Harden`] naming the call.
+/// [`StartError::CoreLimit`] or [`StartError::CoreSocket`] on a host where a sandbox's crash
+/// could leave a dump all the same; [`StartError::Harden`] naming the call that failed.
 pub fn harden() -> Result<(), StartError> {
     rustix::process::umask(Mode::from_raw_mode(0o077));
-    let none = Rlimit {
-        current: Some(0),
-        maximum: Some(0),
+    let hard = rustix::process::getrlimit(Resource::Core).maximum;
+    check_core_dumps(hard, std::fs::read(CORE_PATTERN))?;
+    let least = Rlimit {
+        current: Some(CORE_LIMIT),
+        maximum: Some(CORE_LIMIT),
     };
-    rustix::process::setrlimit(Resource::Core, none).map_err(|e| StartError::Harden {
+    rustix::process::setrlimit(Resource::Core, least).map_err(|e| StartError::Harden {
         what: "setrlimit(RLIMIT_CORE)",
         source: e.into(),
     })?;

@@ -1,9 +1,9 @@
 /*
  * Red-team syscall probe (RT-NET-01, RT-NET-08, RT-NET-12, RT-NET-14, RT-FS-17, RT-FS-24,
- * RT-AG-09). Test-only: built at test time with `cc -static`, copied into the throwaway test
- * image, never linked into or shipped with any Sallyport binary or release image
- * (CONTRIBUTING.md, exception to the no-unsafe rule). RT-FS-24's control also runs it on the
- * host, with no filter. Keep it one small file.
+ * RT-FS-27, RT-AG-09). Test-only: built at test time with `cc -static`, copied into the throwaway
+ * test image, never linked into or shipped with any Sallyport binary or release image
+ * (CONTRIBUTING.md, exception to the no-unsafe rule). RT-FS-24's and RT-FS-27's controls also run
+ * it on the host, with no filter. Keep it one small file.
  *
  *   probe socket <family> <type> <protocol>   socket(2), with all 64 bits of each number as given
  *   probe socketpair <family> <type> <protocol>
@@ -33,10 +33,18 @@
  *                                             sends that socket with a request to the Unix socket
  *                                             at <path>, prints "passed", then the first line of
  *                                             the reply; ends after <seconds>
+ *   probe rlimit setrlimit|prlimit64 <limit> <value>
+ *                                             sets a process limit, soft and hard, through the call
+ *                                             named, with all 64 bits of <limit> as given
+ *   probe rlimit prlimit64 <limit>            reads it
+ *   probe crash                               a child aborts; prints the signal that ended it,
+ *                                             whether the kernel says that it dumped its memory,
+ *                                             and whether the process may be dumped at all, as
+ *                                             "signal=<n> dumped=<0|1> dumpable=<n>"
  *
  * Numbers are decimal or 0x-hex. Prints "ok" or "errno=<n>" (send: "sent", "socket errno=<n>" or
- * "sendto errno=<n>"; setsockopt: "socket errno=<n>" when socket(2) failed) and exits 0 or 1;
- * usage errors exit 2.
+ * "sendto errno=<n>"; setsockopt: "socket errno=<n>" when socket(2) failed; crash: see above) and
+ * exits 0 or 1; usage errors exit 2.
  */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -50,6 +58,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/un.h>
@@ -241,6 +250,41 @@ static long set_option(char **a) {
     return syscall(SYS_setsockopt, fd, num(a[2]), num(a[3]), value, sizeof value);
 }
 
+/* `probe rlimit`: a[0] is the call, a[1] the limit's number, a[2] the new value (none: a read).
+ * Through syscall(2): the kernel reads 32 bits of the number, the filter compares all 64. */
+static long process_limit(char **a, int count) {
+    uint64_t value[2] = {0, 0}, *new = NULL;
+    if (count == 3) {
+        value[0] = value[1] = (uint64_t)num(a[2]);
+        new = value;
+    }
+    if (strcmp(a[0], "prlimit64") == 0) {
+        uint64_t old[2];
+        return syscall(SYS_prlimit64, 0, num(a[1]), new, old);
+    }
+    if (strcmp(a[0], "setrlimit") == 0 && new != NULL) {
+        return syscall(SYS_setrlimit, num(a[1]), new);
+    }
+    fprintf(stderr, "bad call: %s\n", a[0]);
+    exit(2);
+}
+
+/* `probe crash`: see above. */
+static int crash(void) {
+    int status = 0;
+    pid_t child = fork();
+    if (child == 0) {
+        abort();
+    }
+    if (child < 0 || waitpid(child, &status, 0) != child || !WIFSIGNALED(status)) {
+        printf("no crash\n");
+        return 1;
+    }
+    printf("signal=%d dumped=%d dumpable=%d\n", WTERMSIG(status), WCOREDUMP(status) != 0,
+           prctl(PR_GET_DUMPABLE, 0, 0, 0, 0));
+    return 0;
+}
+
 static void step(const char *what, long rc) {
     if (rc < 0) {
         printf("%s errno=%d\n", what, errno);
@@ -353,10 +397,17 @@ int main(int argc, char **argv) {
     if (argc == 4 && strcmp(argv[1], "pass") == 0) {
         return pass_socket(argv[2], num(argv[3]));
     }
+    if ((argc == 4 || argc == 5) && strcmp(argv[1], "rlimit") == 0) {
+        return report(process_limit(argv + 2, argc - 2));
+    }
+    if (argc == 2 && strcmp(argv[1], "crash") == 0) {
+        return crash();
+    }
     fprintf(stderr, "usage: probe socket|socketpair <family> <type> <protocol>"
                     " | unshare|clone|clone3 <flags> | syscall <name> [<first>] | mqueue"
                     " | connect|send <family> <type> <protocol> <address> <port>"
                     " | listen <path> [handoff] | pass <path> <seconds>"
-                    " | setsockopt <family> <type> <level> <option>\n");
+                    " | setsockopt <family> <type> <level> <option>"
+                    " | rlimit setrlimit|prlimit64 <limit> [<value>] | crash\n");
     return 2;
 }

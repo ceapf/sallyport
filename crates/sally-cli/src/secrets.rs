@@ -202,18 +202,27 @@ pub fn read_terminal(
     value
 }
 
-/// Core dumps off and the process non-dumpable before a plaintext value is read (as `sallyd`'s
-/// `process::harden`).
+/// Core dumps off ([`core_limit`]) and the process non-dumpable, before a command does anything (as
+/// `sallyd`'s `process::harden`).
 ///
 /// # Errors
 /// The `errno` of the call that failed.
 pub fn harden() -> rustix::io::Result<()> {
-    let none = rustix::process::Rlimit {
-        current: Some(0),
-        maximum: Some(0),
+    use rustix::process::{DumpableBehavior, Resource, Rlimit};
+    let limit = core_limit(rustix::process::getrlimit(Resource::Core).maximum);
+    let least = Rlimit {
+        current: Some(limit),
+        maximum: Some(limit),
     };
-    rustix::process::setrlimit(rustix::process::Resource::Core, none)?;
-    rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable)
+    rustix::process::setrlimit(Resource::Core, least)?;
+    rustix::process::set_dumpable_behavior(DumpableBehavior::NotDumpable)
+}
+
+/// The core limit, soft and hard, under the `hard` one that the process was started with (`None`:
+/// unlimited): 1, for which the kernel starts no crash program of the host's, or 0 where no more
+/// is allowed. With either, a process that is not dumpable leaves no dump.
+fn core_limit(hard: Option<u64>) -> u64 {
+    hard.map_or(1, |most| most.min(1))
 }
 
 /// `sally secrets set NAME`: `read` supplies the value (it is called only for a legal name).

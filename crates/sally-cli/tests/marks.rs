@@ -94,8 +94,8 @@ fn rt_cli_01_what_a_sandbox_prints_on_a_terminal_is_marked_on_every_row() {
         let f = daemon(tag, "stdout");
         let mut t = OnTerminal::spawn(&f, &h, &args, "yes\n", Some(40));
         t.asked();
-        // Its launch validated a manifest, so it leaves no core dump, as every launch.
-        assert_eq!(t.core_limits(), ["0", "0"], "{tag}");
+        // It leaves no core dump, as every command.
+        assert_eq!(t.core_limits(), ["1", "1"], "{tag}");
         t.answer("yes\napprove\n");
         let (code, err, screen) = t.end_seen();
         assert_eq!(code, Some(0), "{tag}: {err}");

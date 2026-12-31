@@ -45,6 +45,7 @@ use super::{
     Stopper, WorkspaceRequest, blocking,
 };
 use crate::daemon::crash::CrashReporter;
+use crate::daemon::startup::check_core_pattern;
 use crate::egress::net::EgressHandle;
 use crate::egress::thread::Kept;
 use crate::llm::engine::Loss;
@@ -751,7 +752,9 @@ impl Launcher {
 
     /// Hermetic podman and the runtime, re-checked: the first step of every
     /// role's preparation, before anything touches the filesystem. A storage root read at
-    /// start outside its directory refuses here, for every role (RT-SUP-06).
+    /// start outside its directory refuses here, for every role (RT-SUP-06), and so does a host
+    /// that gives its core dumps to a socket by now (RT-FS-27): before podman holds a harness's
+    /// task or conmon a container's output.
     pub(super) async fn checked_runtime(&self) -> Result<CheckedRuntime, LaunchError> {
         self.storage
             .verdict
@@ -759,7 +762,9 @@ impl Launcher {
             .map_err(LaunchError::StorageRoot)?;
         let podman = self.podman.clone();
         let runtime = self.runtime.path().to_owned();
+        let core_pattern = self.core_pattern.clone();
         blocking(move || {
+            check_core_pattern(std::fs::read(&core_pattern)).map_err(LaunchError::CorePattern)?;
             podman.recheck()?;
             CheckedRuntime::check(&runtime)
                 .map_err(|e| LaunchError::Podman(crate::sandbox::podman::PodmanError::Binary(e)))

@@ -5,7 +5,10 @@
 
 mod common;
 
+use std::os::unix::fs::MetadataExt as _;
+use std::path::PathBuf;
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 use common::{Fake, result, stderr, stdout};
 use serde_json::json;
@@ -336,6 +339,138 @@ fn approvals_lists_prompt_text_and_says_when_cut() {
          2 more pending not shown; list again after answering these\n"
     );
     assert_eq!(o.status.code(), Some(1));
+}
+
+/// Every command leaves no core dump, also one that validates no manifest and reads no secret:
+/// what it prints can be a session's. Read while the daemon has not answered yet: the limit is 1,
+/// or 0 where the command was started with a hard limit of 0, and the process is not dumpable
+/// (its `/proc` files are root's then). Control: the first start has 0 and 2, which is neither.
+#[test]
+fn a_command_is_hardened_before_it_asks_the_daemon() {
+    for args in [
+        &["approvals"][..],
+        &["session", "list"],
+        &["models", "list"],
+    ] {
+        for (started_with, want) in [("0:2", ["1", "1"]), ("0:0", ["0", "0"])] {
+            let (answer, wait) = std::sync::mpsc::channel::<()>();
+            let f = Fake::new("harden", move |req| {
+                let _ = wait.recv();
+                result(req, json!({}))
+            });
+            let mut child = Command::new("prlimit")
+                .arg(format!("--core={started_with}"))
+                .arg(env!("CARGO_BIN_EXE_sally"))
+                .args(args)
+                .env("XDG_RUNTIME_DIR", &f.runtime)
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            let end = Instant::now() + Duration::from_secs(20);
+            while f.methods().is_empty() {
+                if let Some(status) = child.try_wait().unwrap() {
+                    panic!("{args:?}: ended before it asked: {status}");
+                }
+                if Instant::now() >= end {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("{args:?}: nothing was asked");
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let proc = PathBuf::from(format!("/proc/{}", child.id()));
+            let limits = std::fs::read_to_string(proc.join("limits"));
+            let owner = std::fs::symlink_metadata(proc.join("fd")).map(|m| m.uid());
+            drop(answer);
+            child.wait().unwrap();
+            let core = core_limits(&limits.unwrap());
+            assert_eq!(core, want, "{args:?} started with {started_with}");
+            assert_eq!(owner.unwrap(), 0, "{args:?} is dumpable");
+        }
+    }
+}
+
+/// The soft and the hard core limit in `limits`, a process's `/proc` file of that name.
+fn core_limits(limits: &str) -> Vec<String> {
+    let core = limits
+        .lines()
+        .find_map(|l| l.strip_prefix("Max core file size"))
+        .unwrap();
+    core.split_whitespace().take(2).map(str::to_owned).collect()
+}
+
+/// `sally` leaves no core dump before it reads its command line: one that does not parse can hold a
+/// secret. Its output goes to a pipe that is full, so the program stands at its first line of help
+/// or of an error, which is all it does on such a line, and is looked at there. Control: it was
+/// started with the limits 0 and 2, and without the call it would keep them.
+#[test]
+fn sally_is_hardened_before_it_reads_its_command_line() {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    use std::io::Write as _;
+    for line in ["--help", "no-such-command"] {
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        let now = Timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        while poll(&mut [PollFd::new(&writer, PollFlags::OUT)], Some(&now)).unwrap() > 0 {
+            writer.write_all(&[0; 4096]).unwrap();
+        }
+        let mut child = Command::new("prlimit")
+            .arg("--core=0:2")
+            .arg(env!("CARGO_BIN_EXE_sally"))
+            .arg(line)
+            .stdout(writer.try_clone().unwrap())
+            .stderr(writer)
+            .spawn()
+            .unwrap();
+        let proc = PathBuf::from(format!("/proc/{}", child.id()));
+        let end = Instant::now() + Duration::from_secs(20);
+        let seen = loop {
+            // In this order: the limit is set before the process stops being dumpable.
+            let owner = std::fs::symlink_metadata(proc.join("fd")).unwrap().uid();
+            let limits = std::fs::read_to_string(proc.join("limits")).unwrap();
+            let seen = (core_limits(&limits), owner);
+            let ended = child.try_wait().unwrap();
+            if ended.is_some() || seen.1 == 0 || Instant::now() >= end {
+                break (seen, ended);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let _ = child.kill();
+        let _ = child.wait();
+        drop(reader);
+        let want = ((vec!["1".to_owned(), "1".to_owned()], 0), None);
+        assert_eq!(seen, want, "sally {line}");
+    }
+}
+
+/// `sally doctor` names a hard core limit of 0, under which `sallyd` does not start. `sally` has
+/// set its own limit by then; what doctor reads still tells the two apart.
+#[test]
+fn doctor_fails_on_a_hard_core_limit_of_zero() {
+    let f = Fake::new("doccore", |req| result(req, json!({})));
+    let doctor = |limit: &str| {
+        let o = Command::new("prlimit")
+            .arg(format!("--core={limit}"))
+            .arg(env!("CARGO_BIN_EXE_sally"))
+            .arg("doctor")
+            .env("XDG_RUNTIME_DIR", &f.runtime)
+            .output()
+            .unwrap();
+        (o.status.code(), stdout(&o))
+    };
+    let (code, out) = doctor("0:0");
+    assert_ne!(code, Some(0), "{out}");
+    let failed = |out: &str| {
+        out.lines()
+            .any(|l| l.starts_with("FAIL ") && l.contains("hard limit on core dumps"))
+    };
+    assert!(failed(&out), "{out}");
+    for allowed in ["0:1", "0:2"] {
+        let (_, out) = doctor(allowed);
+        assert!(!failed(&out), "{allowed}: {out}");
+    }
 }
 
 /// With no terminal, `approve` exits non-zero before it watches.

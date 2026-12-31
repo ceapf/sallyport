@@ -7,6 +7,7 @@ use sally_core::model::ENGINE_COMMIT;
 use super::parts::PinError;
 use super::{RoleRunning, Running};
 use crate::daemon::bundled::EngineCommit;
+use crate::daemon::startup::StartError;
 use crate::egress::inject::CredentialsError;
 use crate::egress::net::EgressError;
 use crate::sandbox::dirs::DirError;
@@ -69,6 +70,10 @@ pub enum LaunchError {
     /// (RT-SUP-06): every launch is refused until it is moved and `sallyd` restarted.
     #[error("storage: {0}")]
     StorageRoot(crate::sandbox::storage::Outside),
+    /// The host gives core dumps to a socket now, for which the kernel looks at no core limit, or
+    /// its setting cannot be read (RT-FS-27): a crash in the container could leave a dump.
+    #[error("host: {0}")]
+    CorePattern(#[source] StartError),
     /// A mount inside the container is not the pinned object.
     #[error("sandbox.mount_mismatch: {0}")]
     MountMismatch(Mismatch),
@@ -219,6 +224,7 @@ impl LaunchError {
             | Self::Argv(_)
             | Self::Podman(_)
             | Self::StorageRoot(_)
+            | Self::CorePattern(_)
             | Self::MountLink(_)
             | Self::EngineConfig(_)
             | Self::Probe { .. }
@@ -260,6 +266,7 @@ impl LaunchError {
             Self::Argv(_) => "argv",
             Self::Podman(_) => "podman-config",
             Self::StorageRoot(_) => "storage-root",
+            Self::CorePattern(_) => "core-pattern",
             Self::MountMismatch(_) => "mount-mismatch",
             Self::MountLink(_) => "mount-link",
             Self::EngineConfig(_) => "engine-config",
@@ -713,6 +720,21 @@ mod tests {
             e.detail(),
             "storage: podman's graph root /srv/store is not inside /h/share (XDG_DATA_HOME); \
              move it there"
+        );
+    }
+
+    /// RT-FS-27: a host whose core dumps go to a socket refuses every launch with its own reason,
+    /// naming the setting and what to do.
+    #[test]
+    fn a_core_pattern_with_a_socket_is_core_pattern() {
+        let e = LaunchError::CorePattern(StartError::CoreSocket);
+        assert_eq!(e.reason(), "core-pattern");
+        assert_eq!(e.event(), "sandbox.refuse");
+        assert_eq!(
+            e.detail(),
+            "host: /proc/sys/kernel/core_pattern begins with @: the kernel gives a sandbox's memory \
+             to that socket when a program in it crashes, whatever its core limit; set another \
+             core_pattern"
         );
     }
 

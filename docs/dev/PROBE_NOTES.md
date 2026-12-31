@@ -531,6 +531,25 @@ storage read first, state re-checked before and after each call), unless it says
 
 ## Kernel and namespaces
 
+- What a core limit does to a crash, by the host's `core_pattern` (read in `fs/coredump.c` of the
+  6.18 kernel that WSL ships): a process that is not dumpable is skipped
+  first, before the pattern is looked at (`coredump_skip`). For a program (`|…`), a soft limit of 1
+  ends the dump before the program is set up ("RLIMIT_CORE is set to 1, aborting core"), and any
+  other value, 0 too, becomes unlimited. For a file, a limit below one page writes none
+  (`min_coredump`). For a socket (`@…`) the limit becomes unlimited without being looked at.
+  Measured on WSL with its own crash program in force (Dec 2026, once each): under a limit of 0 a
+  dump, under 1 none. A dump holds in full, also their parts never used, each private memory area
+  that was written to and each shared one that no file stands behind (`vma_dump_size`): one page
+  used in a private area of 3 GB gave a dump of 3.2 GB. RT-FS-27's crash test on WSL with the dumps
+  given to a program (31 Dec 2026, one run): its control on the host, under a limit of 0, was
+  dumped; the crash in each of the three roles was not, and the kernel's log has the line above
+  three times. (RT-FS-27)
+- An unprivileged process cannot raise a hard limit, so a podman whose hard core limit is 0 cannot
+  give a container 1: `podman init` fails, "crun: setrlimit `RLIMIT_CORE`: Operation not
+  permitted". crun sets the limits before it loads the seccomp filter: with a filter that refuses
+  to set the core limit, `init`, `start` and `exec` work and the limit is there. (Podman 4.9.3,
+  Dec 2026, RT-FS-27)
+
 - A pty in canonical mode keeps at most 4095 bytes of a line and drops the rest without an
   error; the newline still ends the line. A read of 4095 data bytes therefore cannot be told
   from a cut line, so the `secrets set` prompt takes at most 4094 (`TTY_MAX_VALUE_BYTES`;

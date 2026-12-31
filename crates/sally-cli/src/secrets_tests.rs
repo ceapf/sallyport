@@ -30,6 +30,14 @@ impl Drop for Scratch {
     }
 }
 
+#[test]
+fn the_core_limit_is_one_unless_the_hard_limit_is_zero() {
+    for hard in [None, Some(u64::MAX), Some(2), Some(1)] {
+        assert_eq!(core_limit(hard), 1, "{hard:?}");
+    }
+    assert_eq!(core_limit(Some(0)), 0);
+}
+
 /// Runs `f` with fresh writers; returns its code, stdout and stderr.
 fn run(f: impl FnOnce(&mut Out<'_>) -> u8) -> (u8, String, String) {
     let (mut out, mut err) = (Vec::new(), Vec::new());

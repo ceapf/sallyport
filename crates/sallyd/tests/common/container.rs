@@ -215,8 +215,8 @@ impl Drop for RemoveOnDrop {
 }
 
 /// The probe, compiled static from the red-team tree. It goes into the throwaway test images, and
-/// RT-FS-24's control runs it on the host with no filter. Test-only: it is part of no product
-/// binary and no release image (CONTRIBUTING.md).
+/// RT-FS-24's and RT-FS-27's controls run it on the host with no filter. Test-only: it is part of
+/// no product binary and no release image (CONTRIBUTING.md).
 pub fn probe_binary(out: &Path) {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/redteam/probe/probe.c");
     let status = Command::new("cc")
@@ -778,6 +778,8 @@ struct Knobs {
     roots_owner: Option<u32>,
     /// What the launcher is told `images.lock` names (nothing, as without a lock).
     bundled: Bundled,
+    /// The file that each launch reads as the host's `core_pattern` (`None`: the host's own).
+    core_pattern: Option<PathBuf>,
 }
 
 impl Knobs {
@@ -790,6 +792,7 @@ impl Knobs {
             inference: None,
             engine_commit: None,
         },
+        core_pattern: None,
     };
 }
 
@@ -926,6 +929,28 @@ impl Lx {
             None,
             Knobs {
                 bundled,
+                ..Knobs::PRODUCTION
+            },
+        )
+    }
+
+    /// [`with_podman`](Self::with_podman), with a launcher that reads the file at `core_pattern`
+    /// as the host's: only root sets the real one.
+    #[allow(dead_code)] // Only RT-FS-27 changes what the host does with core dumps.
+    pub fn with_podman_and_core_pattern(
+        wrap: impl FnOnce(&Path) -> PathBuf,
+        core_pattern: PathBuf,
+    ) -> Self {
+        let real = resolve_podman(None).unwrap().path().to_owned();
+        Self::build_as(
+            None,
+            None,
+            Some(wrap(&real)),
+            DiskFloor::default(),
+            Some(io_lock(false)),
+            None,
+            Knobs {
+                core_pattern: Some(core_pattern),
                 ..Knobs::PRODUCTION
             },
         )
@@ -1140,6 +1165,9 @@ impl Lx {
             cleanup: knobs.cleanup,
             spawner: steps.clone(),
             notes: Arc::new(notes),
+            core_pattern: knobs
+                .core_pattern
+                .unwrap_or_else(|| "/proc/sys/kernel/core_pattern".into()),
         });
         static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1664,6 +1692,11 @@ impl Lx {
                 );
                 argv.drain(at..at + 2);
             }
+            LeaveOut::Core => {
+                let at = ulimit_at(&argv, "core=");
+                assert_eq!(argv[at + 1], "core=1:1", "the product core limit");
+                argv[at + 1] = "core=0:0".to_owned();
+            }
             LeaveOut::GitShields { guest } => remove_binds_below(&mut argv, guest),
             LeaveOut::Probe => {}
         }
@@ -1729,6 +1762,9 @@ pub enum LeaveOut<'a> {
     /// The message-queue limit: `--ulimit msgqueue=0:0` is removed, so podman's inherited limit
     /// applies.
     Msgqueue,
+    /// The core limit of 1: `--ulimit core=1:1` becomes `core=0:0`, which a host's crash program
+    /// is started in spite of. Nothing crashes in a container that has it.
+    Core,
     /// The git shields of the mount at `guest` (RT-FS-12): every bind and overlay below it is
     /// removed.
     GitShields { guest: &'a str },

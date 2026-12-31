@@ -94,6 +94,7 @@ pub use podman::{PODMAN_PATH_VAR, Podman, PodmanError, PodmanHost};
 pub use profiles::profile;
 pub use scan::{GitScan, LaunchScan, Pin, PinKind, ScanError, ScanLimits, scan_mounts};
 pub use task::{TASK_VAR, Task};
+pub(crate) use types::CORE_LIMIT;
 pub use types::{
     ArgvError, CheckedRuntime, CommonArgs, INSTALLATION_LABEL, ImageRef, InferenceSpec,
     Installation, ModelBind, ModelLease, OverlayDirs, Role, SessionId, SessionPaths, UserIds,

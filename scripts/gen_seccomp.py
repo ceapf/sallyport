@@ -19,6 +19,8 @@ properties below, so a regenerated profile that drifts fails CI.
   `socketpair` is allowed for AF_UNIX only, in every role; every other family gets ENOSYS too.
 - `setsockopt` is allowed for the pairs of level and option in SOCKET_OPTIONS only, in every role;
   any other pair gets ENOSYS, SO_LINGER among them.
+- `setrlimit` and `prlimit64` are allowed for each number in LIMITS only, in every role; the core
+  limit is not on the list, and `prlimit64` may read it. Setting it gets ENOSYS.
 - Only native architectures: no 32-bit sub-architectures, so `int 0x80` (and `socketcall`,
   which cannot be argument-filtered) never reaches an allow rule.
 """
@@ -42,7 +44,15 @@ REMOVED = frozenset(
     """.split()
 )
 # Dropped from every rule and re-added below with argument filters.
-REPLACED = frozenset({"clone", "clone3", "socket", "socketpair", "setsockopt"})
+REPLACED = frozenset(
+    {"clone", "clone3", "socket", "socketpair", "setsockopt", "setrlimit", "prlimit64"}
+)
+
+RLIMIT_CORE = 4
+# The kernel's process limits without the core limit, whose 1 keeps a crash from leaving a dump on
+# the host (RT-FS-27). A number above 15 is none of the kernel's.
+# Always a list of what is allowed, for the reason given at SOCKET_OPTIONS.
+LIMITS = tuple(n for n in range(16) if n != RLIMIT_CORE)
 
 AF_UNIX, AF_INET, AF_INET6, AF_NETLINK = 1, 2, 10, 16
 NETLINK_ROUTE = 0
@@ -142,6 +152,28 @@ def ip_socket(family: int, kind: int, protocol: int, name: str) -> Rule:
     }
 
 
+def limit_rule(call: str, args: list[tuple[int, int]], what: str) -> Rule:
+    return {
+        "names": [call],
+        "action": "SCMP_ACT_ALLOW",
+        "args": [
+            {"index": index, "value": value, "valueTwo": 0, "op": "SCMP_CMP_EQ"}
+            for index, value in args
+        ],
+        "comment": f"{call}: {what} (ARCHITECTURE section 3.4; RT-FS-27).",
+    }
+
+
+def with_limits(profile: dict[str, Any]) -> dict[str, Any]:
+    rules: list[Rule] = list(profile["syscalls"])
+    rules.extend(limit_rule("setrlimit", [(0, n)], f"limit {n}") for n in LIMITS)
+    rules.extend(limit_rule("prlimit64", [(1, n)], f"limit {n}") for n in LIMITS)
+    # A null pointer in place of the new value: nothing is set.
+    read = [(1, RLIMIT_CORE), (2, 0)]
+    rules.append(limit_rule("prlimit64", read, "the core limit, read only"))
+    return {**profile, "syscalls": rules}
+
+
 def with_sockets(profile: dict[str, Any], families: list[int]) -> dict[str, Any]:
     rules: list[Rule] = list(profile["syscalls"])
     for family in families:
@@ -189,7 +221,7 @@ def main(argv: list[str]) -> int:
         print("usage: gen_seccomp.py <containers-common seccomp.json>", file=sys.stderr)
         return 2
     with open(argv[1], encoding="utf-8") as f:
-        base = strip(json.load(f))
+        base = with_limits(strip(json.load(f)))
     inet = [AF_UNIX, AF_INET, AF_INET6, AF_NETLINK]
     for role, profile in [
         ("workspace", with_sockets(base, inet)),

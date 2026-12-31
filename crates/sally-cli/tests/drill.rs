@@ -51,8 +51,8 @@ fn drilled(tag: &str, does: [Does; 8], answer: &str) -> (Vec<String>, i32, Strin
     ] {
         assert!(asked.contains(said), "{said}: {asked}");
     }
-    // Its launch validated a manifest, so it leaves no core dump, as every launch.
-    assert_eq!(t.core_limits(), ["0", "0"]);
+    // It leaves no core dump, as every command.
+    assert_eq!(t.core_limits(), ["1", "1"]);
     let top = std::fs::metadata(h.join(TOP)).unwrap();
     assert_eq!(top.permissions().mode() & 0o7777, 0o700);
     t.answer("yes\n");

@@ -9,7 +9,7 @@ use super::intent::Intent;
 use super::{Mismatch, ensure};
 use crate::sandbox::engine::IMAGE_ENV;
 use crate::sandbox::task::TASK_VAR;
-use crate::sandbox::types::{MSGQUEUE_LIMIT, NOFILE_LIMIT, Role, WORKDIR};
+use crate::sandbox::types::{CORE_LIMIT, MSGQUEUE_LIMIT, NOFILE_LIMIT, Role, WORKDIR};
 
 /// `--init`: podman runs the checked catatonit at this path, then the command.
 pub const INIT_GUEST: &str = "/run/podman-init";
@@ -173,7 +173,8 @@ fn check_caps(c: &Capabilities) -> Result<(), Mismatch> {
     Ok(())
 }
 
-/// Exactly `RLIMIT_CORE` 0/0 (`--ulimit core=0`), `RLIMIT_MSGQUEUE` at the launcher's
+/// Exactly `RLIMIT_CORE` at the launcher's [`CORE_LIMIT`] soft and hard (`--ulimit core=1:1`,
+/// RT-FS-27: 0 is refused too, it does not stop a host's crash program), `RLIMIT_MSGQUEUE` at its
 /// [`MSGQUEUE_LIMIT`] soft and hard (`--ulimit msgqueue=0:0`, RT-AG-09), `RLIMIT_NOFILE` at the
 /// launcher's [`NOFILE_LIMIT`] soft and hard (`--ulimit nofile=…`, a lower or higher value
 /// refused alike; it does not bound descriptors in flight (#271)), and podman's
@@ -186,7 +187,11 @@ fn check_rlimits(limits: &[Rlimit], f: &Facts) -> Result<(), Mismatch> {
         seen.push(r.kind.as_str());
         let own = match r.kind.as_str() {
             "RLIMIT_CORE" => {
-                ensure(r.hard == 0 && r.soft == 0, &field, "not 0")?;
+                ensure(
+                    r.hard == CORE_LIMIT && r.soft == CORE_LIMIT,
+                    &field,
+                    "not the launcher's core limit",
+                )?;
                 continue;
             }
             "RLIMIT_NOFILE" => {

@@ -9,6 +9,8 @@ fn good() -> Facts {
         runtime_dir: Some(Ok((1000, 0o40700, true))),
         euid: 1000,
         storage_conf: false,
+        core_hard: Some(1),
+        core_pattern: Ok(Some("core\n".into())),
     }
 }
 
@@ -93,6 +95,47 @@ fn root_fails_and_a_storage_conf_is_only_noted() {
     assert_eq!(verdicts(&f).1, EXIT_OK);
 }
 
+/// RT-FS-27: the two hosts on which `sallyd` refuses to start.
+#[test]
+fn a_hard_core_limit_of_zero_and_a_core_pattern_with_a_socket_fail() {
+    assert!(is_fail(&core_limit(Some(0))));
+    for hard in [Some(1), Some(2), None] {
+        assert!(matches!(core_limit(hard), Verdict::Pass(_)), "{hard:?}");
+    }
+    let pattern = |p: &str| core_pattern(&Ok(Some(p.into())));
+    for p in ["@/run/dumps.sock\n", "@@/run/dumps.sock\n"] {
+        assert!(is_fail(&pattern(p)), "{p:?}");
+    }
+    for p in ["core\n", "|/usr/lib/crash %p\n", "/var/core/%p@%h\n", "\n"] {
+        assert!(matches!(pattern(p), Verdict::Pass(_)), "{p:?}");
+    }
+    assert!(matches!(core_pattern(&Ok(None)), Verdict::Pass(_)));
+    assert!(matches!(
+        core_pattern(&Err("x".into())),
+        Verdict::Unknown(_)
+    ));
+    for f in [
+        Facts {
+            core_hard: Some(0),
+            ..good()
+        },
+        Facts {
+            core_pattern: Ok(Some("@/run/dumps.sock\n".into())),
+            ..good()
+        },
+    ] {
+        assert_eq!(verdicts(&f).1, EXIT_REFUSED, "{f:?}");
+    }
+}
+
+#[test]
+fn a_file_that_is_not_there_is_no_failed_read() {
+    let failed = |kind: std::io::ErrorKind| if_there(Err(kind.into()));
+    assert_eq!(if_there(Ok("core\n".into())), Ok(Some("core\n".into())));
+    assert_eq!(failed(std::io::ErrorKind::NotFound), Ok(None));
+    assert!(failed(std::io::ErrorKind::PermissionDenied).is_err());
+}
+
 #[test]
 fn an_unreadable_fact_outranks_a_failure() {
     let f = Facts {
@@ -122,5 +165,6 @@ fn doctor_prints_one_tagged_line_per_check() {
     assert_eq!(code, EXIT_REFUSED);
     let out = String::from_utf8(out).unwrap();
     let tags: Vec<&str> = out.lines().map(|l| &l[..4]).collect();
-    assert_eq!(tags, ["PASS", "PASS", "PASS", "FAIL", "NOTE"]);
+    let want = ["PASS", "PASS", "PASS", "FAIL", "NOTE", "PASS", "PASS"];
+    assert_eq!(tags, want);
 }

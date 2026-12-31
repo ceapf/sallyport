@@ -39,6 +39,17 @@ fn rt_ag_18_the_daemons_choices_hold_the_session_limit() {
     ));
 }
 
+/// Every launch of the daemon looks at the kernel's own setting for core dumps, and nothing else
+/// chooses the file (RT-FS-27).
+#[test]
+fn the_daemons_launches_read_the_hosts_own_core_pattern() {
+    let choices = daemon_choices(1 << 20, PathBuf::from("/nonexistent/secrets"));
+    assert_eq!(
+        choices.core_pattern,
+        PathBuf::from("/proc/sys/kernel/core_pattern")
+    );
+}
+
 /// RT-SUP-06: both storage roots read at start join the daemon's storage denylist entries,
 /// after the defaults, and the check reaches the launcher unchanged, verdict included.
 #[test]

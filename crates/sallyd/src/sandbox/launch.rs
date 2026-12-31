@@ -6,8 +6,8 @@
 //!
 //! 1. reserve the session's mounts against every live session (B4 overlap rule, by path and by
 //!    identity);
-//! 2. re-check hermetic podman and the runtime; scan every mount (sockets, `.git` shields,
-//!    pins);
+//! 2. re-check where the host's core dumps go (RT-FS-27), hermetic podman and the runtime; scan
+//!    every mount (sockets, `.git` shields, pins);
 //! 3. create the 0700 session directories and write the seccomp profiles; build and check the
 //!    argv (`create`, never `run`); with `network.mode: proxy`, bind the session's `net.sock`
 //!    (0600) in the workspace socket directory and start its egress listener (Task 8;
@@ -430,6 +430,10 @@ pub struct LauncherParts {
     pub spawner: Arc<dyn LaunchSpawner>,
     /// Where a stop that did not wait for its entries says so for the next start.
     pub notes: Arc<Notes>,
+    /// Where every launch reads what the host does with core dumps (RT-FS-27): `sallyd` passes
+    /// [`crate::daemon::startup::CORE_PATTERN`], tests a file of their own, since only root sets
+    /// the host's.
+    pub core_pattern: PathBuf,
 }
 
 /// Launches and tears down sandboxes for one `sallyd`. Shared as `Arc<Launcher>`.
@@ -452,6 +456,7 @@ pub struct Launcher {
     crash: CrashReporter,
     cleanup: CleanupSchedule,
     spawner: Arc<dyn LaunchSpawner>,
+    core_pattern: PathBuf,
     /// By role and id (every role's container has its session's id), the containers
     /// this launcher is removing and has not confirmed gone: a failed launch's probe or
     /// container (in before the first cleanup try, out once both are confirmed gone, never at
@@ -530,6 +535,7 @@ impl Launcher {
             crash: p.crash,
             cleanup: p.cleanup,
             spawner: p.spawner,
+            core_pattern: p.core_pattern,
             unfinished: Unconfirmed::default(),
             kept_leases: Mutex::new(BTreeMap::new()),
             walks: Arc::new(tokio::sync::Semaphore::new(1)),

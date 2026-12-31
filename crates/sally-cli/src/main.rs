@@ -325,7 +325,16 @@ enum Remote {
     Chat { model: String, prompt: String },
 }
 
+/// Core dumps go off first of all, for every command: it may hold a secret, a prompt or what a
+/// session said, and a line that does not parse can have a secret in it too.
 fn main() -> ExitCode {
+    if let Err(e) = secrets::harden() {
+        let _ = writeln!(
+            std::io::stderr(),
+            "sally: core dumps could not be turned off: {e}"
+        );
+        return ExitCode::from(EXIT_FAILED);
+    }
     let args: Vec<OsString> = std::env::args_os().collect();
     let code = match Cli::try_parse_from(&args) {
         Ok(cli) => run(cli.cmd),
@@ -375,11 +384,6 @@ fn local(cmd: Cmd, paths: &Paths) -> Result<u8, Remote> {
     Ok(match cmd {
         Cmd::Doctor => doctor::doctor(&doctor::facts(paths), &mut o),
         Cmd::Manifest { cmd } => {
-            // A manifest that names a secret has the store read for its names (its values are
-            // dropped at once): core dumps go off first, as for `sally secrets`.
-            if let Err(code) = hardened(o.err) {
-                return Ok(code);
-            }
             let (store, config) = (paths.secrets_file(), paths.config_file());
             let files = local::Files {
                 store: &store,
@@ -430,14 +434,6 @@ fn connect(paths: &Paths) -> Result<Client, Error> {
     socket_path(paths).and_then(|p| Client::connect(&p))
 }
 
-/// Core dumps off, before a secrets store is read; `Err` with the exit code, its reason on `err`.
-fn hardened(err: &mut dyn std::io::Write) -> Result<(), u8> {
-    secrets::harden().map_err(|e| {
-        let _ = writeln!(err, "sally: core dumps could not be turned off: {e}");
-        EXIT_FAILED
-    })
-}
-
 /// `sally run`, given the terminals this process has: the ones it draws on, and the one it asks on
 /// when stdin is one too and no value is given in `accept`.
 fn run_agent(
@@ -448,10 +444,6 @@ fn run_agent(
     paths: &Paths,
     o: &mut Out<'_>,
 ) -> u8 {
-    // Its launch validates a manifest, as `gated` does for the others.
-    if let Err(code) = hardened(o.err) {
-        return code;
-    }
     let (store, config) = (paths.secrets_file(), paths.config_file());
     let run = |terminal: Option<&mut Tty<'_>>, o: &mut Out<'_>| {
         let ask = agent::Ask {
@@ -478,10 +470,6 @@ fn run_agent(
 
 /// `sally drill`, on the terminal that stdin is: it has no other consent, and nobody else to ask.
 fn run_drill(paths: &Paths, o: &mut Out<'_>) -> u8 {
-    // Its launch validates a manifest, as `gated` does for the others.
-    if let Err(code) = hardened(o.err) {
-        return code;
-    }
     let asks = rustix::termios::isatty(std::io::stdin());
     let Some(tty) = asks.then(open_tty).and_then(Result::ok) else {
         let _ = writeln!(
@@ -524,11 +512,6 @@ fn sizes() -> Sizes<'static> {
 }
 
 fn run_secrets(cmd: SecretsCmd, paths: &Paths, o: &mut Out<'_>) -> u8 {
-    // Every subcommand holds plaintext (set: the value; list and rm: the whole store), so core
-    // dumps go off before any of it is read.
-    if let Err(code) = hardened(o.err) {
-        return code;
-    }
     let store = paths.secrets_file();
     match cmd {
         SecretsCmd::Set { name } => {
@@ -542,10 +525,6 @@ fn run_secrets(cmd: SecretsCmd, paths: &Paths, o: &mut Out<'_>) -> u8 {
 
 /// `sally recording setup`, on the terminal that stdin is: the passphrase comes from nowhere else.
 fn set_up_recording(file: &Path, paths: &Paths, o: &mut Out<'_>) -> u8 {
-    // It holds the passphrase and the private key.
-    if let Err(code) = hardened(o.err) {
-        return code;
-    }
     let asks = rustix::termios::isatty(std::io::stdin());
     let Some(tty) = asks.then(open_tty).and_then(Result::ok) else {
         let _ = writeln!(
@@ -589,10 +568,6 @@ fn run_remote(cmd: Remote, paths: &Paths) -> u8 {
                 err: &mut stderr,
             };
             if let Err(code) = chat::check_prompt(prompt, &mut o) {
-                return code;
-            }
-            // Its launch validates a manifest, as `gated` does for the others.
-            if let Err(code) = hardened(&mut stderr) {
                 return code;
             }
             let asks = rustix::termios::isatty(std::io::stdin());
@@ -739,17 +714,15 @@ fn asking<T>(tty: &std::fs::File, with: impl FnOnce(&mut Tty<'_>) -> T) -> Optio
     }))
 }
 
-/// The launch gate for the manifest named `manifest` ([`consent::launch_text`]): core dumps off
-/// first (the store's names are read), then the text to send, or the exit code. The terminal is
-/// `/dev/tty`, opened only when stdin is a terminal too and no hash is given (the hash is the
-/// consent then); nothing from stdin is ever an answer.
+/// The launch gate for the manifest named `manifest` ([`consent::launch_text`]): the text to send,
+/// or the exit code. The terminal is `/dev/tty`, opened only when stdin is a terminal too and no
+/// hash is given (the hash is the consent then); nothing from stdin is ever an answer.
 fn gated(
     manifest: &std::path::Path,
     accept: Option<&str>,
     paths: &Paths,
     err: &mut dyn std::io::Write,
 ) -> Result<String, u8> {
-    hardened(err)?;
     let (store, config) = (paths.secrets_file(), paths.config_file());
     let files = local::Files {
         store: &store,

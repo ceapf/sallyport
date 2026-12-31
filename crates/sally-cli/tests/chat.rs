@@ -76,8 +76,8 @@ fn a_reply_on_a_terminal_is_marked_on_every_row() {
     let mut t = OnTerminal::spawn(&f, &h, &args(), "yes\n", Some(40));
     let screen = t.asked();
     assert!(screen.contains(&digest()), "{screen:?}");
-    // Its launch validated a manifest, so it leaves no core dump, as every launch.
-    assert_eq!(t.core_limits(), ["0", "0"]);
+    // It leaves no core dump, as every command.
+    assert_eq!(t.core_limits(), ["1", "1"]);
     t.answer("no\n");
     let (code, err) = t.end();
     assert_eq!(code, Some(1), "{err}");

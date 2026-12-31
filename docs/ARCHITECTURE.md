@@ -95,7 +95,7 @@ flowchart LR
 | `sallyd::rpc` | `control.sock` (trusted methods, §4.1) and per-session `agent.sock` (the MCP subset, §4.2); bounded NDJSON framing, duplicate-key-refusing JSON, per-session rate and connection caps, `SO_PEERCRED` UID check before a byte is read, an audit entry before every reply | **yes** |
 | `sallyd::llm` | Per-session `llm.sock` (§4.4): HTTP/1.1 through hyper; the broker reads and decides on the head itself and gates hyper's writes; strict body allowlist; the model backend is a constructor argument: for a session started with a model, its own instance's engine (`engine`), which gets a request written from the checked chat (`request`) and whose answer is parsed as hostile input (`engine_wire`, `engine_events`, `engine_reply`) | **yes** |
 | `sallyd::session` | Lifecycle (§5.4): launch the workspace → list and supervise → for a session with a model, launch its instance and wait until its engine is ready → bind and serve `agent.sock`, and `llm.sock` with a model → for one with a harness, bind `out.sock` too, launch it and take its output there → stop (every container keeps an owner that stops it, also after a panic). An instance belongs to one session, carries its id and ends with it | yes |
-| `sallyd::daemon` | Startup (Task 12): before the log and its thread, root and set-id refused, then `sallyd` starts itself again once, in place, with its allocator settings (`MALLOC_MMAP_THRESHOLD_=131072`, and none of `GLIBC_TUNABLES`, `MALLOC_MMAP_MAX_`, `MALLOC_TRIM_THRESHOLD_` and `MALLOC_TOP_PAD_`; `SALLYD_RESTARTED` marks it), unless it was started with them, and refuses to go on without them; then umask 077, no core dumps, non-dumpable, refuse root and set-id, the `$XDG_RUNTIME_DIR/sallyport` fd checked and `flock`ed for life (one `sallyd` per user), `NOFILE` raised; the crash reporter that turns a session task's panic into `session.crash` | **yes** |
+| `sallyd::daemon` | Startup (Task 12): before the log and its thread, root and set-id refused, then `sallyd` starts itself again once, in place, with its allocator settings (`MALLOC_MMAP_THRESHOLD_=131072`, and none of `GLIBC_TUNABLES`, `MALLOC_MMAP_MAX_`, `MALLOC_TRIM_THRESHOLD_` and `MALLOC_TOP_PAD_`; `SALLYD_RESTARTED` marks it), unless it was started with them, and refuses to go on without them; then umask 077, no core dumps (its own core limit is the containers', 1, since podman inherits it; a hard limit of 0, or a `core_pattern` that begins with `@`, refuses the start: RT-FS-27), non-dumpable, refuse root and set-id, the `$XDG_RUNTIME_DIR/sallyport` fd checked and `flock`ed for life (one `sallyd` per user), `NOFILE` raised; the crash reporter that turns a session task's panic into `session.crash` | **yes** |
 | `sallyd::oplog` | The operational log on stderr: in-tree, no `tracing` subscriber. Diagnostics only, after the audit entry; each value redacted, escaped (`sally-core::text`) and capped at 4 KiB, the line at 16 KiB; a bounded queue and a writer thread, so logging never blocks. Never manifests, argv, bodies, model output or environment | yes |
 | `sallyd::tools` | The built-in tools as the approvals `Executor` (§4.3, Task 11): `path` (guest path → mount + canonical rel), `args`, `fs` (openat2 beneath a checked root: the host pin for `brokered`/`ro`, the workspace's own view through the container init's `/proc/<pid>/root` for `rw`/`staged`), `tag` (destructive tagger), `shell` + `exec` (`podman exec` runner; finds, limits and kills the call's processes through pidfds), `procs`, and `fetch` (`fetch_url` the URL, `fetch` the checks and the reply, `fetch_client` one exchange through the session proxy's `Connector`, §7) | **yes** |
 | `sallyd::approvals` | Queue, canonicalization, rendering sanitization, single-use IDs, timeout, flood control, notifications to UI/CLI | **yes** |
@@ -227,7 +227,7 @@ policy (`Allowed`), an **allowlist**:
 - every option at most once (mounts, variables, `--security-opt` and `--ulimit` kinds included;
   `--tmpfs` once per target: `/tmp` in every role, and the socket directory besides it in the
   inference role only), no bind and tmpfs at, above or below the same path,
-  every hardening option exactly once, `--ulimit` as exactly `core=0`, `nofile=512:512` and
+  every hardening option exactly once, `--ulimit` as exactly `core=1:1`, `nofile=512:512` and
   `msgqueue=0:0`;
 - every `-v` source a declared source of that role at its declared guest path: `ro` grants only a
   read-only bind, `rw` a read-write bind plus binds and overlays of paths inside it at the
@@ -245,7 +245,8 @@ podman --runtime <checked runtime_path>          # AMENDMENTS-02 B5: never the d
   --default-mounts-file <data>/podman/mounts.conf  # empty: no system mounts.conf (6b review)
   create --rm --name sp-{ws|h|infer}-<id>
   --label sallyport.installation=<installation id>   # the orphan sweeps match it
-  --pull=never --http-proxy=false --log-driver=none --ulimit core=0   # AMENDMENTS-01 §6.1
+  --pull=never --http-proxy=false --log-driver=none   # AMENDMENTS-01 §6.1
+  --ulimit core=1:1         # a crash leaves no dump, every role: with 0 a host's crash program still gets one (RT-FS-27)
   --ulimit nofile=512:512   # descriptor limit, soft = hard, every role; it does not bound descriptors in flight (#271)
   --ulimit msgqueue=0:0     # no POSIX message queue, every role: its bytes count against the host account (RT-AG-09)
   --network=none --no-hosts          # NOT --dns=none: Podman 4.9 rejects it with --network=none (preflight V4)
@@ -435,6 +436,12 @@ review). Every remaining non-errno rule is a plain `SCMP_ACT_ALLOW`, and:
   (`SO_LINGER`) gets an error. A program that needs another pair is a missing pair, added to
   `scripts/gen_seccomp.py` by name; the list never becomes a list of what is refused, since the
   filter compares 64 bits of a number of which the kernel reads 32.
+- `setrlimit` and `prlimit64` are allowed for each of the kernel's process limits but the core
+  limit, the same in every role, by equality on the limit's number; `prlimit64` may also read the
+  core limit (a null pointer in place of a new value). A program that sets its core limit, to 0 as
+  much as to anything else, gets `ENOSYS`, which the kernel never gives here: `ulimit -c 0` in a
+  script fails, for example. From 1 it could go to 0, and a host's crash program would get its
+  memory (RT-FS-27). It is a list of what is allowed for the same reason as `setsockopt`'s.
 - Only native architectures are listed (x86-64, aarch64, no 32-bit sub-architectures), so the
   32-bit ABI (`int 0x80`, the unfilterable `socketcall`) never reaches an allow rule.
 
@@ -447,6 +454,7 @@ independently of the generator (`sandbox::profiles`:
 `sockets_are_an_allowlist_of_families_types_and_protocols`,
 `socketpair_is_allowed_for_af_unix_only`,
 `socket_options_are_an_allowlist_of_level_and_option_pairs`,
+`every_limit_but_the_core_limit_may_be_set`,
 `clone_is_allowed_only_without_namespace_flags`, `only_native_architectures_are_listed`). The
 OCI config verifier compares each container's `linux.seccomp` with the embedded profile by
 content before `start` (`sandbox::oci` `the_cgroup_path_seccomp_and_masked_paths_are_checked`;
@@ -455,7 +463,8 @@ RT-SUP-04). In a container, these meet the filter: RT-FS-07 (`mknod`, `ENOSYS`),
 families outside the role's list, with `AF_UNIX` pairs made as its analogue control, and IP
 protocols outside it, with TCP and UDP sockets made), RT-NET-01 and RT-NET-08 (inet and raw
 sockets in the inference role, `ENOSYS`), RT-NET-14 (`setsockopt` pairs outside the list, with a
-listed one set as its control) and RT-FS-24,
+listed one set as its control), RT-FS-27 (the core limit set through both calls, with another limit
+set and the core limit read as its controls) and RT-FS-24,
 which calls seven of the other removed calls from each role (`mount`, `ptrace`, `bpf`,
 `io_uring_setup`, `keyctl`, `userfaultfd`, `open_by_handle_at`) and checks each answers as the
 role's profile says (`ENOSYS`, or `EPERM` for the explicit rules). The rest are checked in the
@@ -527,8 +536,9 @@ has removed it, below).
    label=sallyport.installation=<id>` lists this installation's containers, where `<id>` is the
    `installation` file in the state directory. Containers are listed and removed by that label,
    never by an `sp-*` name, which other installations and test runs share.
-2. **Checks.** The runtime binary and the podman binary are re-checked (B5), for every role, by
-   the one launch path before the role's preparation. Everything podman
+2. **Checks.** The host's `core_pattern` (`core-pattern`, RT-FS-27), the runtime binary and the
+   podman binary are re-checked (B5), for every role, by the one launch path before the role's
+   preparation. Everything podman
    reads from Sallyport's state is re-checked too: the state directory is private, `hooks/` and
    `config/` are empty, `mounts.conf` is empty, and `containers.conf` is byte-identical to what
    was generated.
@@ -597,7 +607,7 @@ has removed it, below).
    `Env` (an inference image declares `PATH`, with one committed value, and nothing else: the
    engine takes settings from its environment, and `PATH` picks its file),
    the working directory `/` whatever the image declares (`--workdir /`), rlimits
-   (exactly these four: CORE 0/0, NOFILE exactly 512/512, MSGQUEUE 0/0, NPROC within `sallyd`'s
+   (exactly these four: CORE 1/1, NOFILE exactly 512/512, MSGQUEUE 0/0, NPROC within `sallyd`'s
    own hard limit), cgroup limits with swap equal to memory, `cgroupsPath` in the systemd form only (doctor
    requires systemd), masked and read-only paths, annotations and hostname. Beside the config,
    podman's `.Config.Timeout` (read by the same `podman inspect`) must equal the argv's
@@ -981,7 +991,9 @@ inside podman's `XDG_DATA_HOME` and the run root strictly inside its `XDG_RUNTIM
 compared by components), `sallyd` runs with an error line and every launch is refused
 `storage-root` (RT-SUP-06). The OCI verifier holds each container's directories to exactly those
 roots (field `storage`). Other image stores a configuration can name, and the volume path,
-are not read (#369).
+are not read (#369). Every launch, in each role, reads the host's `core_pattern` again before its
+first podman command, and is refused `core-pattern` when it begins with `@`, or is there and cannot
+be read (RT-FS-27).
 Every podman command is killed after 120 s. A successful command's stdout over its caller's
 bound (64 KiB unless the caller sets one) is refused, never cut (#173); a failed command's
 stderr is held whole up to 64 KiB or withheld whole.
@@ -1047,8 +1059,9 @@ or the environment (the argv refusal has binary-level tests, no `rt_` test: sall
 `set_after_a_double_dash_is_refused_without_echo`,
 `set_with_an_unknown_option_is_refused_without_echo`,
 `a_value_on_the_command_line_never_reaches_an_existing_store`; a red-team leg is planned, no issue yet; no
-test names the environment); every secrets command turns core dumps off first. A command line that does
-not parse is refused with a fixed message that repeats no argument; a secrets
+test names the environment). Every command of `sally`, not only these, first turns core dumps off:
+the core limit goes to 1, or stays 0 where the hard limit is 0, and the process is not dumpable. A
+command line that does not parse is refused with a fixed message that repeats no argument; a secrets
 line adds the shell-history warning. `recording setup FILE` needs no `sallyd` either: it has
 `sally-keys` make a key pair, writes the private half, locked with a passphrase that is asked twice
 on the terminal and comes from nowhere else, to the new 0600 file FILE (an existing name is

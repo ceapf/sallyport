@@ -75,7 +75,7 @@ connection per request is now one per tunnel.
 ## 6. Sandbox details
 
 ### 6.1 Additions to every `podman run` argv
-`--pull=never` (a missing image is an error, never a registry contact), `--http-proxy=false` (Podman otherwise forwards the host's proxy variables), `--log-driver=none` (output is captured by `sallyd`; nothing persists on the host and a chatty container cannot fill the disk), `--ulimit core=0`. Non-recursive bind mounts. Mount source via a held directory fd where Podman accepts it (see §11).
+`--pull=never` (a missing image is an error, never a registry contact), `--http-proxy=false` (Podman otherwise forwards the host's proxy variables), `--log-driver=none` (output is captured by `sallyd`; nothing persists on the host and a chatty container cannot fill the disk), `--ulimit core=1:1` (first `core=0`, which a host's crash program is started in spite of; RT-FS-27). Non-recursive bind mounts. Mount source via a held directory fd where Podman accepts it (see §11).
 
 ### 6.2 Inference argv
 Always pass `-m` (without it current llama-server boots as a multi-model router). Never pass: `--models-dir`, `--models-preset`, any `--webui*`/`--ui*` flag other than `--no-webui`, `--slot-save-path`, or any flag that grants file or network reach. The image build runs `llama-server --help`, extracts the flag list, and compares it to a committed snapshot, so a llama.cpp bump that adds a capability is reviewed rather than inherited.

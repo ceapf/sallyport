@@ -289,6 +289,44 @@ mod tests {
         }
     }
 
+    /// The kernel's sixteen process limits without number 4, the core limit; written out here
+    /// rather than imported from the generator.
+    const LIMITS: [u64; 15] = [0, 1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+
+    /// No process of a role changes its core limit, whose 1 keeps a crash from leaving a dump
+    /// (RT-FS-27): `setrlimit` and `prlimit64` are allowlists of the other limits, each number by
+    /// equality on all 64 bits, since the kernel reads the low 32 only. `prlimit64` may also read
+    /// number 4: with a null pointer in place of a new value it changes nothing. No other rule of
+    /// any role names either call.
+    #[test]
+    fn every_limit_but_the_core_limit_may_be_set() {
+        use serde_json::json;
+        let eq = |index: u64, value: u64| -> Value {
+            json!({"index": index, "value": value, "valueTwo": 0, "op": "SCMP_CMP_EQ"})
+        };
+        let set = LIMITS.map(|n| json!([eq(0, n)]));
+        let either: Vec<Value> = LIMITS
+            .map(|n| json!([eq(1, n)]))
+            .into_iter()
+            .chain([json!([eq(1, 4), eq(2, 0)])])
+            .collect();
+        for role in ROLES {
+            for (name, want) in [("setrlimit", &set[..]), ("prlimit64", &either[..])] {
+                let got: Vec<Value> = rules(role)
+                    .into_iter()
+                    .filter(|r| r["names"].as_array().unwrap().iter().any(|n| n == name))
+                    .map(|r| {
+                        assert_eq!(r["names"], json!([name]), "{role:?}: {r}");
+                        assert_eq!(r["action"], "SCMP_ACT_ALLOW", "{role:?}: {r}");
+                        assert!(r.get("includes").is_none_or(|i| i == &json!({})));
+                        r["args"].clone()
+                    })
+                    .collect();
+                assert_eq!(got, want, "{role:?}: {name}");
+            }
+        }
+    }
+
     /// 6b security review H1: `clone` may not create namespaces (no nested user or network
     /// namespace, so no CAP_NET_ADMIN over nf_tables); exactly Docker's mask.
     #[test]
