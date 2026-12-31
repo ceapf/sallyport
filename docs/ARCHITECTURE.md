@@ -3363,12 +3363,12 @@ the run's own package and files, reaches exactly the files of the list (#193).
 
 Before a merge, `make mutants-diff` (`scripts/mutants_diff.py`) runs only the mutants of the lines
 that the branch changes, through the same targets, so by the same lists, limits and gate. A listed
-file runs whole if only its tests changed, if no line of its change has a mutant, if it is new in
-its list, or if no mutant of its change could be built. If its code and its tests both changed, only
-the change's mutants run, and the plan names the tests. What else changed in the crates of the
-lists, in `.cargo/mutants.toml`, in `.config/nextest.toml` or in the lists' test arguments is named
-and does not run. A mutant in an unchanged line that a changed
-function no longer catches shows only in the nightly, which runs every list whole.
+file runs whole if only its tests changed, if code of it changed but no line that has a mutant, if
+it is new in its list, or if no mutant of its change could be built. If its code and its tests both
+changed, only the change's mutants run, and the plan names the tests. What else changed in the
+repository is named and does not run: a file under `profiles/` that a listed file compiles in is one
+of these, and so are what tests read and what every run is built by. A mutant in an unchanged line
+that a changed function no longer catches shows only in the nightly, which runs every list whole.
 
 The nightly also runs `loaded-repeat` (#141): RT-AG-09's bombs binary, 10 repeats beside one
 `make test` pass (`make loaded-repeat`, `scripts/loaded-repeat.sh`). It reports and does not gate:

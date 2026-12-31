@@ -11,7 +11,8 @@ lock and gate; what differs is `--in-diff`. For each file of the lists:
 
 - a line of it changed that is no comment, and the change holds mutants of it: those run, and if its
   tests changed too, the plan names them and says that the rest of the file does not run;
-- such a line changed, but none with a mutant: the whole file runs;
+- such a line changed, but none with a mutant: the whole file runs, also if a comment changed inside
+  a function, which cargo-mutants takes for a change of that function;
 - only its tests changed: the whole file runs, since a test that lost its hold shows only there;
 - the file was in no list at the merge base: the whole file runs;
 - every mutant of the change turned out not to build: the whole file runs after it, since the gate
@@ -22,20 +23,22 @@ A file's tests are the test modules that it declares under `#[cfg(test)]`, and t
 had at the merge base count too. What a listed module declares also holds the listed files under its
 folder that have no tests of their own: the folder of a mod.rs or a lib.rs, or x/ of an x.rs.
 
-Everything else that changed and could matter is named, and does not run: a listed file of which
-only comments changed, or that holds no mutant; the other listed files of a module whose tests
-changed, and a listed file with no tests of its own beside tests that changed (one that has some is
-not named there), of which at most their own change runs; a file taken off its list; every other
-changed or deleted file of a mutated package, such as those under tests/; and what the runs read of
-their settings: .cargo/mutants.toml, .config/nextest.toml and the test arguments of the lists.
-Whoever changed one of these runs what it tests whole, or leaves it to the nightly. The nightly runs
-every list whole and stays the rule for zero survivors: a mutant in a line that did not change,
-which a changed function no longer catches, shows only there.
+Everything else that changed is named, and does not run: a listed file of which only comments
+changed, or that holds no mutant; the other listed files of a module whose tests changed, and a
+listed file with no tests of its own beside tests that changed (one that has some is not named
+there), of which at most their own change runs; a file taken off its list; the test arguments of a
+list; and every other changed or deleted file of the repository, wherever it lies. A listed file may
+compile it in (profiles/), a test may read it (tests/, images/, fuzz/, a document), and every run is
+built and judged by some (Cargo.toml, the Makefile, .cargo/mutants.toml, .config/nextest.toml).
+Whoever changed one of these runs whole each listed file that reads it, or whose tests do. The
+nightly runs every list whole and stays the rule for zero survivors: a mutant in a line that did not
+change, which a changed function no longer catches, shows only there.
 
 Variables of the outer `make` and of the environment that would narrow a run (MUTANTS_SHARD, a
 list of one file) do not reach the runs. A tree with changes that are not committed is refused, and
-so is a test module that the script cannot read or whose file it cannot find. The exit code is 1 if
-any run is red, 2 if there is no plan. Tested by tests/scripts/mutants_diff_test.sh.
+so is a test module that the script cannot read or whose file it cannot find, a listed file that is
+gone, and a changed file under crates/ that is no UTF-8 text. The exit code is 1 if any run is red,
+2 if there is no plan. Tested by tests/scripts/mutants_diff_test.sh.
 """
 
 import glob
@@ -45,6 +48,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from difflib import SequenceMatcher, unified_diff
 from pathlib import Path, PurePosixPath
 from typing import NamedTuple, NoReturn
 
@@ -67,6 +71,7 @@ CFG_TEST = re.compile(r"cfg\(.*\btest\b.*\)")
 PATH = re.compile(r'path = "([^"]+)"')
 COMMENT_OR_BLANK = re.compile(r"\s*(?://.*)?$")
 INLINE = re.compile(r"(?:pub(?:\([a-z ]+\))? )?mod [a-z0-9_]+ \{")
+RAW = re.compile(r'\bb?r(#*)"')
 HUNK = re.compile(r"@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@")
 
 
@@ -194,10 +199,28 @@ def inline_tests(file: str, text: str) -> set[int]:
         if not INLINE.match(line):
             continue
         if any(CFG_TEST.search(a) for a in attributes_above(file, lines, number)):
-            # rustfmt puts the module's own closing brace alone at the start of a line.
-            end = next((n for n in range(number, len(lines)) if lines[n][:1] == "}"), number)
-            inside.update(range(number + 1, end + 2))
+            inside.update(range(number + 1, end_of(lines, number) + 2))
     return inside
+
+
+def end_of(lines: list[str], number: int) -> int:
+    """The index of the last line of the module that begins at `lines[number]`."""
+    if lines[number].rstrip().endswith("}"):
+        return number
+    closing = ""
+    for index in range(number + 1, len(lines)):
+        line = lines[index]
+        if closing:
+            closing = "" if closing in line else closing
+        elif line.rstrip() == "}":
+            # rustfmt puts the module's own closing brace alone at the start of a line.
+            return index
+        elif not COMMENT_OR_BLANK.match(line) and (raw := RAW.search(line)):
+            # A raw text over several lines may hold such a line too.
+            quote = f'"{raw[1]}'
+            closing = "" if quote in line[raw.end() :] else quote
+    # Not found: what follows counts as tests, so that no change of a test passes for one of code.
+    return len(lines) - 1
 
 
 def test_modules(tree: Tree, file: str, *, is_test: bool, by_path: bool) -> set[str]:
@@ -232,12 +255,11 @@ def test_modules(tree: Tree, file: str, *, is_test: bool, by_path: bool) -> set[
 def tests_of(files: dict[str, Listed], tree: Tree = HERE) -> tuple[dict[str, set[str]], set[str]]:
     """For each listed file, the files that hold its tests; and those with none of their own."""
     declared = {f: test_modules(tree, f, is_test=False, by_path=False) - set(files) for f in files}
-    everything = set().union(*declared.values())
     tests: dict[str, set[str]] = {}
     for file, own in declared.items():
         path = PurePosixPath(file)
         beside = str(path.with_name(f"{path.stem}_tests.rs"))
-        tests[file] = own | ({beside} & everything)
+        tests[file] = own | ({beside} if tree.has(beside) else set())
     without = [f for f in files if not tests[f] and not inline_tests(f, tree.read(f))]
     for file, own in declared.items():
         for other in without:
@@ -259,6 +281,11 @@ def mutants(package: str, file: str, diff: Path | None) -> int:
         chosen += ["--in-diff", str(diff)]
     listed = output("cargo", "mutants", "--list", "--colors=never", *chosen)
     return sum(line.startswith(f"{file}:") for line in listed.splitlines())
+
+
+def names(*command: str) -> frozenset[str]:
+    """The paths that a git command prints with `-z`, which quotes none of them."""
+    return frozenset(filter(None, output("git", *command).split("\0")))
 
 
 def difference(base: str, *arguments: str) -> str:
@@ -288,6 +315,39 @@ def changed_lines(base: str, file: str) -> tuple[bool, bool]:
     return code, test
 
 
+def without_comments(base: str, file: str) -> str:
+    """The diff of `file` in which a comment or a blank line that changed stands as unchanged.
+
+    Empty if none did: git's own diff says it all then.
+    """
+    before = output("git", "show", f"{base}:{file}").splitlines(keepends=True)
+    after = Path(file).read_text(encoding="utf-8").splitlines(keepends=True)
+    kept: list[str] = []
+    for tag, i1, i2, j1, j2 in SequenceMatcher(None, before, after, autojunk=False).get_opcodes():
+        if tag == "equal":
+            kept += after[j1:j2]
+        else:
+            kept += [line for line in before[i1:i2] if not COMMENT_OR_BLANK.match(line)]
+            kept += [line for line in after[j1:j2] if COMMENT_OR_BLANK.match(line)]
+    if kept == before:
+        return ""
+    return "".join(unified_diff(kept, after, f"a/{file}", f"b/{file}"))
+
+
+def mutants_of_change(listed: Listed, base: str, file: str, diff: Path) -> int:
+    """How many mutants the change of `file` holds; none if only its comments hold any.
+
+    To cargo-mutants a comment inside a function is a change of that function. So it would stand in
+    for a line that changed and has no mutant.
+    """
+    count = mutants(listed.package, file, diff)
+    if count and (bare := without_comments(base, file)):
+        code = OUT / "code.diff"
+        code.write_text(bare, encoding="utf-8")
+        return count if mutants(listed.package, file, code) else 0
+    return count
+
+
 def plan(base: str, diff: Path) -> list[Step]:
     """What runs. Names what changed and does not."""
     now = lists_of("Makefile")
@@ -296,9 +356,9 @@ def plan(base: str, diff: Path) -> list[Step]:
         old.flush()
         before = lists_of(old.name)
     # Its globs were expanded over the files of today: one that was not there yet was in no list.
-    there = frozenset(output("git", "ls-tree", "-r", "--name-only", base).splitlines())
+    there = names("ls-tree", "-r", "--name-only", "-z", base)
     before = Lists({f: listed for f, listed in before.files.items() if f in there}, before.tests)
-    changed = frozenset(difference(base, "--name-only").splitlines())
+    changed = names("diff", "--no-ext-diff", "--no-renames", "--name-only", "-z", base, "HEAD")
     tests, without = tests_of(now.files)
     # The tests that a file had count too: they may be gone, or be declared by nobody now.
     had, _ = tests_of(before.files, Tree(base, there, changed))
@@ -313,7 +373,7 @@ def plan(base: str, diff: Path) -> list[Step]:
         touched = sorted(held[file] & changed | lost | ({file} if inline else set()))
         if file not in before.files:
             why = "it is new in its list"
-        elif code and (count := mutants(listed.package, file, diff)):
+        elif code and (count := mutants_of_change(listed, base, file, diff)):
             why = "the change"
             if touched:
                 why = f"{why}; {TESTS_TOO}: {', '.join(touched)}"
@@ -370,13 +430,12 @@ def name_the_rest(now: Lists, before: Lists, others: frozenset[str]) -> None:
     for file in before.files:
         if file not in now.files and Path(file).is_file():
             print(f"{file}: taken off its list: no run")
-    packages = tuple(sorted({f"crates/{listed.package}/" for listed in now.files.values()}))
+    # Whatever it is: a listed file may compile it in, a test may read it, the build may use it.
     for file in sorted(others):
-        if file.startswith(packages):
-            print(f"{file}: changed, but in no list and no listed file's test: no run")
-    for file in SETTINGS:
-        if file in others:
+        if file in SETTINGS:
             print(f"{file}: changed, and every mutation run reads it: no run")
+        else:
+            print(f"{file}: changed, in no list and not known as a listed file's test: no run")
     for variable in sorted(set(now.tests) | set(before.tests)):
         if now.tests.get(variable) != before.tests.get(variable):
             print(f"{variable}: changed, so its list runs with other tests: no run")
@@ -433,15 +492,17 @@ def main() -> int:
     arguments = arguments[only_list:]
     if len(arguments) > 1 or any(a.startswith("-") for a in arguments):
         stop("usage: mutants_diff.py [--list] [<commit>]")
-    if left := output("git", "status", "--porcelain").strip():
+    if left := output("git", "status", "--porcelain", "--untracked-files=normal").strip():
         stop(f"the tree has changes that are not committed:\n{left}")
     base = output("git", "merge-base", *(arguments or ["origin/main"]), "HEAD").strip()
     OUT.mkdir(parents=True, exist_ok=True)
     diff = OUT / "change.diff"
-    # With the lines around each change: cargo-mutants finds a removed line by them.
-    diff.write_text(difference(base, "-U3", "--", "crates"), encoding="utf-8")
-
-    steps = plan(base, diff)
+    try:
+        # With the lines around each change: cargo-mutants finds a removed line by them.
+        diff.write_text(difference(base, "-U3", "--", "crates"), encoding="utf-8")
+        steps = plan(base, diff)
+    except (OSError, UnicodeError) as error:
+        stop(f"no plan: {error}")
     if only := os.environ.get("MUTANTS_DIFF_ONLY"):
         if only not in {step.file for step in steps}:
             stop(f"{only} is not in the plan")
