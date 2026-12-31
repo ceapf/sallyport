@@ -262,25 +262,44 @@ mod tests {
         assert_eq!((sum, SESSION_FIXED_FDS - sum), (54, 10));
     }
 
-    /// The descriptors a runtime built as the thread's is adds to the process. Other tests of the
-    /// same process may open and close some meanwhile, so the look that comes up most often counts.
+    /// Set in the process that counts for [`a_threads_runtime_holds_few_descriptors`].
+    const COUNTS_HERE: &str = "SP_BUDGET_COUNTS_HERE";
+
+    /// The descriptors a runtime built as the thread's is adds to the process. They are counted in
+    /// a process of its own, which runs no other test that could open or close some meanwhile.
     #[test]
     fn a_threads_runtime_holds_few_descriptors() {
-        let open = || std::fs::read_dir("/proc/self/fd").unwrap().count();
-        let mut seen = std::collections::BTreeMap::<usize, usize>::new();
-        for _ in 0..200 {
-            let before = open();
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap();
-            *seen.entry(open().saturating_sub(before)).or_default() += 1;
-            drop(runtime);
+        if std::env::var_os(COUNTS_HERE).is_some() {
+            println!("\nadded: {}", descriptors_of_a_runtime());
+            return;
         }
-        let added = seen.iter().max_by_key(|(_, times)| **times).unwrap().0;
-        assert!(*added >= 1, "a runtime holds none: {seen:?}");
-        let added = u64::try_from(*added).unwrap();
-        assert!(added <= THREAD_RUNTIME_FDS, "{seen:?}");
+        let module = module_path!().split_once("::").unwrap().1;
+        let name = format!("{module}::a_threads_runtime_holds_few_descriptors");
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &name, "--nocapture", "--test-threads=1"])
+            .env(COUNTS_HERE, "1")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{said}{err}");
+        let added = said.lines().find_map(|l| l.strip_prefix("added: "));
+        let added: u64 = added.expect("the count").parse().unwrap();
+        assert!((1..=THREAD_RUNTIME_FDS).contains(&added), "{added}");
+    }
+
+    /// What one runtime adds. The first of a process also opens what the process keeps for its
+    /// signals, so one is made and dropped before the count.
+    fn descriptors_of_a_runtime() -> usize {
+        let runtime = || {
+            let mut builder = tokio::runtime::Builder::new_current_thread();
+            builder.enable_all().build().unwrap()
+        };
+        let open = || std::fs::read_dir("/proc/self/fd").unwrap().count();
+        drop(runtime());
+        let before = open();
+        let _held = runtime();
+        open() - before
     }
 
     #[test]
