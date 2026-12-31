@@ -453,6 +453,12 @@ impl Watchdog {
         self.shared.floor.grip()
     }
 
+    /// Ends the watch before this returns, as a drop does. What it returns waits for the thread that
+    /// read the free space ([`Floor::end`]).
+    pub(super) fn end(self, grace: Duration) -> impl Future<Output = bool> + use<> {
+        self.shared.floor.end(grace)
+    }
+
     /// The cgroup's counters one last time, before the container is removed.
     pub(super) async fn last_reading(&self) {
         let s = &self.shared;

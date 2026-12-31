@@ -807,7 +807,12 @@ overlays) also gets the stage task (`watchdog.rs`):
     whose threads cannot be started is refused (`internal`). They run until the container is
     confirmed gone; one that a failed launch's cleanup has given up on is watched until `sallyd`
     exits, as its claim is held (a breach after it went by itself has an entry with `held: gone`).
-    A panic in either is a crash of the session, and the container is frozen or killed.
+    A panic in either is a crash of the session, and the container is frozen or killed. The reader
+    hangs with a filesystem that does not answer, and holds the watched directories open meanwhile:
+    a stop tells it to end once the container is gone, gives it 1 s, and leaves it behind then,
+    counted with the thread of `net.sock` (§7, `stuck-threads`), with the same two lines in the
+    operational log. A launch that failed waits for none: its reader is counted from then on until
+    it has ended, and is a line if that takes more than 1 s.
   - When the space available to unprivileged users falls below the floor, `max(4 GiB, 5 %)` by
     default, the judge freezes the container: it writes `cgroup.freeze` of the container's scope,
     the cgroup above the one podman pauses. If the write is refused, or `cgroup.events` does not
@@ -821,7 +826,8 @@ overlays) also gets the stage task (`watchdog.rs`):
     `cgroup.kill` needs Linux 5.14, so a workspace does too (`sally doctor` checks it).
   - A session that is still there 10 s after the act is killed by the judge through
     `cgroup.kill`, and again every 10 s until its cgroup is gone or the watchdog has ended. The
-    act and each such kill have a line in the operational log.
+    act has a line in the operational log, and so has each of the first ten such kills, then one
+    each time their number doubles.
   - A reading that fails is a breach. So is none for 5 s (a `statfs` can hang): the judge waits
     4.75 s from the last one, then 250 ms more, and only the end of the second wait counts. So a
     `sallyd` that was stopped for a while and goes on does not end its healthy sessions, if their
@@ -928,7 +934,8 @@ limit (§5.4, "A log that hangs"), then runs
 `podman rm --force --volumes --time 0` (every removal takes the container's anonymous volumes)
 and confirms the container is gone (`podman container exists`). If it is not gone, the session
 keeps its claims and the caller gets the handle back to retry. Otherwise teardown ends the
-watchdog and the proxy, waits for the session's last file operation (no bound), removes
+watchdog and the proxy (beside the proxy's own waits, it gives the thread that read the free space
+1 s to end), waits for the session's last file operation (no bound), removes
 `git/` and `profiles/` through `podman unshare` (overlay work directories belong to the
 container's user namespace; each is tried, whatever became of the other), keeps `stage/`, and
 releases the overlap claims. The socket directory goes after it, once nothing of the session's
@@ -2080,7 +2087,8 @@ ran out (an oplog line says how many). `EgressHandle::shutdown` gives the connec
 themselves, aborts what is left, then waits up to 5 s more until that has ended and what was asked
 for is written, a dropped body's `egress.response` included (#72); a log slowed by many tunnels at
 once can take longer. Beside that second wait, the thread that has the clients of `net.sock` gets
-1 s to end (§7, "The thread of `net.sock`"). An egress handle that is only dropped waits for
+1 s to end (§7, "The thread of `net.sock`"), and beside both the floor's reader does (§3.5). An
+egress handle that is only dropped waits for
 nothing. Such an entry holds the sandbox's own request text (host, target), redacted with the
 session's own forms whenever it lands (the session's egress sink attaches them to each entry and
 the writer masks with them; RT-SEC-07), plus counts and secret names. A panic reported after the
@@ -2411,8 +2419,8 @@ sallyport/
   `agent.sock`/`llm.sock` connections and exec pipes); it is reserved with the overlap claims, in
   one step, and a session over the budget is refused `fd-budget` before anything is created.
   The same step first checks the live-session limit (64, `session-limit`; see the orphan sweep
-  in §3), which binds long before the descriptor budget does, and then, for a session with
-  `network.mode: proxy`, the threads that ended sessions left behind (8, `stuck-threads`; below).
+  in §3), which binds long before the descriptor budget does, and then the threads that ended
+  sessions left behind (8, `stuck-threads`; below).
   After a refusal reply (every pre-tunnel refusal, the 429 included, and the 502s written
   before a `200`) the proxy closes its sending half and discards client input until its end,
   256 KiB or 1 s in total (`DRAIN_BYTES`, `DRAIN_TIMEOUT`), then closes (#71). The bytes are
@@ -2453,7 +2461,7 @@ sallyport/
   is told to close whatever it has, so that one which only waits for a slow reader ends too. One
   that has not ended by then cannot be ended: it is left behind (an oplog line, and another when it
   ends) and keeps its session's descriptors reserved until then. With 8 left behind, those of
-  `infer.sock` counted with them, a session with `network.mode: proxy` is refused `stuck-threads`,
+  `infer.sock` and the floor's readers counted with them, every session is refused `stuck-threads`,
   right after the live-session limit is checked; the live ones go on.
 - **The thread of `infer.sock`** (`sandbox/infer_thread.rs`; RT-NET-15). An engine can send open files
   with its bytes too, so each inference instance has such a thread, from its start until its container
@@ -2471,9 +2479,9 @@ sallyport/
   start goes on trying until its own limit (300 s). The instance's stop does not wait for this thread,
   because its limits leave no time for that: from the moment the container is gone the thread is told
   to end and counts as left behind until it has. So does one that nothing holds, for the moment that
-  its end takes: a create that needs a thread of either kind can then be refused with only 7 really
-  held, the session's descriptors stay reserved, and `sallyd`'s line at its exit can count it. With 8
-  left behind of either kind, a create with a model is refused `stuck-threads` before anything of the
+  its end takes: a create can then be refused with only 7 really held, the session's descriptors
+  stay reserved, and `sallyd`'s line at its exit can count it. With 8
+  left behind of any kind, a create with a model is refused `stuck-threads` before anything of the
   session exists (`session.refuse`), and an instance's claim of the model slot, in one step with the
   slot, is refused the same way (`sandbox.refuse`); the detail names the sessions whose threads they
   are. A thread that ends later than 1 s after its container is an oplog line.

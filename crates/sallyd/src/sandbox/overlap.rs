@@ -22,11 +22,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rustix::fs::{Mode, OFlags};
-use sally_core::manifest::{MountMode, Network, NetworkMode, ValidatedManifest};
+use sally_core::manifest::{MountMode, ValidatedManifest};
 
 use super::budget::{
     FdRefusal, HostMemory, MAX_LIVE_SESSIONS, SessionLimit, admit, admit_memory, admit_session,
-    session_budget, session_cost,
+    session_budget,
 };
 use super::harness_exit::HarnessInit;
 use super::threads::{StuckThreads, Threads};
@@ -289,7 +289,7 @@ struct Live {
     /// The guards of the work on each session's instance and harness ([`RoleWork`]); no entry for
     /// none.
     work: BTreeMap<(Role, String), usize>,
-    /// The threads that own a sandbox's streams, until each has ended.
+    /// The threads that the kernel can hold, until each has ended.
     threads: Threads,
 }
 
@@ -370,28 +370,21 @@ impl Sessions {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Checks the live count against the session limit, the threads left behind against theirs for
-    /// a session that needs one, `claims` against every live session and its descriptors against
-    /// the budget, and records it under `id`, atomically.
+    /// Checks the live count against the session limit, the threads left behind against theirs
+    /// (every session gets such a thread, its floor's reader), `claims` against every live session
+    /// and its descriptors `fds` (`budget::session_cost`) against the budget, and records it under
+    /// `id`, atomically.
     ///
     /// # Errors
     /// [`ReserveError`] for a live id, a full session limit, too many threads left behind, an
     /// overlap or a budget the session does not fit, checked in that order.
-    pub fn reserve(
-        &self,
-        id: &str,
-        claims: Vec<Claim>,
-        needs: impl Into<Needs>,
-    ) -> Result<(), ReserveError> {
-        let Needs { fds, thread } = needs.into();
+    pub fn reserve(&self, id: &str, claims: Vec<Claim>, fds: u64) -> Result<(), ReserveError> {
         let mut live = self.lock();
         if live.held.contains_key(id) {
             return Err(ReserveError::Duplicate(id.to_owned()));
         }
         admit_session(self.max_sessions, live.held.len())?;
-        if thread {
-            live.threads.admit()?;
-        }
+        live.threads.admit()?;
         if let Some(c) = conflict(
             live.held
                 .iter()
@@ -614,9 +607,9 @@ impl Sessions {
         }
     }
 
-    /// A thread of session `id` that owns streams of its sandbox, counted from now on: what the
-    /// thread itself holds for as long as it runs, and what the session holds for as long as it
-    /// has the thread.
+    /// A thread of session `id` that the kernel can hold (`threads.rs`), counted from now on: what
+    /// the thread itself holds for as long as it runs, and what the session holds for as long as
+    /// it has the thread.
     pub(crate) fn thread_of(self: &Arc<Self>, id: &str) -> (ThreadRuns, ThreadHeld) {
         let n = self.lock().threads.begin(id);
         let sessions = Arc::clone(self);
@@ -645,7 +638,7 @@ impl Sessions {
     }
 }
 
-/// Held by a thread that owns a sandbox's streams, until it ends: dropped last, when every stream
+/// Held by such a thread until it ends: dropped last, when every stream or watched directory of it
 /// is closed. Then the descriptors it may have kept are free.
 #[derive(Debug)]
 pub(crate) struct ThreadRuns {
@@ -682,36 +675,22 @@ impl Drop for ThreadRuns {
     }
 }
 
-impl Drop for ThreadHeld {
-    fn drop(&mut self) {
+impl ThreadHeld {
+    /// Lets go of the thread: whether it is left behind, or had ended by then.
+    pub(crate) fn let_go(self) -> bool {
+        self.leave()
+    }
+
+    fn leave(&self) -> bool {
         let mut live = self.sessions.lock();
-        live.threads.leave(self.n, Instant::now());
+        live.threads.leave(self.n, Instant::now())
     }
 }
 
-/// What a session needs beside its folders.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Needs {
-    /// Descriptors (`budget::session_cost`).
-    pub fds: u64,
-    /// Whether it gets a thread that owns its sandbox's streams: a session with a `net.sock`.
-    pub thread: bool,
-}
-
-impl Needs {
-    /// What a session with these network rules needs.
-    pub(crate) fn of(network: &Network) -> Self {
-        Self {
-            fds: session_cost(network.max_connections),
-            thread: network.mode == NetworkMode::Proxy,
-        }
-    }
-}
-
-impl From<u64> for Needs {
-    /// Descriptors alone.
-    fn from(fds: u64) -> Self {
-        Self { fds, thread: false }
+impl Drop for ThreadHeld {
+    /// Nothing more after [`Self::let_go`]: the time counts from the first.
+    fn drop(&mut self) {
+        self.leave();
     }
 }
 
@@ -1281,26 +1260,35 @@ mod tests {
         s.reserve("d", vec![], 600).unwrap();
     }
 
-    /// With seven threads left behind a session with a thread starts, with eight none does, and
-    /// one without a thread still does. The end of one, a panic's unwinding included, makes room.
+    /// With seven threads left behind a session starts, with eight none does. The end of one, a
+    /// panic's unwinding included, makes room.
     #[test]
-    fn eight_threads_left_behind_refuse_a_session_that_needs_one() {
-        let threaded = Needs {
-            fds: 1,
-            thread: true,
-        };
+    fn eight_threads_left_behind_refuse_every_session() {
         let s = Arc::new(Sessions::new(BIG, MANY));
         let mut left: Vec<ThreadRuns> = (0..7).map(|_| s.thread_of("old").0).collect();
-        s.reserve("a", vec![], threaded).unwrap();
+        s.reserve("a", vec![], 1).unwrap();
         left.push(s.thread_of("old").0);
-        let refused = s.reserve("b", vec![], threaded);
+        let refused = s.reserve("b", vec![], 1);
         assert_eq!(refused, Err(ReserveError::StuckThreads(stuck("old"))));
         assert!(!s.is_live("b"));
         assert_eq!(s.threads_left(), 8);
-        s.reserve("b", vec![], 1).unwrap();
         left.pop();
         assert_eq!(s.threads_left(), 7);
-        s.reserve("c", vec![], threaded).unwrap();
+        s.reserve("b", vec![], 1).unwrap();
+    }
+
+    /// A thread that is let go is left behind, and one that had ended by then is not.
+    #[test]
+    fn letting_go_says_whether_the_thread_is_left_behind() {
+        let s = Arc::new(Sessions::new(BIG, MANY));
+        let (runs, held) = s.thread_of("a");
+        assert!(held.let_go());
+        assert_eq!(s.threads_left(), 1);
+        assert!(runs.ended().is_some());
+        let (runs, held) = s.thread_of("a");
+        assert_eq!(runs.ended(), None);
+        assert!(!held.let_go());
+        assert_eq!(s.threads_left(), 0);
     }
 
     /// With eight threads left behind no instance launches, into a session that was admitted before
@@ -1320,27 +1308,6 @@ mod tests {
         let over = create(1 << 40).unwrap_err();
         assert!(matches!(over, ModelRefusal::HostMemory(_)), "{over}");
         s.claim_instance("a").unwrap();
-    }
-
-    /// Only a session with a `net.sock` gets a thread for it.
-    #[test]
-    fn a_session_needs_a_thread_only_with_a_proxy() {
-        for (mode, thread) in [(NetworkMode::None, false), (NetworkMode::Proxy, true)] {
-            let network = Network {
-                mode,
-                max_connections: 40,
-                ..Network::default()
-            };
-            let fds = session_cost(40);
-            assert_eq!(Needs::of(&network), Needs { fds, thread });
-        }
-        assert_eq!(
-            Needs::from(5),
-            Needs {
-                fds: 5,
-                thread: false
-            }
-        );
     }
 
     #[test]

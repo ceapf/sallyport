@@ -21,8 +21,11 @@ use crate::egress::server::ADMISSION_EXTRA;
 /// files, the files of the scope that the free-space floor freezes and kills by, what the
 /// observers of its instance and its harness hold, the three connections of its harness's output,
 /// what the runtime of its `net.sock` thread holds, with the one client that waits there for a
-/// slot, and what that of its instance's thread holds, with the way to the engine. Rounded up past
-/// their sum (`fixed_part_covers_every_holder`).
+/// slot, what that of its instance's thread holds, with the way to the engine, and a directory on
+/// each filesystem that the free-space floor watches: the state's and the audit log's. Rounded up
+/// past their sum (`fixed_part_covers_every_holder`): each written mount on a device of its own
+/// takes one of the 10 that are left. More such devices in one manifest are not covered
+/// (TODO(#579)): what they take is the daemon's own half of the limit.
 pub(crate) const SESSION_FIXED_FDS: u64 = 64;
 
 /// The budget the live sessions share: half of the raised soft `RLIMIT_NOFILE`.
@@ -242,7 +245,9 @@ mod tests {
         // event files and its init's /proc directory. The thread of net.sock: its runtime's
         // (`a_threads_runtime_holds_few_descriptors`) and the one client that waits there for a
         // slot, whose upstream does not exist yet. The instance's thread: its runtime's, and the
-        // instance's root, its socket's handle and the stream while it connects.
+        // instance's root, its socket's handle and the stream while it connects. The floor's
+        // reader: the state's directory and the audit log's; one more for each written mount on a
+        // device of its own, for which 10 are left.
         let listeners = 4;
         let shell = 8;
         let watchdog = 6;
@@ -251,8 +256,10 @@ mod tests {
         let conns = u64::try_from(AGENT_CONNECTIONS + LLM_CONNECTIONS).unwrap_or(u64::MAX);
         let thread = THREAD_RUNTIME_FDS + 1;
         let engine = THREAD_RUNTIME_FDS + 3;
-        let sum = conns + listeners + shell + watchdog + harness + instance + thread + engine;
-        assert!(SESSION_FIXED_FDS >= sum, "{sum}");
+        let floor = 2;
+        let sum =
+            conns + listeners + shell + watchdog + harness + instance + thread + engine + floor;
+        assert_eq!((sum, SESSION_FIXED_FDS - sum), (54, 10));
     }
 
     /// The descriptors a runtime built as the thread's is adds to the process. Other tests of the

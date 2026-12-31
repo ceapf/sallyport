@@ -6,7 +6,7 @@
 //! - The **reader** ([`read_on`]) looks at every watched filesystem, hands on what it saw and
 //!   waits [`Times::poll`]. A `statfs` can hang (a network filesystem under an `rw` mount), and
 //!   then this thread hangs with it: of the session it holds the watched descriptors and the
-//!   stage's account, and nothing of its container.
+//!   stage's account, and nothing of its container. So it is counted (`threads.rs`).
 //! - The **judge** ([`judge`]) waits for the reader. Below the floor, on a reading that failed, and
 //!   when none came for 5 s, it acts: it freezes the container through its scope cgroup
 //!   (`freezer.rs`) and, when that is refused or not confirmed within [`Times::confirm`], kills
@@ -28,6 +28,7 @@ use std::time::{Duration, Instant};
 use super::cgroup::ReadError;
 use super::disk::{DiskFloor, Space, Watched, below};
 use super::freezer::Hold;
+use super::launch::logs_failed_stop_attempt;
 
 /// The waits of a session's floor.
 #[derive(Debug, Clone, Copy)]
@@ -270,8 +271,9 @@ pub(super) fn read_on(
 pub(super) trait Tell {
     /// It acted. It has yet to see the session end, so this waits for nothing.
     fn acted(&self, held: Held);
-    /// The session was still there, and it killed it again: whether the kernel took that.
-    fn again(&self, held: Held);
+    /// The session was still there, and it killed it again, for the `kills`th time: whether the
+    /// kernel took that. Not told of each one ([`logs_failed_stop_attempt`]).
+    fn again(&self, held: Held, kills: u32);
 }
 
 /// The judge: waits for the reader's readings, and acts on the first breach.
@@ -356,8 +358,10 @@ fn kill(hold: &impl Hold) -> Held {
     }
 }
 
-/// Kills the container every [`Times::again`] until it is gone or the slot is closed.
+/// Kills the container every [`Times::again`] until it is gone or the slot is closed. The kills are
+/// never capped; what is told of them is ([`logs_failed_stop_attempt`]).
 fn see_it_end(hold: &impl Hold, slot: &Slot, tell: &impl Tell, times: &Times) {
+    let mut kills: u32 = 0;
     while !slot.closed_within(times.again) {
         let held = kill(hold);
         match held {
@@ -366,7 +370,10 @@ fn see_it_end(hold: &impl Hold, slot: &Slot, tell: &impl Tell, times: &Times) {
             // What the act did still stands.
             Held::Failed | Held::Frozen => {}
         }
-        tell.again(held);
+        kills = kills.saturating_add(1);
+        if logs_failed_stop_attempt(kills) {
+            tell.again(held, kills);
+        }
     }
 }
 

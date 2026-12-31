@@ -85,6 +85,8 @@ struct Told {
     slot: Option<Arc<Slot>>,
     acted: Mutex<Vec<Held>>,
     again: Mutex<Vec<Held>>,
+    /// The number that each of `again` came with.
+    kills: Mutex<Vec<u32>>,
     before: Mutex<Vec<Option<Breach>>>,
 }
 
@@ -99,8 +101,9 @@ impl Tell for Told {
         self.acted.lock().unwrap().push(held);
     }
 
-    fn again(&self, held: Held) {
+    fn again(&self, held: Held, kills: u32) {
         self.again.lock().unwrap().push(held);
+        self.kills.lock().unwrap().push(kills);
     }
 }
 
@@ -244,6 +247,26 @@ fn what_stays_is_killed_until_it_is_gone() {
     let hold = Fake::new(Ok(()), [Ok(true)], [failed(), Err(ReadError::Gone)]);
     let b = judged(&hold, &Told::default(), &Slot::default()).unwrap();
     assert_eq!(b.held(), Held::Frozen);
+}
+
+/// What stays for a long time is killed at every wait, and told of ever less often: each of the
+/// first ten kills, then one each time their number doubles.
+#[test]
+fn a_repeated_kill_is_told_ever_less_often() {
+    let kills = std::iter::repeat_n(Ok(()), 100).chain([Err(ReadError::Gone)]);
+    let hold = Fake::new(Ok(()), [Ok(true)], kills);
+    let (tell, slot) = (Told::default(), Slot::default());
+    let (tx, rx) = channel();
+    tx.send(Seen::Breach(low())).unwrap();
+    let times = Times {
+        again: SHORT.look,
+        ..SHORT
+    };
+    judge(&rx, &hold, &slot, &tell, &times);
+    let killed = hold.did().iter().filter(|d| **d == "kill").count();
+    assert_eq!(killed, 101, "the last found it gone");
+    let told: Vec<u32> = (1..=10).chain([20, 40, 80]).collect();
+    assert_eq!(*tell.kills.lock().unwrap(), told);
 }
 
 /// The end of the watch ends the judge while it waits for the session's end.
