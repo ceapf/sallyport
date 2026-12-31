@@ -586,14 +586,15 @@ impl Launcher {
 
     /// How many threads of ended sessions wait for the kernel now: those of a `net.sock` and of an
     /// `infer.sock` (RT-NET-15), and the readers of their floors. Shutdown says it, and waits for
-    /// none.
+    /// none. After a second signal, those of sessions still being stopped are not counted.
     #[must_use]
     pub fn threads_left(&self) -> usize {
         self.sessions.threads_left()
     }
 
     /// Whether a look at the graphics driver's files has not ended: once no launch is left, one
-    /// that has outlasted its limit. Shutdown says it, and does not wait for it.
+    /// that has outlasted its limit; after a second signal it may be one still within it. Shutdown
+    /// says it, and does not wait for it.
     #[must_use]
     pub fn card_look_hangs(&self) -> bool {
         self.looks.hangs()

@@ -49,7 +49,7 @@ impl Looks {
     }
 
     /// Whether a look has not ended yet: at `sallyd`'s end, when no launch is left, one that has
-    /// outlasted its limit.
+    /// outlasted its limit; after a second signal it may be one still within it.
     pub(super) fn hangs(&self) -> bool {
         self.one.available_permits() == 0
     }

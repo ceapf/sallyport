@@ -618,10 +618,23 @@ async fn serve(
         let _ = rustix::fs::unlinkat(lock, CONTROL_SOCK, rustix::fs::AtFlags::empty());
         registry.shutdown().await
     };
+    // Of the threads that ended sessions left behind, this process's exit ends those whose wait a
+    // signal can end. It is not over before the others have ended, and until then the state
+    // directory stays locked. A look at the graphics driver's files is none of a session's threads
+    // and has none of `sallyd`'s locks, but this process may stay for as long as it hangs.
+    let say_what_stays = || {
+        for (line, threads) in
+            super::what_stays(launcher.threads_left(), launcher.card_look_hangs())
+        {
+            let threads = threads.as_deref().map(|n| ("threads", n));
+            log.warn(LOG, line, threads.as_slice());
+        }
+    };
     let unconfirmed = tokio::select! {
         u = stopping => u,
         s = signals.next() => {
             log.error(LOG, "second signal: stopping now", &[("signal", s)]);
+            say_what_stays();
             return Err(DaemonError::Interrupted(s));
         }
     };
@@ -644,25 +657,7 @@ async fn serve(
             &[("ids", &cleanups.join(","))],
         );
     }
-    // This process's exit ends those whose wait a signal can end. It is not over before the others
-    // have ended, and until then the state directory stays locked. A look at the graphics driver's
-    // files is none of a session's threads and has none of `sallyd`'s locks, but this process may
-    // stay for as long as it hangs.
-    let threads = launcher.threads_left();
-    if threads > 0 {
-        log.warn(
-            LOG,
-            "threads of ended sessions wait for the kernel: the next start may be refused until they end",
-            &[("threads", &threads.to_string())],
-        );
-    }
-    if launcher.card_look_hangs() {
-        log.warn(
-            LOG,
-            "a look at the graphics driver's files has not ended: this process may stay until it does; if it stays, restart WSL, which ends everything that runs in it",
-            &[],
-        );
-    }
+    say_what_stays();
     let unclean = super::not_stopped_cleanly(unconfirmed, cleanups);
     if !unclean.is_empty() {
         return Err(DaemonError::Unconfirmed(unclean));

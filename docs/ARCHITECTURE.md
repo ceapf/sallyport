@@ -2178,7 +2178,8 @@ start is answered.
   comes only once the session's last entries are being written is an oplog line alone.
 - `shutdown`: SIGTERM, SIGINT, SIGHUP or SIGQUIT (handlers installed before startup work, so a
   signal during it is handled once `control.sock` is bound); `control.sock` is closed first,
-  then every session stops at once. A second signal meanwhile exits non-zero at once.
+  then every session stops at once. A second signal meanwhile exits non-zero at once, unless a
+  thread waits in the kernel where no signal ends it: that one holds the exit.
   A `sallyd` killed outright stops nothing; conmon's `--timeout` backstop (§3.3, #92) ends each
   session container `runtime.timeout` + 689 s after its `podman init`, and the next start's
   orphan sweep removes the workspace, harness and inference containers and probes still left.
