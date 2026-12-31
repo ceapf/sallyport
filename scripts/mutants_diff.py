@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Runs the mutants of a branch's own change, one file at a time, by the Makefile's lists.
+"""Runs the mutants of a branch's own change by the Makefile's lists.
 
 `make mutants-diff` starts it (`python3 -I scripts/mutants_diff.py [--list] [<commit>]`, from the
 repository root). The change is what HEAD adds to its merge base with <commit>, which is
@@ -18,6 +18,11 @@ lock and gate; what differs is `--in-diff`. For each file of the lists:
 - every mutant of the change turned out not to build, each by an error of its own: the whole file
   runs after it, since the gate takes no run in which nothing was tested. If the build of one
   crashed or left no log, the file is red as it stands: that mutant was never tested.
+
+A run takes files of one list that all run whole or all by their change, RUN_FILES and RUN_MUTANTS at
+most, and a file with more mutants alone. The gate judges the run, and the script each file of it: its
+results have to be as many as the plan has mutants for it, and none missed or never tested. That can
+turn a run red that the gate let pass, never the other way.
 
 A file's tests are the test modules that it declares under `#[cfg(test)]`, and theirs, and
 `<name>_tests.rs` beside `<name>.rs`, whoever declares it, and the module inside it. Those that it
@@ -65,6 +70,13 @@ TARGET = re.compile(r"^(mutants(?:-wide-[a-z0-9-]+)?):", re.MULTILINE)
 SETTINGS = (".cargo/mutants.toml", ".config/nextest.toml")
 # Said of a file whose change alone runs, though its tests changed.
 TESTS_TOO = "its tests changed too, the rest of the file does not run"
+# How a file of a run ended.
+GREEN, RED, UNBUILT = "green", "RED", "not one could be built"
+# A run of several files builds the tree and runs the unmutated tests once for them all. It holds the
+# disk lock to its end, for which the tests of the disk floor wait 20 minutes at most: so many files
+# and mutants at most, at about a minute a mutant.
+RUN_FILES = 6
+RUN_MUTANTS = 15
 # The files whose modules stand beside them.
 ROOTS = ("mod.rs", "lib.rs", "main.rs")
 MODULE = re.compile(r"(\s*)(?:pub(?:\([a-z ]+\))? )?mod ([a-z0-9_]+);")
@@ -115,7 +127,7 @@ HERE = Tree()
 
 
 class Step(NamedTuple):
-    """One run of the plan."""
+    """One file of the plan."""
 
     file: str
     listed: Listed
@@ -454,27 +466,65 @@ def name_the_rest(now: Lists, before: Lists, others: frozenset[str]) -> None:
             print(f"{variable}: changed, so its list runs with other tests: no run")
 
 
-def nothing_tested(out: Path) -> bool:
-    """Whether the run in `out` is whole and none of its mutants could be built.
+def runs_of(steps: list[Step]) -> list[list[Step]]:
+    """The plan as runs, each of files of one list and one kind, in the plan's order."""
+    runs: list[list[Step]] = []
+    filling: dict[tuple[str, bool], list[Step]] = {}
+    for step in steps:
+        kind = (step.listed.variable, step.whole)
+        together = filling.get(kind, [])
+        room = RUN_MUTANTS - sum(other.mutants for other in together)
+        if together and len(together) < RUN_FILES and step.mutants <= room:
+            together.append(step)
+            continue
+        runs.append([step])
+        # One above the limit has its run to itself, and those behind it go on with the one before.
+        if step.mutants <= RUN_MUTANTS:
+            filling[kind] = runs[-1]
+    return runs
 
-    Not so if the gate names one whose build crashed or left no log, or if it has no list of those:
-    then nobody knows whether that mutant can be built.
+
+def verdicts(steps: list[Step], out: Path, *, passed: bool) -> list[str]:
+    """How each file of the run in `out` ended, by its own results; `passed` is the gate's word.
+
+    The gate asks of a run whether anything in it was tested, so one caught mutant would hide a file
+    whose mutants all failed to build, or did not run. A gate that is red for none of the files, as
+    for a slow test of the baseline, leaves them all red.
     """
-    names = ("caught", "missed", "timeout", "untested", "unviable")
+    names = ("caught", "timeout", "unviable", "untested")
     lists = [out / "mutants.out" / f"{name}.txt" for name in names]
+    # Without the gate's list of the untested nobody knows whether a mutant can be built.
     if not all(path.is_file() for path in lists):
-        return False
-    *others, unviable = (path.read_text(encoding="utf-8").strip() for path in lists)
-    return not any(others) and bool(unviable)
+        return [RED] * len(steps)
+    results = [path.read_text(encoding="utf-8").splitlines() for path in lists]
+    words = []
+    for step in steps:
+        own = [sum(line.startswith(f"{step.file}:") for line in lines) for lines in results]
+        caught, timeout, unviable, untested = own
+        # One that was missed is among none of these, so it is short of the plan like one that did
+        # not run.
+        if untested or caught + timeout + unviable != step.mutants:
+            words.append(RED)
+        elif caught or timeout:
+            words.append(GREEN)
+        else:
+            words.append(RED if step.whole else UNBUILT)
+    # The gate is red for a run in which nothing was built, too: that is each file's own word.
+    if passed or RED in words or GREEN not in words:
+        return words
+    return [RED] * len(steps)
 
 
-def run(step: Step, diff: Path) -> tuple[bool, Path]:
-    """Runs one file through its list's target; whether the gate let it pass, and the output."""
-    name = step.file.removeprefix("crates/").removesuffix(".rs").replace("/", "-")
-    out = OUT / (name + ("-whole" if step.whole else ""))
-    command = ["make", step.listed.target, f"{step.listed.variable}={step.file}"]
+def run(steps: list[Step], diff: Path) -> tuple[bool, Path]:
+    """Runs files through their list's target; whether the gate let them pass, and the output."""
+    first = steps[0]
+    name = first.file.removeprefix("crates/").removesuffix(".rs").replace("/", "-")
+    others = f"-and-{len(steps) - 1}" if steps[1:] else ""
+    out = OUT / (name + others + ("-whole" if first.whole else ""))
+    files = " ".join(step.file for step in steps)
+    command = ["make", first.listed.target, f"{first.listed.variable}={files}"]
     command.append(f"MUTANTS_OUT={out}")
-    if not step.whole:
+    if not first.whole:
         command.append(f"MUTANTS_IN_DIFF={diff}")
     # With a diff that holds no mutant cargo-mutants ends with 0 and touches no output, so the gate
     # would judge an earlier run.
@@ -488,21 +538,24 @@ def run_all(steps: list[Step], diff: Path) -> bool:
     """Runs the plan, prints how each run ended, and says whether all are green."""
     green = True
     results = ["mutants-diff:"]
-    left = list(steps)
+    left = runs_of(steps)
     while left:
-        step = left.pop(0)
+        together = left.pop(0)
         sys.stdout.flush()
         started = time.monotonic()
-        passed, out = run(step, diff)
-        minutes = (time.monotonic() - started) / 60
-        word = "green" if passed else "RED"
-        if not passed and not step.whole and nothing_tested(out):
-            word = "not one could be built"
-            count = mutants(step.listed.package, step.file, None)
-            left.insert(0, Step(step.file, step.listed, True, count, word))
-        else:
-            green = green and passed
-        results.append(f"{step.file}: {step.mutants} mutants, {minutes:.1f} min, {word} ({out})")
+        passed, out = run(together, diff)
+        minutes = f"{(time.monotonic() - started) / 60:.1f} min"
+        if together[1:]:
+            minutes += f" for {len(together)} files"
+        words = verdicts(together, out, passed=passed)
+        again = []
+        for step, word in zip(together, words, strict=True):
+            results.append(f"{step.file}: {step.mutants} mutants, {word} ({minutes}, {out})")
+            if word == UNBUILT:
+                count = mutants(step.listed.package, step.file, None)
+                again.append([Step(step.file, step.listed, True, count, word)])
+        left = again + left
+        green = green and RED not in words
     print("\n".join(results) if steps else "mutants-diff: nothing to run")
     return green
 
