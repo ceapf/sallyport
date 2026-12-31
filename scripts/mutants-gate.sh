@@ -7,7 +7,8 @@
 # unmutated baseline in which a test ran past nextest's slow period: that breaks the per-test
 # limit's margin (#82). A run in which no mutant was caught, missed or timed
 # out fails too: it proves nothing (a `--file` that matches nothing, a file with no mutant, or
-# only unviable mutants, which never built).
+# only unviable mutants, which never built). And so does one with an unviable mutant whose build
+# crashed, or that has no log: it was never tested.
 # Tested by tests/scripts/mutants_gate_test.sh.
 set -euo pipefail
 
@@ -27,9 +28,9 @@ if [ ! -d "$out" ]; then
   echo "mutants-gate: $out does not exist" >&2
   exit 1
 fi
-# cargo-mutants creates both lists at the start of a run; a missing one means the run, or a new
+# cargo-mutants creates its lists at the start of a run; a missing one means the run, or a new
 # cargo-mutants version, did not produce what this gate reads.
-for f in missed.txt timeout.txt; do
+for f in missed.txt timeout.txt unviable.txt; do
   if [ ! -f "$out/$f" ] || [ ! -r "$out/$f" ]; then
     echo "mutants-gate: $out/$f is missing or unreadable" >&2
     exit 1
@@ -106,6 +107,51 @@ if [ -z "$tested" ]; then
     "empty (${unviable:-0} unviable); a --file that matches nothing, or a file with no mutant," \
     "proves nothing" >&2
   fail=1
+fi
+# A mutant is unviable because of an error of its own. One whose build crashed was never tested, and
+# whether it can be built is not known. So is one without a log that begins with its name. A build
+# has crashed when the compiler reports an internal error or panicked, when cargo says that a program
+# it ran was ended by a signal, or when a link failed or could not start: no mutant here can break a
+# link by itself, and each linker's driver has its own words for a linker that was ended below it.
+# Each at the start of a line, cargo's behind its indent: the compiler quotes the source behind the
+# line's number. It has crashed, too, when cargo did not end as it does after a build that failed,
+# with 101, which cargo-nextest says; or when cargo-nextest did not, which ends with 101 then as well
+# (cargo-mutants writes that end last).
+# TODO(#669): a build that a full disk ended outside the link, or cargo itself, ends with 101 too and
+# is not told from a mutant's own error.
+crash='^error(\[E[0-9]+\])?: internal compiler error'
+crash+='|^error: the compiler unexpectedly panicked'
+crash+='|^ *process didn.t exit successfully: .*\(signal: [0-9]+'
+crash+='|^error: linking with .* failed: '
+crash+='|^error: could not exec the linker '
+cargo_failed='^error: command .* exited with code 101$'
+failed_build='*** result: Failure(101)'
+if [ -s "$out/unviable.txt" ]; then
+  crashed="" logged=""
+  for f in "$out"/log/*.log; do
+    [ -f "$f" ] || continue
+    name="$(sed -n '/^\*\*\* /{s///p;q}' "$f")"
+    grep -Fxq -- "$name" "$out/unviable.txt" || continue
+    logged+="$name"$'\n'
+    end="$(sed -n '/^\*\*\* result: /h;${x;p}' "$f")"
+    if [ "$end" != "$failed_build" ] ||
+      ! sed 's/\x1b\[[0-9;]*m//g' "$f" | grep -E "$cargo_failed" >/dev/null ||
+      sed 's/\x1b\[[0-9;]*m//g' "$f" | grep -E "$crash" >/dev/null; then
+      crashed+="$name"$'\n'
+    fi
+  done
+  unlogged="$(grep -Fxv -f <(printf '%s' "$logged") "$out/unviable.txt" || true)"
+  if [ -n "$crashed" ]; then
+    echo "mutants-gate: the build of these mutants crashed, so they were never tested; run them" \
+      "again (without cargo's incremental cache if it is the compiler's own error):" >&2
+    printf '%s' "$crashed" >&2
+    fail=1
+  fi
+  if [ -n "$unlogged" ]; then
+    echo "mutants-gate: no log in $out/log says why these mutants did not build:" >&2
+    echo "$unlogged" >&2
+    fail=1
+  fi
 fi
 # The per-test limit's margin (.config/nextest.toml): a test that runs past the slow period in the
 # unmutated baseline, on this machine under this profile, is too slow for the limit. Without the

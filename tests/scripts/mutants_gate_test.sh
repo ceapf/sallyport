@@ -200,9 +200,20 @@ fresh_out
 rm "$tmp/out/log/baseline.log"
 : >"$tmp/out/caught.txt"
 expect_empty "no mutant tested and no baseline log, exit 0" 0
-fresh_out
+# unviable_out <build output>: fresh_out with the unviable mutant $u1 beside the caught one, and its
+# log: cargo-mutants' lines and nextest's last one around <build output>. A type error of its own is
+# why it is unviable.
+u1='src/u.rs:1:1: replace u -> String with Default::default()'
+own_error='error[E0277]: the trait bound `U: Default` is not satisfied'
+cargo_end=$'\033[31;1merror\033[0m: command `\033[1mcargo test --no-run\033[0m` exited with code 101'
+unviable_out() {
+  fresh_out
+  printf '%s\n' "$u1" >"$tmp/out/unviable.txt"
+  printf '\n*** %s\n\n*** mutation diff:\n*** cargo nextest run --no-run\n%s\n%s\n\n*** result: Failure(101)\n' \
+    "$u1" "$1" "$cargo_end" >"$tmp/out/log/u1.log"
+}
+unviable_out "$own_error"
 : >"$tmp/out/caught.txt"
-printf '%s\n' 'src/u.rs:1:1: replace u -> String with String::new()' >"$tmp/out/unviable.txt"
 expect_empty "only unviable mutants, exit 0" 0
 if ! grep -Fq '(1 unviable)' <<<"$(gate_err 0)"; then
   echo "FAIL: only unviable mutants: the gate does not give the unviable count" >&2
@@ -214,10 +225,103 @@ for code in 2 3; do
   : >"$tmp/out/caught.txt"
   expect_empty "no mutant tested, exit $code" "$code"
 done
-fresh_out
-printf '%s\n' 'src/u.rs:1:1: replace u -> String with String::new()' >"$tmp/out/unviable.txt"
+unviable_out "$own_error"
 if [ "$(gate_rc 0)" -ne 0 ]; then
   echo "FAIL: one caught mutant beside an unviable one failed the gate" >&2
+  fail=1
+fi
+
+# An unviable mutant whose build crashed was never tested, and whether it can be built at all is not
+# known: the gate fails and names it, whatever else was caught, also beside an error of its own.
+# Control, above: the same mutant with that error alone passes. A build has crashed when the compiler
+# reports an internal error or panicked, when cargo says that a program was ended by a signal, when
+# the linker failed, whatever its driver says of it, or when cargo itself did not end as after a
+# failed build.
+crash_msg='the build of these mutants crashed'
+# expect_crash <label> <build output>
+expect_crash() {
+  local got
+  unviable_out "$2"
+  got="$(gate_err 0)"
+  if [ "${got%%$'\n'*}" -ne 1 ]; then
+    echo "FAIL: a crashed build passed: $1" >&2
+    fail=1
+  fi
+  if ! grep -Fq "$crash_msg" <<<"$got" || ! grep -Fxq "$u1" <<<"$got"; then
+    echo "FAIL: the gate does not name the mutant whose build crashed: $1" >&2
+    fail=1
+  fi
+}
+ice='error: internal compiler error: encountered incremental compilation error with evaluate_obligation(b5)'
+by_signal='  process didn'"'"'t exit successfully: `rustc --crate-name u src/lib.rs` (signal: 11, SIGSEGV: invalid memory reference)'
+linker='error: linking with `cc` failed: signal: 9 (SIGKILL)'
+expect_crash "an internal compiler error" "$ice"
+expect_crash "an internal compiler error with a code" "${ice/error:/error[E0080]:}"
+expect_crash "in colour" $'\033[1;31merror\033[0m\033[1m: internal compiler error: x\033[0m'
+expect_crash "beside an error of the mutant's own" "$own_error"$'\n'"$ice"
+expect_crash "a compiler ended by a signal" "error: could not compile \`u\` (lib)"$'\n\nCaused by:\n'"$by_signal"
+expect_crash "a linker ended by a signal" "$linker"
+panicked='error: the compiler unexpectedly panicked. This is a bug'
+expect_crash "a compiler that panicked" "thread 'rustc' (7) panicked at x.rs:1:1:"$'\n'"$panicked"
+linker_failed='error: linking with `cc` failed: exit status: 1'
+for said in 'collect2: fatal error: ld terminated with signal 9 [Killed]' \
+  'cc: fatal error: Killed signal terminated program collect2' \
+  'collect2: error: ld returned 1 exit status'; do
+  expect_crash "a linker that failed, '$said'" "$linker_failed"$'\n'"  = note: $said"
+done
+no_linker='error: could not exec the linker `cc`'
+expect_crash "a linker that could not be started" "$no_linker"$'\n  = note: Cannot allocate memory (os error 12)'
+# Words of the source that the compiler quotes are no crash: each form, a line's number before it.
+quoted="$own_error"
+for form in "$ice" "$by_signal" "$linker" "$panicked" "$linker_failed" "$no_linker"; do
+  quoted+=$'\n1 | '"$form"$'\n2 | // '"$form"
+done
+unviable_out "$quoted"
+if [ "$(gate_rc 0)" -ne 0 ]; then
+  echo "FAIL: a quoted line of the source was taken for a crash" >&2
+  fail=1
+fi
+# A build that failed ends with cargo's exit code, 101, which nextest says in its last line. Without
+# that line, or with another code in it, cargo did not get to its own end.
+for said in 'exited' 'exited with code 137' ''; do
+  unviable_out "$own_error"
+  sed -i "s/^.*exited with code 101$/${said:+error: command \`cargo test\` $said}/" "$tmp/out/log/u1.log"
+  got="$(gate_err 0)"
+  if [ "${got%%$'\n'*}" -ne 1 ] || ! grep -Fxq "$u1" <<<"$got"; then
+    echo "FAIL: a build passed, or is not named, whose cargo '$said'" >&2
+    fail=1
+  fi
+done
+# nextest ends with 101 then too. Any other end, or none, says that nextest did not get to its own.
+for end in 'Failure(137)' 'Signalled(9)' ''; do
+  unviable_out "$own_error"
+  sed -i "s/^\(\*\*\* result: \).*/${end:+\\1$end}/" "$tmp/out/log/u1.log"
+  got="$(gate_err 0)"
+  if [ "${got%%$'\n'*}" -ne 1 ] || ! grep -Fxq "$u1" <<<"$got"; then
+    echo "FAIL: a build passed, or is not named, that ended with '$end'" >&2
+    fail=1
+  fi
+done
+# A mutant that was caught did build: a signal that ended its test is what caught it, also in a run
+# with an unviable one.
+unviable_out "$own_error"
+printf '\n*** %s\n%s\n' "$(cat "$tmp/out/caught.txt")" "$by_signal" >"$tmp/out/log/z.log"
+if [ "$(gate_rc 0)" -ne 0 ]; then
+  echo "FAIL: a caught mutant whose test was ended by a signal failed the gate" >&2
+  fail=1
+fi
+# Without its log nobody knows why a mutant did not build: no log, or none that begins with its name.
+unviable_out "$own_error"
+rm "$tmp/out/log/u1.log"
+got="$(gate_err 0)"
+if [ "${got%%$'\n'*}" -ne 1 ] || ! grep -Fxq "$u1" <<<"$got"; then
+  echo "FAIL: an unviable mutant without a log passed, or is not named" >&2
+  fail=1
+fi
+unviable_out "$own_error"
+sed -i 's/^\*\*\* src/*** other/' "$tmp/out/log/u1.log"
+if [ "$(gate_rc 0)" -ne 1 ]; then
+  echo "FAIL: an unviable mutant passed whose log is under another name" >&2
   fail=1
 fi
 fresh_out
@@ -236,16 +340,17 @@ if [ "$(gate_rc 0)" -ne 0 ]; then
 fi
 
 # Exit 3 can hide missed mutants (timeouts outrank them): without missed.txt, or without
-# timeout.txt, the gate fails rather than trusting the exit code.
-for gone in missed.txt timeout.txt; do
-  rm -rf "$tmp/out" && mkdir -p "$tmp/out"
-  : >"$tmp/out/missed.txt"
-  : >"$tmp/out/timeout.txt"
+# timeout.txt, the gate fails rather than trusting the exit code. Without unviable.txt nobody knows
+# whether a build crashed. The gate says which list is gone. Control, above: "timeouts only", the
+# same run with its three lists.
+for gone in missed.txt timeout.txt unviable.txt; do
+  fresh_out
+  printf '%s\n' "$t1" >"$tmp/out/timeout.txt"
   rm "$tmp/out/$gone"
-  rc=0
-  GITHUB_STEP_SUMMARY="$tmp/summary" bash "$gate" 3 "$tmp/out" >/dev/null 2>&1 || rc=$?
-  if [ "$rc" -eq 0 ]; then
-    echo "FAIL: exit 3 without $gone passed" >&2
+  got="$(gate_err 3)"
+  if [ "${got%%$'\n'*}" -ne 1 ] ||
+    ! grep -Fxq "mutants-gate: $tmp/out/$gone is missing or unreadable" <<<"$got"; then
+    echo "FAIL: exit 3 without $gone passed, or the gate does not say that it is gone" >&2
     fail=1
   fi
 done
