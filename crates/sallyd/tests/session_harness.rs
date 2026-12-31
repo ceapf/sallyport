@@ -39,6 +39,9 @@ const TIMEOUT: Duration = Duration::from_secs(60);
 const LATE: Duration = Duration::from_secs(30);
 /// How long a start that must not be answered yet gets to be.
 const EARLY: Duration = Duration::from_secs(1);
+/// The same for a launch that outlasts the stop's own wait for it: that wait, 30 s (`INSTANCE_WAIT`
+/// in `session/instance.rs`), and 5 s more.
+const OUTLASTS: Duration = Duration::from_secs(35);
 
 /// The model of a session on the stand-in engine in `mode`, with a harness.
 fn model(x: &Lx, mode: &str) -> ModelStart {
@@ -171,6 +174,11 @@ async fn assert_ended(x: &Lx, reg: &Arc<Registry>, begun: Begun, reason: StopRea
         }
         _ => panic!("{reason:?}: {e:?}"),
     }
+    assert_nothing_left(x, reg, reason, came);
+}
+
+/// What [`assert_ended`] says of the session and its log, whatever its start was answered.
+fn assert_nothing_left(x: &Lx, reg: &Arc<Registry>, reason: StopReason, came: Came) {
     assert!(reg.list().is_empty() && !x.listed(), "{reason:?}");
     let all = story(x);
     for event in ["session.stop", "session.closed"] {
@@ -547,13 +555,52 @@ fn rt_ag_08b_a_start_ended_during_its_harnesss_launch_leaves_none() {
     });
 }
 
+/// RT-AG-08b, a start whose client leaves while its harness's `podman create` is held, for longer
+/// than the session's stop waits for that launch: it is still not answered before the launch ended,
+/// and says then what the stop had not confirmed gone. The session ends by itself after that: the
+/// harness is never started, no container is left, and `session.closed` comes last. Control:
+/// in-test, first, the same start, left alone, launches it. By hand, with the start dropped at the
+/// client's leaving instead of waited for, it is answered while the create is held.
+#[test]
+fn rt_ag_08b_a_start_whose_harness_create_outlasts_the_stops_wait_leaves_none() {
+    rt().block_on(async {
+        let control = Lx::new();
+        assert_left_alone_it_launches(&control, &registry(&control)).await;
+        let (dir, _cleanup) = podman_files("outlasts");
+        let x = Lx::with_podman(|real| harness_podman(&dir, real));
+        let reg = registry(&x);
+        std::fs::write(dir.join("park"), b"").unwrap();
+        let (left, mut begun) = begin(&x, &reg, "valid", "");
+        until(&x, "the held create", || dir.join("parked").exists()).await;
+        left.tell();
+        until(&x, "session.stop", || count(&x, "session.stop") == 1).await;
+        let early = tokio::time::timeout(OUTLASTS, &mut begun).await;
+        assert!(early.is_err(), "answered during the launch");
+        let harness = harness_of(&reg.list()[0].id);
+        std::fs::remove_file(dir.join("park")).unwrap();
+        let answer = tokio::time::timeout(BOUND, begun).await;
+        let e = answer.expect("answered").unwrap().unwrap_err();
+        let StartError::Left { stop, .. } = &e else {
+            panic!("{e:?}");
+        };
+        let StopOutcome::Failed(why) = stop else {
+            panic!("the stop did not give up its wait: {stop:?}");
+        };
+        assert!(why.contains(&harness), "{why}");
+        until(&x, "the session's end", || reg.list().is_empty()).await;
+        assert_nothing_left(&x, &reg, StopReason::Disconnect, Came::Refused);
+        // The workspace's and the instance's.
+        let starts = std::fs::read_to_string(dir.join("starts")).unwrap();
+        assert_eq!(starts.lines().count(), 2);
+    });
+}
+
 /// RT-AG-08b, a start ended while its harness's `podman start` is held after the harness began to
 /// run, by its client that leaves, by a stop and by `sallyd`'s stop: it is not answered before that
 /// launch ended, its supervisor takes the harness no more, and the harness is stopped, with its one
 /// `harness.exit` before `session.closed`. Control: in-test, first, the same start, left alone,
-/// keeps its harness. By hand, with the refused attach taken for a success, the leg of the stop
-/// fails; the leg of the client that leaves does not, since that start is answered as left either
-/// way.
+/// keeps its harness. By hand, with the refused attach taken for a success, no leg fails: the start
+/// finds its output's task ended and stops the harness all the same.
 #[test]
 fn rt_ag_08b_a_start_ended_once_its_harness_runs_stops_it() {
     rt().block_on(async {

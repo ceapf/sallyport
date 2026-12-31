@@ -14,6 +14,7 @@ use std::io::Write as _;
 use std::time::Duration;
 
 use sallyd::daemon::startup::MMAP_THRESHOLD;
+use sallyd::rpc::attach::OUTPUT_QUEUE;
 use sallyd::sandbox::harness_output::End;
 use sallyd::session::byte_rate::{ByteRate, OUTPUT_BURST_BYTES, OUTPUT_BYTES_PER_SECOND};
 use sallyd::session::output::read;
@@ -33,8 +34,6 @@ const SETTINGS: [(&str, &str); 2] = [MMAP_THRESHOLD, ("MALLOC_ARENA_MAX", "1")];
 const BOUND: u64 = 2 * 1024;
 /// How long the harness prints before it ends.
 const SPAN: Duration = Duration::from_secs(6);
-/// The queue before the text's reader.
-const QUEUE: usize = 8;
 /// Bytes of raw output, twice [`BOUND`]: what is read at least of the endless harness, and what the
 /// reader that keeps everything takes. So one that kept what it reads would go past the bound.
 const KEPT: usize = 4 * 1024 * 1024;
@@ -75,7 +74,8 @@ async fn printed(batch: &str) {
     };
     let (each, burst) = (OUTPUT_BYTES_PER_SECOND, OUTPUT_BURST_BYTES);
     let rate = ByteRate::starting(each * FASTER, burst * FASTER, Instant::now());
-    let (to, unread) = mpsc::channel(QUEUE);
+    // The product's own queue before the text's reader.
+    let (to, unread) = mpsc::channel(OUTPUT_QUEUE);
     // A reader that is gone, or one that takes nothing.
     let unread = (batch == "unread").then_some(unread);
     let (end, ends) = watch::channel(None);

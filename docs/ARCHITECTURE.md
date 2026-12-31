@@ -1923,7 +1923,8 @@ ends the session with reason `start-failed`. Every `session.start` gets one `ses
 two; one that the log refuses is an oplog line and gets one more try once the containers are gone
 ("Stop order", step 8). The best-effort one is not tried again: the refused `session.start`
 before it is the oplog line. Every workspace the registry received gets exactly one
-`session.closed` once its stop is confirmed, including one whose session never started (`start-failed`, or what ended its start).
+`session.closed` once its stop is confirmed, including one whose session never started
+(`start-failed`, or what ended its start).
 
 **What ends a start.** A start looks for a reason to end (`session/cause.rs`) before anything is
 launched, once the workspace is, and after `session.start`: its client left (`disconnect`),
@@ -2078,12 +2079,13 @@ further effect):
 So after `session.stop` nothing agent-originated of the session is written: no `tool.*`,
 `approval.*` or `rpc.*` entry, whatever its `in_flight`. `sandbox.exec` and
 `sandbox.exec_result` are entries of the session's handle too, so they never follow
-`session.stop` either. Teardown entries follow it, or stand before one that was written at its second
-try: `sandbox.*` (`sandbox.stop` always among them), the watchdog's (`session.resource_limit`, `session.kill_failed`), an `infer.refuse` that was
-being written, and egress closes (#95, `session-stopped` for a tunnel still open). `session.closed` follows them, and nothing of the
-session follows it (RT-AUD-03), except a next start's `session.unaudited_stop` (below) and entries
-of the session's proxy still outstanding at teardown (TODO(#156)): an append that still waited or ran when the egress stop's second bound
-ran out (an oplog line says how many). `EgressHandle::shutdown` gives the connections 5 s to end by
+`session.stop` either. Teardown entries follow it, or stand before one that was written at its
+second try: `sandbox.*` (`sandbox.stop` always among them), the watchdog's
+(`session.resource_limit`, `session.kill_failed`), an `infer.refuse` that was being written, and
+egress closes (#95, `session-stopped` for a tunnel still open). `session.closed` follows them, and
+nothing of the session follows it (RT-AUD-03), except a next start's `session.unaudited_stop`
+(below) and entries of the session's proxy still outstanding at teardown (TODO(#156)): an append
+that still waited or ran when the egress stop's second bound ran out (an oplog line says how many). `EgressHandle::shutdown` gives the connections 5 s to end by
 themselves, aborts what is left, then waits up to 5 s more until that has ended and what was asked
 for is written, a dropped body's `egress.response` included (#72); a log slowed by many tunnels at
 once can take longer. Beside that second wait, the thread that has the clients of `net.sock` gets
@@ -2127,11 +2129,13 @@ answers, in their order, and say that they are late ("Audit entry", below); the 
 last of them and stays if one was refused. A `sallyd` that starts and finds a note writes
 `session.unaudited_stop {event, reason, at}` in that session's name before its orphan sweep, then
 removes the note. It means that the stop, or the floor's act, did not wait for its entries and
-that `sallyd` ended before it knew they were written: the first may be in the log all the same. It is no
-`session.closed`: it comes before the sweep, so it does not say that the containers are gone. It
-can also follow that session's `session.closed`, when the log refused a late entry and took that
-one: the note is of the refused entry. A crash between that append and the removal writes it twice. A start whose append is refused, or that
-finds something there that is not a note, is refused and names the file.
+that `sallyd` ended before it knew they were written: the first may be in the log all the same. It
+is no `session.closed`: it comes before the sweep, so it does not say that the containers are gone.
+It can also follow that session's `session.closed`, when the log refused a late entry and took that
+one: the note is of the refused entry. That holds for a late `session.stop` that was refused and
+then written at its second try too: its note stays, and the next start names it although it is in
+the log. A crash between that append and the removal writes it twice. A start whose append is
+refused, or that finds something there that is not a note, is refused and names the file.
 
 A session with no `session.closed` is one whose teardown did not complete, or whose
 `session.closed` append was refused; the oplog names the latter (an error line naming only the

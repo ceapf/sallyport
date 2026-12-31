@@ -269,8 +269,8 @@ impl Registry {
             r = &mut starting => return r,
         }
         // Not dropped: the start is answered only once its launch has ended, also when the stop
-        // gave up its own wait for that launch (`INSTANCE_WAIT`), a case no test has. Dropped, the
-        // launch would go on in its own task, and the handle nobody took would be stopped.
+        // gave up its own wait for that launch (`INSTANCE_WAIT`; RT-AG-08b). Dropped, the launch
+        // would go on in its own task, and the handle nobody took would be stopped.
         let (stop, _) = tokio::join!(self.stop(&sid, StopReason::Disconnect), starting);
         let stop = stop.unwrap_or(StopOutcome::Stopped);
         Err(ended(StopReason::Disconnect, sid, stop))
