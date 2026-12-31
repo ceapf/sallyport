@@ -554,7 +554,15 @@ storage read first, state re-checked before and after each call), unless it says
   error; the newline still ends the line. A read of 4095 data bytes therefore cannot be told
   from a cut line, so the `secrets set` prompt takes at most 4094 (`TTY_MAX_VALUE_BYTES`;
   pinned by `the_prompt_takes_4094_bytes_and_refuses_more` at 4094, 4095, 5000 and 8192).
-  `tcsetattr(TCSAFLUSH)` on return discards the rest of a multi-line paste. (Task 12 PR C2)
+  (Task 12 PR C2)
+- `tcsetattr(TCSAFLUSH)` empties the line buffer alone, those 4095 bytes. What waits behind a full
+  one stays, and is read (and echoed, if echo is on by then) as if typed after the call: of 100
+  lines of 64 bytes, 2 KiB were left. `tcflush(TCIFLUSH)` discards both, so it goes first. Either
+  one discards what has arrived by then: a paste that comes in pieces goes on after it. A pty takes
+  at least some 11 700 bytes in all before the writer has to wait (one large write; up to 22 000 in
+  smaller ones). (kernel 6.18, Dec 2026; pinned by
+  `the_rest_of_a_pasted_block_longer_than_the_line_buffer_is_discarded` and
+  `a_long_paste_before_the_prompt_is_not_the_value`)
 
 - In a `--network=none` sandbox: TCP/UDP to public addresses → ENETUNREACH; raw sockets → EPERM;
   ICMP ping sockets → EACCES at creation (`ping_group_range`); inference role → ENOSYS (seccomp).
