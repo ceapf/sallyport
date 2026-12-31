@@ -260,7 +260,7 @@ plan "the file and its tests" 0 "$(in_both "$D/part.rs" 1 "$D/part/more.rs")"
 printf 'fn a() {} // MUT\nfn n() {} // MUT\n#[cfg(test)]\nmod tests {\n    fn u() {}\n}\n' >"$C/deny/a.rs"
 plan "the file and a test inside it" 0 "$(in_both "$C/deny/a.rs" 1 "$C/deny/a.rs")"
 # A text over several lines may hold a line that looks like the end of the module of tests.
-text='    const J: &str = r#"\n{"a": 1\n}\n}"#;\n    const L: &str = r#"x"#;\n    const P: &str = "\n}x";\n    // As r#" opens one.\n'
+text='    const T: [&str; 2] = [r#"a"#, r#"{\n}\n"#];\n    const J: &str = r#"\n{"a": 1\n}\n}"#;\n    const L: &str = r#"x"#;\n    const P: &str = "\n}x";\n    const U: &str = r#"\n// "#;\n    // As r#" opens one.\n'
 # with_text <code> <test> <last line>: a file whose tests hold such texts.
 with_text() {
   printf 'fn a() {} // MUT\n%s#[cfg(test)]\nmod tests {\n%b    fn %s() {}\n}\nconst K: u8 = %s;\n' "$1" "$text" "$2" "$3" >"$C/deny/a.rs"
@@ -279,6 +279,14 @@ commit "a text that looks like one"
 base="$(git rev-parse HEAD)"
 with_text "" v 1
 plan "a test behind what looks like a text" 0 "$(tests_of "$C/deny/a.rs" 1 "$C/deny/a.rs")"
+# A comment behind the opening brace does not close the module.
+base="$old"
+git reset -q --hard "$base"
+printf 'fn a() {} // MUT\n#[cfg(test)]\nmod tests { // Of {a}\n    fn t() {}\n}\n' >"$C/deny/a.rs"
+commit "a comment behind the brace"
+base="$(git rev-parse HEAD)"
+printf 'fn a() {} // MUT\n#[cfg(test)]\nmod tests { // Of {a}\n    fn t() {}\n    fn u() {}\n}\n' >"$C/deny/a.rs"
+plan "a test in a module with a comment behind its brace" 0 "$(tests_of "$C/deny/a.rs" 1 "$C/deny/a.rs")"
 base="$old"
 git reset -q --hard "$base"
 # cargo-mutants takes a comment inside a function for a change of it.

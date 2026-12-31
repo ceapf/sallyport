@@ -131,7 +131,7 @@ the same lists, limits, lock and gate, one file at a time and one run per file, 
 released between files. A listed file runs whole if only its tests changed, if code of it changed
 but no line that has a mutant, if it is new in its list, or if no mutant of its change could be
 built. Its tests are the module inside it, the test modules it declares, `<name>_tests.rs` beside
-it, and, if it has none of these, those of the module above it. If its code and its tests both
+it, and, if it has none of these, those of a listed module above it. If its code and its tests both
 changed, only the change's mutants run, and the plan names the tests. What else changed, wherever
 it lies, is named there and does not run: whoever changed such a file runs whole each listed file
 that reads it, or whose tests do. Full runs belong to the nightly, which stays the rule for zero
