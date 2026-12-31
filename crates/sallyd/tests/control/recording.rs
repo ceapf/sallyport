@@ -391,13 +391,22 @@ fn rt_aud_08_a_recorded_session_lives_alone() {
         assert_eq!(why, "stop-failed", "control: {r}");
         assert_eq!(c.reg.list().len(), 1, "control: it is listed");
         // Not `refused`: the removal's tries may write entries of their own meanwhile.
-        let before = folders(&c);
-        let r = w.call("sessions.create", plain.clone()).await;
-        let why = &r["error"]["data"]["reason"];
-        assert_eq!(why, "recorded-session-live", "{r}");
-        let told = all(&c, "session.refuse").pop().unwrap();
-        assert_eq!(told["reason"], "recorded-session-live", "{told}");
-        assert_eq!(folders(&c), before);
+        // One without a model waits too, and the refusal names what helps when an engine hangs.
+        let with_model = json!({"manifest": HEADER, "model": model});
+        for params in [plain.clone(), with_model] {
+            let before = (all(&c, "session.refuse").len(), folders(&c));
+            let r = w.call("sessions.create", params).await;
+            let why = &r["error"]["data"]["reason"];
+            assert_eq!(why, "recorded-session-live", "{r}");
+            let told = all(&c, "session.refuse").split_off(before.0);
+            let [told] = &told[..] else {
+                panic!("{told:#?}")
+            };
+            assert_eq!(told["reason"], "recorded-session-live", "{told}");
+            let detail = told["detail"].as_str().unwrap();
+            assert!(detail.contains("restart WSL"), "{told}");
+            assert_eq!(folders(&c), before.1);
+        }
         std::fs::remove_file(dir.join("stuck")).unwrap();
         let gone = || c.reg.list().is_empty();
         until_done(&c.x, "the recorded session's end", gone).await;
