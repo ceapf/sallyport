@@ -646,13 +646,21 @@ async fn serve(
     }
     // This process's exit ends those whose wait a signal can end. It is not over before the others
     // have ended, and until then the state directory stays locked. A look at the graphics driver's
-    // files that hangs is not among them, and nothing here says so (TODO(#116)).
+    // files is none of a session's threads and has none of `sallyd`'s locks, but this process may
+    // stay for as long as it hangs.
     let threads = launcher.threads_left();
     if threads > 0 {
         log.warn(
             LOG,
             "threads of ended sessions wait for the kernel: the next start may be refused until they end",
             &[("threads", &threads.to_string())],
+        );
+    }
+    if launcher.card_look_hangs() {
+        log.warn(
+            LOG,
+            "a look at the graphics driver's files has not ended: this process may stay until it does; if it stays, restart WSL, which ends everything that runs in it",
+            &[],
         );
     }
     let unclean = super::not_stopped_cleanly(unconfirmed, cleanups);

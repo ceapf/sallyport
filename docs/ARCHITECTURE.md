@@ -453,7 +453,8 @@ all three. The list was measured and is a constant. `find_card` finds and checks
   launch is refused `gpu-driver`, also when the container has ended meanwhile. `sallyd` cannot end the
   read: its one thread stays, with what it holds open, until the read ends. A restart of WSL ends it;
   that ending `sallyd` does is not known. For as long every further launch on the card is refused
-  `gpu-driver` at once and begins no look; an engine on the processor is not held up.
+  `gpu-driver` at once and begins no look; an engine on the processor is not held up. When `sallyd`
+  ends meanwhile, its log says that the look has not ended.
 - A read of these files can fail because the kernel has no memory for it at that moment, also on a
   computer with much memory available (seen once, `docs/dev/PROBE_NOTES.md`). `sallyd` then waits
   200 ms and reads on at the same place, at most ten times for one file and within the look's limit

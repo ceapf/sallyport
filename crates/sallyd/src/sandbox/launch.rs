@@ -592,6 +592,13 @@ impl Launcher {
         self.sessions.threads_left()
     }
 
+    /// Whether a look at the graphics driver's files has not ended: once no launch is left, one
+    /// that has outlasted its limit. Shutdown says it, and does not wait for it.
+    #[must_use]
+    pub fn card_look_hangs(&self) -> bool {
+        self.looks.hangs()
+    }
+
     /// The launcher begins removing `role`'s container of `id` (a failed launch's cleanup, or
     /// the stop of one nobody holds): it may be left behind. Idempotent.
     fn cleanup_begins(&self, role: Role, id: &str) {

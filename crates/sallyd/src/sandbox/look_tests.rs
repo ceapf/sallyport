@@ -37,6 +37,7 @@ async fn what_a_look_says_is_the_answer() {
 async fn a_look_that_hangs_is_given_up_and_no_second_one_begins() {
     let limit = Duration::from_millis(200);
     let mut looks = Looks::within(limit);
+    assert!(!looks.hangs(), "none has begun");
     let (release, hangs) = mpsc::channel::<()>();
     let hung = looks.look(move |_| {
         let _ = hangs.recv();
@@ -60,9 +61,11 @@ async fn a_look_that_hangs_is_given_up_and_no_second_one_begins() {
     let e = second.await.unwrap_err();
     assert!(matches!(e, LaunchError::Card(CardError::Unended)), "{e:?}");
     assert!(!ran.load(Ordering::SeqCst), "nothing of it ran");
+    assert!(looks.hangs(), "what sallyd says of it when it ends");
 
     release.send(()).unwrap();
     // Its permit is back once the thread has ended.
     drop(looks.one.acquire().await.unwrap());
+    assert!(!looks.hangs());
     assert!(looks.look(|_| Ok(())).await.is_ok());
 }

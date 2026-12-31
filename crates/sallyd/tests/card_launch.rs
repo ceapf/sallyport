@@ -213,6 +213,7 @@ fn a_look_that_hangs_holds_neither_the_slot_nor_a_second_thread() {
         let i = x.launcher.launch_inference(processor).await;
         let i = i.expect("the processor's engine launches meanwhile");
         x.launcher.stop_role(i).await.unwrap();
+        assert!(x.launcher.card_look_hangs(), "sallyd's end would say it");
 
         drop(let_go);
         let end = Instant::now() + Duration::from_secs(10);
@@ -229,6 +230,7 @@ fn a_look_that_hangs_holds_neither_the_slot_nor_a_second_thread() {
             "{e:?}"
         );
         assert_eq!(looked(), 2);
+        assert!(!x.launcher.card_look_hangs());
     });
 }
 
