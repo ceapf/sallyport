@@ -165,6 +165,22 @@ fn the_intent_records_exactly_what_the_argv_asks_for() {
     );
     assert_eq!((c.pids, c.cpu_millis), (Some(64), Some(4000)));
     assert_eq!(c.timeout, Some(BACKSTOP));
+    // The verifier goes by the kind: without it the card's engine is held to the processor's rules.
+    let c = inference_build(&f.common, &on_the_card(&f)).unwrap().intent;
+    assert_eq!(c.kind, EngineKind::Card);
+    let mounts: Vec<(&str, bool)> = c
+        .mounts
+        .iter()
+        .map(|m| match m {
+            Wanted::Bind { guest, rw, .. } => (guest.as_str(), *rw),
+            Wanted::Overlay { guest, .. } => (guest.as_str(), true),
+            Wanted::Device => ("the device", true),
+        })
+        .collect();
+    let mut want = vec![("the device", true)];
+    want.extend(DRIVER.map(|path| (path, false)));
+    want.push(("/models/model.gguf", false));
+    assert_eq!(mounts, want);
 }
 
 /// The CA variables are set exactly when the launcher writes the two CA files (`ca::wanted`),
