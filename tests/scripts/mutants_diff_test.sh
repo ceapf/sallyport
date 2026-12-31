@@ -46,10 +46,12 @@ else
 fi | sed "s|^|$file:1:1: |"
 EOF
 # What a mutation target does: notes its call, writes the lists and logs that RESULT names, and ends
-# with the gate, the real one. RED=<file> misses a mutant of that file alone.
+# with the gate, the real one. RED=<file> misses a mutant of that file alone. With the file UNREACHED
+# in it a target fails before anything runs, as the real ones do. AFTER=fails fails it after the gate.
 cat >"$tmp/bin/one-run" <<'EOF'
 #!/usr/bin/env bash
 echo "$1 $2 ${4:-whole}${5:+ shard $5}" >>"$CALLS"
+for file in $2; do [ "$file" != "${UNREACHED:-}" ] || exit 1; done
 # With a diff that holds no mutant cargo-mutants ends with 0 and touches no output.
 [ "${RESULT:-}" != nothing ] || { bash "$GATE" 0 "$3/mutants.out"; exit; }
 repo="$PWD"
@@ -83,6 +85,9 @@ for file in $2; do
       # All but the first have a result.
       short) [ -n "$first" ] || echo "$mutant" >>caught.txt ;;
       empty) ;;
+      # One result more than the plan has mutants, or one that was missed beside as many as it has.
+      twice) printf '%s\n' "$mutant" "$mutant" >>caught.txt ;;
+      both) echo "$mutant" | tee -a caught.txt >>missed.txt; code=2 ;;
       broken) code=1 ;;
     esac
     first=
@@ -92,6 +97,9 @@ rc=0
 bash "$GATE" "$code" . || rc=$?
 # A gate that says nothing of builds that crashed.
 [ "${RESULT:-}" != unsaid ] || rm -f untested.txt
+# One that does not say whether it refused the run as a whole.
+[ -z "${UNSAID:-}" ] || rm -f refused.txt
+[ "${AFTER:-}" != fails ] || rc=1
 exit "$rc"
 EOF
 chmod +x "$tmp/bin/cargo" "$tmp/bin/one-run"
@@ -434,7 +442,7 @@ for args in "--lists" "--list $base HEAD" "nosuchcommit"; do
   [ "$rc" -eq 2 ] || bad "arguments '$args': exit $rc, want 2"
 done
 
-# The runs: each file through the target of its own list, one at a time, the diff given or not.
+# The runs: each file through the target of its own list, one run after the other, the diff given or not.
 diff_file=target/mutants-diff/change.diff
 B="mutants $C/deny/b.rs $diff_file"
 P="mutants-wide-daemon $D/part.rs $diff_file"
@@ -526,11 +534,31 @@ for _ in 1 2 3 4 5 6 7 8; do more lib.rs lib.rs; done
 more part.rs bare.rs
 runs "a file above the limit" 0 "$(together part.rs bare.rs)
 $(together lib.rs)"
+# So has a file with just as many: those behind it go on with the run before.
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do more lib.rs; done
+more part.rs bare.rs
+runs "a file at the limit" 0 "$(together part.rs bare.rs)
+$(together lib.rs)"
+# The target of a file that cargo-mutants does not reach fails before anything runs: it takes no other
+# file with it, whether it stands before or behind them.
+for file in bare.rs sub/y.rs; do echo 'const N: u8 = 1;' >>"$D/$file"; done
+echo 'fn s() {}' >"$D/side.rs"
+UNREACHED="$D/side.rs" runs "a file that is not reached, among others" 1 "mutants-wide-daemon $D/bare.rs $D/sub/y.rs whole
+mutants-wide-daemon $D/side.rs whole"
+reds "a file that is not reached, among others" side.rs
 # One caught mutant does not stand in for another file, none of whose mutants could be built.
 more part.rs lib.rs bare.rs
 ODD="$D/lib.rs unviable" runs "a file of which none builds, among others" 0 "$(together part.rs lib.rs bare.rs)
 mutants-wide-daemon $D/lib.rs whole"
 grep -q "^$D/lib.rs: 1 mutants, not one could be built" "$tmp/out" || bad "it is not said that none could be built"
+grep -qE "^$D/bare.rs: 1 mutants, green \([0-9.]+ min for 3 files, target/mutants-diff/daemon-src-part-and-2\)$" "$tmp/out" ||
+  bad "it is not said how many files shared a run, or where it lies: $(cat "$tmp/out")"
+# Its run of the whole file comes before the runs that are still left.
+more part.rs lib.rs
+echo 'const N: u8 = 1;' >>"$D/bare.rs"
+ODD="$D/lib.rs unviable" runs "a file of which none builds, before another run" 0 "$(together part.rs lib.rs)
+mutants-wide-daemon $D/lib.rs whole
+mutants-wide-daemon $D/bare.rs whole"
 more part.rs lib.rs
 ODD="$D/lib.rs never" runs "a file of which none builds, whole neither" 1 "$(together part.rs lib.rs)
 mutants-wide-daemon $D/lib.rs whole"
@@ -546,8 +574,13 @@ reds "a file with too few results" lib.rs
 more part.rs lib.rs
 ODD="$D/part.rs empty" runs "a file with no result" 1 "$(together part.rs lib.rs)"
 reds "a file with no result" part.rs
-# What is red names its own file alone; a timeout counts as caught, as for the gate.
-for how in missed crashed unlogged; do
+# So has one with more.
+more part.rs lib.rs
+ODD="$D/lib.rs twice" runs "a file with too many results" 1 "$(together part.rs lib.rs)"
+reds "a file with too many results" lib.rs
+# What is red names its own file alone; a timeout counts as caught, as for the gate. A mutant that
+# was missed is one, also beside as many other results as the plan has mutants.
+for how in missed both crashed unlogged; do
   more part.rs lib.rs bare.rs
   ODD="$D/lib.rs $how" runs "$how among others" 1 "$(together part.rs lib.rs bare.rs)"
   reds "$how among others" lib.rs
@@ -558,11 +591,21 @@ ODD="$D/lib.rs timeout" runs "a timeout among others" 0 "$(together part.rs lib.
 more part.rs lib.rs
 RESULT=broken runs "a run of two files that failed" 1 "$(together part.rs lib.rs)"
 reds "a run of two files that failed" part.rs lib.rs
-for how in green unviable; do
+# So is one that the gate refused as a whole, whatever else was wrong with it: a green file beside a red
+# one would look done with.
+for how in green unviable missed crashed; do
   more part.rs lib.rs
   SLOW=y ODD="$D/lib.rs $how" runs "a slow baseline, one file $how" 1 "$(together part.rs lib.rs)"
   reds "a slow baseline, one file $how" part.rs lib.rs
 done
+for how in green missed; do
+  more part.rs lib.rs
+  UNSAID=y ODD="$D/lib.rs $how" runs "a gate that does not say, one file $how" 1 "$(together part.rs lib.rs)"
+  reds "a gate that does not say, one file $how" part.rs lib.rs
+done
+more part.rs lib.rs
+AFTER=fails runs "a target that fails after its gate" 1 "$(together part.rs lib.rs)"
+reds "a target that fails after its gate" part.rs lib.rs
 more part.rs lib.rs
 runs "an earlier run of two files" 0 "$(together part.rs lib.rs)"
 more part.rs lib.rs

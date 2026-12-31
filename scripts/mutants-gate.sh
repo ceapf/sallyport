@@ -9,7 +9,7 @@
 # out fails too: it proves nothing (a `--file` that matches nothing, a file with no mutant, or
 # only unviable mutants, which never built). And so does one with an unviable mutant whose build
 # crashed, or that has no log: it was never tested. The gate writes those to untested.txt in
-# <mutants.out dir>.
+# <mutants.out dir>, and to refused.txt there why it refused the run as a whole, if it did.
 # Tested by tests/scripts/mutants_gate_test.sh.
 set -euo pipefail
 
@@ -92,6 +92,8 @@ if [ -n "$timeouts$hung$oom" ]; then
 fi
 
 fail=0
+# Why the run as a whole is refused: what is no single mutant's own fault.
+refused=""
 if [ -n "$missed" ]; then
   echo "mutants-gate: missed mutants:" >&2
   echo "$missed" >&2
@@ -100,10 +102,12 @@ fi
 if [ "$code" -eq 2 ] && [ -z "$missed" ]; then
   echo "mutants-gate: cargo-mutants reported missed mutants but $out/missed.txt is empty" >&2
   fail=1
+  refused+="exit 2, but no missed mutant"$'\n'
 fi
 if [ "$code" -eq 3 ] && [ -z "$timeouts" ]; then
   echo "mutants-gate: cargo-mutants reported timeouts but $out/timeout.txt is empty" >&2
   fail=1
+  refused+="exit 3, but no timeout"$'\n'
 fi
 if [ -z "$tested" ]; then
   echo "mutants-gate: no mutant was tested: caught.txt, missed.txt and timeout.txt in $out are" \
@@ -169,11 +173,16 @@ if [ -n "$tested" ]; then
   if [ ! -f "$baseline" ] || [ ! -r "$baseline" ]; then
     echo "mutants-gate: $baseline is missing or unreadable" >&2
     fail=1
+    refused+="no log of the baseline"$'\n'
   elif slow="$(sed 's/\x1b\[[0-9;]*m//g' "$baseline" | grep -E '^ *SLOW \[')"; then
     echo "mutants-gate: a test in the unmutated baseline ran past nextest's slow period;" \
       "split or speed it up, never raise the limit (.config/nextest.toml):" >&2
     echo "$slow" >&2
     fail=1
+    refused+="a slow test in the baseline"$'\n'
   fi
 fi
+# For scripts/mutants_diff.py too, which judges each file of a run by its own results: in a run that
+# was refused as a whole none of them counts. Without this file it takes every run for refused.
+printf '%s' "$refused" >"$out/refused.txt"
 exit "$fail"

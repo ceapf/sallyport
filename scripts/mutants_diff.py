@@ -19,10 +19,12 @@ lock and gate; what differs is `--in-diff`. For each file of the lists:
   runs after it, since the gate takes no run in which nothing was tested. If the build of one
   crashed or left no log, the file is red as it stands: that mutant was never tested.
 
-A run takes files of one list that all run whole or all by their change, RUN_FILES and RUN_MUTANTS at
-most, and a file with more mutants alone. The gate judges the run, and the script each file of it: its
-results have to be as many as the plan has mutants for it, and none missed or never tested. That can
-turn a run red that the gate let pass, never the other way.
+A run takes files of one list that all run whole or all by their change, RUN_FILES and RUN_MUTANTS
+at most; a file with more mutants runs alone. The gate judges the run, and the script each file of
+it: its results have to be as many as the plan has mutants for it, and none missed or never tested.
+That can turn a run red that the gate let pass. Where the gate is red, so is each file that it is
+red for, and every file if it refused the run as a whole, as for a slow test of the baseline. The
+one exception is a file of whose change nothing could be built: it runs whole, as above.
 
 A file's tests are the test modules that it declares under `#[cfg(test)]`, and theirs, and
 `<name>_tests.rs` beside `<name>.rs`, whoever declares it, and the module inside it. Those that it
@@ -57,7 +59,7 @@ import tempfile
 import time
 from difflib import SequenceMatcher, unified_diff
 from pathlib import Path, PurePosixPath
-from typing import NamedTuple, NoReturn
+from typing import Final, Literal, NamedTuple, NoReturn
 
 OUT = Path("target/mutants-diff")
 LIST = re.compile(
@@ -71,10 +73,13 @@ SETTINGS = (".cargo/mutants.toml", ".config/nextest.toml")
 # Said of a file whose change alone runs, though its tests changed.
 TESTS_TOO = "its tests changed too, the rest of the file does not run"
 # How a file of a run ended.
-GREEN, RED, UNBUILT = "green", "RED", "not one could be built"
-# A run of several files builds the tree and runs the unmutated tests once for them all. It holds the
-# disk lock to its end, for which the tests of the disk floor wait 20 minutes at most: so many files
-# and mutants at most, at about a minute a mutant.
+End = Literal["green", "RED", "not one could be built"]
+GREEN: Final = "green"
+RED: Final = "RED"
+UNBUILT: Final = "not one could be built"
+# A run of several files builds the tree and runs the unmutated tests once for them all. It holds
+# the disk lock to its end, for which the tests of the disk floor wait 20 minutes at most. These two
+# are meant to end it before that, at about a minute a mutant; nothing holds it to that.
 RUN_FILES = 6
 RUN_MUTANTS = 15
 # The files whose modules stand beside them.
@@ -467,10 +472,16 @@ def name_the_rest(now: Lists, before: Lists, others: frozenset[str]) -> None:
 
 
 def runs_of(steps: list[Step]) -> list[list[Step]]:
-    """The plan as runs, each of files of one list and one kind, in the plan's order."""
+    """The plan as runs of files of one list and one kind, in the order of their first files."""
     runs: list[list[Step]] = []
     filling: dict[tuple[str, bool], list[Step]] = {}
     for step in steps:
+        # One that fills a run has it to itself, and those behind it go on with the one before. So
+        # has one without a mutant: cargo-mutants does not reach it, and its target is red for that
+        # before anything runs.
+        if not 0 < step.mutants < RUN_MUTANTS:
+            runs.append([step])
+            continue
         kind = (step.listed.variable, step.whole)
         together = filling.get(kind, [])
         room = RUN_MUTANTS - sum(other.mutants for other in together)
@@ -478,41 +489,40 @@ def runs_of(steps: list[Step]) -> list[list[Step]]:
             together.append(step)
             continue
         runs.append([step])
-        # One above the limit has its run to itself, and those behind it go on with the one before.
-        if step.mutants <= RUN_MUTANTS:
-            filling[kind] = runs[-1]
+        filling[kind] = runs[-1]
     return runs
 
 
-def verdicts(steps: list[Step], out: Path, *, passed: bool) -> list[str]:
+def verdicts(steps: list[Step], out: Path, *, passed: bool) -> list[End]:
     """How each file of the run in `out` ended, by its own results; `passed` is the gate's word.
 
     The gate asks of a run whether anything in it was tested, so one caught mutant would hide a file
-    whose mutants all failed to build, or did not run. A gate that is red for none of the files, as
-    for a slow test of the baseline, leaves them all red.
+    whose mutants all failed to build, or did not run. In a run that it refused as a whole every
+    file is red: one that is green beside a red one would look done with.
     """
-    names = ("caught", "timeout", "unviable", "untested")
-    lists = [out / "mutants.out" / f"{name}.txt" for name in names]
-    # Without the gate's list of the untested nobody knows whether a mutant can be built.
+    every: list[End] = [RED] * len(steps)
+    kinds = ("caught", "timeout", "unviable", "missed", "untested", "refused")
+    lists = [out / "mutants.out" / f"{kind}.txt" for kind in kinds]
+    # The last two are the gate's: without them nobody knows whether a mutant can be built, or
+    # whether the run counts.
     if not all(path.is_file() for path in lists):
-        return [RED] * len(steps)
-    results = [path.read_text(encoding="utf-8").splitlines() for path in lists]
-    words = []
+        return every
+    *results, refused = [path.read_text(encoding="utf-8").splitlines() for path in lists]
+    if refused:
+        return every
+    ends: list[End] = []
     for step in steps:
         own = [sum(line.startswith(f"{step.file}:") for line in lines) for lines in results]
-        caught, timeout, unviable, untested = own
-        # One that was missed is among none of these, so it is short of the plan like one that did
-        # not run.
-        if untested or caught + timeout + unviable != step.mutants:
-            words.append(RED)
+        caught, timeout, unviable, missed, untested = own
+        if missed or untested or caught + timeout + unviable != step.mutants:
+            ends.append(RED)
         elif caught or timeout:
-            words.append(GREEN)
+            ends.append(GREEN)
         else:
-            words.append(RED if step.whole else UNBUILT)
-    # The gate is red for a run in which nothing was built, too: that is each file's own word.
-    if passed or RED in words or GREEN not in words:
-        return words
-    return [RED] * len(steps)
+            ends.append(RED if step.whole else UNBUILT)
+    # A run in which nothing was built is red too, and that is each file's own word. One that is red
+    # for no reason seen here is red for all of them.
+    return ends if passed or RED in ends or GREEN not in ends else every
 
 
 def run(steps: list[Step], diff: Path) -> tuple[bool, Path]:
