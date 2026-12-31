@@ -45,24 +45,48 @@ else
   grep MUT "$file" || true
 fi | sed "s|^|$file:1:1: |"
 EOF
-# What a mutation target does: notes its call, then writes the lists that RESULT names. RED=<file>
-# misses a mutant of that file alone.
+# What a mutation target does: notes its call, writes the lists and logs that RESULT names, and ends
+# with the gate, the real one. RED=<file> misses a mutant of that file alone.
 cat >"$tmp/bin/one-run" <<'EOF'
 #!/usr/bin/env bash
 echo "$1 $2 ${4:-whole}${5:+ shard $5}" >>"$CALLS"
-mkdir -p "$3/mutants.out"
+rm -rf "$3/mutants.out"
+mkdir -p "$3/mutants.out/log"
 cd "$3/mutants.out"
 : >caught.txt; : >missed.txt; : >timeout.txt; : >unviable.txt
-[ "$2" != "${RED:-}" ] || { echo m >missed.txt; exit 1; }
-case "${RESULT:-green}" in
-  green) echo m >caught.txt ;;
-  unviable) echo m >unviable.txt; [ -z "${4:-}" ] || exit 1; echo m >caught.txt ;;
-  never) echo m >unviable.txt; exit 1 ;;
-  broken) exit 1 ;;
-esac
+printf '\n*** baseline\n' >log/baseline.log
+# One mutant that does not build, with what its build said.
+unviable() {
+  echo u >unviable.txt
+  printf '\n*** u\n%s\nerror: command `cargo test` exited with code 101\n*** result: Failure(101)\n' "$1" >log/u.log
+}
+own='error[E0308]: mismatched types'
+code=0
+if [ "$2" = "${RED:-}" ]; then
+  echo m >missed.txt
+  code=2
+else
+  case "${RESULT:-green}" in
+    green) echo m >caught.txt ;;
+    unviable) unviable "$own"; [ -n "${4:-}" ] || echo m >caught.txt ;;
+    never) unviable "$own" ;;
+    # The change alone meets the crash; the whole file after it would pass.
+    crashed)
+      if [ -n "${4:-}" ]; then unviable 'error: internal compiler error: x'; else echo m >caught.txt; fi ;;
+    unlogged)
+      if [ -n "${4:-}" ]; then unviable "$own"; rm log/u.log; else echo m >caught.txt; fi ;;
+    empty) ;;
+    broken) code=1 ;;
+  esac
+fi
+rc=0
+bash "$GATE" "$code" . || rc=$?
+# A gate that says nothing of builds that crashed.
+[ "${RESULT:-}" != unsaid ] || { unviable "$own"; rm -f untested.txt; rc=1; }
+exit "$rc"
 EOF
 chmod +x "$tmp/bin/cargo" "$tmp/bin/one-run"
-export PATH="$tmp/bin:$PATH" CALLS="$tmp/calls" SCRIPT="$script"
+export PATH="$tmp/bin:$PATH" CALLS="$tmp/calls" SCRIPT="$script" GATE="$root/scripts/mutants-gate.sh"
 
 repo="$tmp/repo"
 C=crates/core/src
@@ -436,6 +460,16 @@ mutants-wide-daemon $D/part.rs whole"
 echo 'fn n() {} // MUT' >>"$D/part.rs"
 RESULT=never runs "no mutant of the file builds" 1 "$P
 mutants-wide-daemon $D/part.rs whole"
+# A mutant of the change was never tested, since its build crashed or left no log, or since nobody
+# says whether one did: red, and no run of the whole file stands in for it.
+for result in crashed unlogged unsaid; do
+  echo 'fn n() {} // MUT' >>"$D/part.rs"
+  RESULT="$result" runs "a build of the change that is $result" 1 "$P"
+  grep -q "^$D/part.rs: 1 mutants, .*RED" "$tmp/out" || bad "$result: the file is not red: $(cat "$tmp/out")"
+  [ "$result" = unsaid ] || grep -qx u "$tmp/err" || bad "$result: the mutant is not named: $(cat "$tmp/err")"
+done
+echo 'fn n() {} // MUT' >>"$D/part.rs"
+RESULT=empty runs "a run that found no mutant" 1 "$P"
 echo 'fn n() {} // MUT' >>"$D/part.rs"
 RESULT=broken runs "a run that failed before its first mutant" 1 "$P"
 two_files

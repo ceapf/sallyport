@@ -8,7 +8,8 @@
 # limit's margin (#82). A run in which no mutant was caught, missed or timed
 # out fails too: it proves nothing (a `--file` that matches nothing, a file with no mutant, or
 # only unviable mutants, which never built). And so does one with an unviable mutant whose build
-# crashed, or that has no log: it was never tested.
+# crashed, or that has no log: it was never tested. The gate writes those to untested.txt in
+# <mutants.out dir>.
 # Tested by tests/scripts/mutants_gate_test.sh.
 set -euo pipefail
 
@@ -126,8 +127,8 @@ crash+='|^error: linking with .* failed: '
 crash+='|^error: could not exec the linker '
 cargo_failed='^error: command .* exited with code 101$'
 failed_build='*** result: Failure(101)'
+crashed="" logged="" unlogged=""
 if [ -s "$out/unviable.txt" ]; then
-  crashed="" logged=""
   for f in "$out"/log/*.log; do
     [ -f "$f" ] || continue
     name="$(sed -n '/^\*\*\* /{s///p;q}' "$f")"
@@ -153,6 +154,10 @@ if [ -s "$out/unviable.txt" ]; then
     fail=1
   fi
 fi
+# The same names as a list beside cargo-mutants' own, empty when there is none: scripts/mutants_diff.py
+# runs a file whole when no mutant of its change could be built, and only this tells it that one of
+# them was never tested.
+printf '%s' "$crashed${unlogged:+$unlogged$'\n'}" >"$out/untested.txt"
 # The per-test limit's margin (.config/nextest.toml): a test that runs past the slow period in the
 # unmutated baseline, on this machine under this profile, is too slow for the limit. Without the
 # baseline's log the margin is unknown, so a run that tested any mutant fails.

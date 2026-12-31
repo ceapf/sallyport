@@ -15,8 +15,9 @@ lock and gate; what differs is `--in-diff`. For each file of the lists:
   a function, which cargo-mutants takes for a change of that function;
 - only its tests changed: the whole file runs, since a test that lost its hold shows only there;
 - the file was in no list at the merge base: the whole file runs;
-- every mutant of the change turned out not to build: the whole file runs after it, since the gate
-  takes no run in which nothing was tested.
+- every mutant of the change turned out not to build, each by an error of its own: the whole file
+  runs after it, since the gate takes no run in which nothing was tested. If the build of one
+  crashed or left no log, the file is red as it stands: that mutant was never tested.
 
 A file's tests are the test modules that it declares under `#[cfg(test)]`, and theirs, and
 `<name>_tests.rs` beside `<name>.rs`, whoever declares it, and the module inside it. Those that it
@@ -452,13 +453,17 @@ def name_the_rest(now: Lists, before: Lists, others: frozenset[str]) -> None:
 
 
 def nothing_tested(out: Path) -> bool:
-    """Whether the run in `out` is whole and none of its mutants could be built."""
-    names = ("caught", "missed", "timeout", "unviable")
+    """Whether the run in `out` is whole and none of its mutants could be built.
+
+    Not so if the gate names one whose build crashed or left no log, or if it has no list of those:
+    then nobody knows whether that mutant can be built.
+    """
+    names = ("caught", "missed", "timeout", "untested", "unviable")
     lists = [out / "mutants.out" / f"{name}.txt" for name in names]
     if not all(path.is_file() for path in lists):
         return False
-    *tested, unviable = (path.read_text(encoding="utf-8").strip() for path in lists)
-    return not any(tested) and bool(unviable)
+    *others, unviable = (path.read_text(encoding="utf-8").strip() for path in lists)
+    return not any(others) and bool(unviable)
 
 
 def run(step: Step, diff: Path) -> tuple[bool, Path]:

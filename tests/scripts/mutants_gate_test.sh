@@ -324,6 +324,26 @@ if [ "$(gate_rc 0)" -ne 1 ]; then
   echo "FAIL: an unviable mutant passed whose log is under another name" >&2
   fail=1
 fi
+# untested.txt holds the same names, for scripts/mutants_diff.py: the crashed ones and those without
+# a log, and none when every unviable mutant has an error of its own.
+# untested_is <label> <want>: what the gate wrote for $tmp/out, whatever an earlier run left there.
+untested_is() {
+  echo stale >"$tmp/out/untested.txt"
+  gate_rc 0 >/dev/null
+  if [ "$(cat "$tmp/out/untested.txt")" != "$2" ]; then
+    echo "FAIL: untested.txt, $1: '$(cat "$tmp/out/untested.txt")', want '$2'" >&2
+    fail=1
+  fi
+}
+fresh_out
+untested_is "no unviable mutant" ""
+unviable_out "$own_error"
+untested_is "an error of the mutant's own" ""
+unviable_out "$ice"
+u2='src/u.rs:2:2: replace v -> bool with true'
+u3='src/u.rs:3:3: replace w -> bool with true'
+printf '%s\n' "$u2" "$u3" >>"$tmp/out/unviable.txt"
+untested_is "one crashed and two without a log" "$u1"$'\n'"$u2"$'\n'"$u3"
 fresh_out
 : >"$tmp/out/caught.txt"
 printf '%s\n' "$t1" >"$tmp/out/timeout.txt"

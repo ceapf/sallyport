@@ -3364,8 +3364,8 @@ the run's own package and files, reaches exactly the files of the list (#193).
 Before a merge, `make mutants-diff` (`scripts/mutants_diff.py`) runs only the mutants of the lines
 that the branch changes, through the same targets, so by the same lists, limits and gate. A listed
 file runs whole if only its tests changed, if code of it changed but no line that has a mutant, if
-it is new in its list, or if no mutant of its change could be built. If its code and its tests both
-changed, only the change's mutants run, and the plan names the tests. What else changed in the
+it is new in its list, or if no mutant of its change could be built, each by an error of its own (one
+whose build crashed or left no log is red there too). If its code and its tests both changed, only the change's mutants run, and the plan names the tests. What else changed in the
 repository is named and does not run: a file under `profiles/` that a listed file compiles in is one
 of these, and so are what tests read and what every run is built by. A mutant in an unchanged line
 that a changed function no longer catches shows only in the nightly, which runs every list whole.
