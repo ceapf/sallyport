@@ -60,9 +60,9 @@ suite's work.
 
 ## How it has been checked
 
-- The red-team suite document lists every attack row with its test and its control, and marks
-  the rows, tests and controls that are not built yet. The M1 rows' tests run in CI, except one
-  that needs WSL.
+- The red-team suite document lists every attack row; the row's own file, under
+  `tests/redteam/rows/`, has its test and its control, and marks what is not built yet. The M1
+  rows' tests run in CI, except one that needs WSL.
 - A mutation gate runs every night.
 - A security review of the trusted core ran during M1. It found three high-severity
   weaknesses; all three were fixed and checked again. The findings still open, none of them

@@ -5,12 +5,18 @@ Run with `python3 -I scripts/suite_names.py <repository root>`; `make test-scrip
 tests/scripts/suite_names_test.sh. Every failure is one line on stderr, and the exit code is 1.
 `--tests <root>` prints each `<file> <test>` found instead.
 
-- Every `rt_` test under crates/ is named in tests/redteam/REDTEAM_SUITE.md, or stands in
+The suite is tests/redteam/REDTEAM_SUITE.md, which holds an index of the rows, and one file for each
+row, tests/redteam/rows/<ID>.md.
+
+- A row's file has one form (`read_row`): its ID, its short lines, then its sections, whose lines
+  one space joins. Its line of the index is the one the file gives, compared whole. There is no
+  file without a line, no line without a file, and nothing else in that folder.
+- Every `rt_` test under crates/ is named in the suite, or stands in
   tests/redteam/tests-not-in-the-suite, never both. Only a full name, or one a brace form
   (`rt_a_{b,c}_d`) writes out, names a test. A shortened name (`rt_a_…`, `rt_a_*`, or one that ends
   in `_`) names none, but some test's name must start so.
 - Every test name the suite or that list writes exists.
-- A row's Test column names the file of every test that carries the row's ID, and every
+- A row's Test section names the file of every test that carries the row's ID, and every
   `crates/…` path in it exists. It may name other files too.
 - THREAT_MODEL.md cites every row, alone, in a list (`RT-FS-07, 08`) or in a range
   (`RT-FS-01..03`), or the row stands in tests/redteam/rows-not-in-the-threat-model, never both.
@@ -24,9 +30,11 @@ import itertools
 import re
 import sys
 from collections.abc import Iterator
+from dataclasses import dataclass
 from pathlib import Path
 
 SUITE = "tests/redteam/REDTEAM_SUITE.md"
+ROWS = "tests/redteam/rows"
 MODEL = "THREAT_MODEL.md"
 WAITING = "tests/redteam/tests-not-in-the-suite"
 UNCITED = "tests/redteam/rows-not-in-the-threat-model"
@@ -49,7 +57,15 @@ PATTERN = "`rt_<category>_<nn>_…`"
 GENERAL = frozenset({"rt_", "rt_tests"})
 
 TEST_ID = re.compile(r"rt_([a-z]+)_(\d\d)([a-z]?)_")
-ROW = re.compile(r"\| (RT-[A-Z]+-\d\d[a-z]?) \|")
+INDEX = "| ID | Name | CI/GPU | M |"
+INDEX_ROW = re.compile(r"\| \[(RT-[A-Z]+-\d\d[a-z]?)\]\(")
+# The short lines of a row's file, and the heading of its first section where a category's says more.
+SHORT = ("Name: ", "Runs on: ", "Milestone: ")
+ATTACK = {"FS": "Attack (inside Z3)", "AG": "Attack (malicious mock model emits…)"}
+# What a reader's Markdown takes for more than a line of the paragraph.
+STRUCTURE = re.compile(
+    r"#|\||>|[-*+]\s|\d+[.)]|```|~~~|[-=*_+\s]+$|<!--|\[[^\]]*\]:|:?-+:?\s*\|"
+)
 # A table's row that starts with a row's ID, however it is written.
 ANY_ROW = re.compile(r"[\s>]*\|?[\s*`_~\[]*(RT-[A-Z]+-\d\d[a-z]?)(?![A-Za-z0-9])[^|]*\|")
 PATH = re.compile(r"crates/[\w./-]+")
@@ -134,14 +150,108 @@ def expand(name: str) -> list[str]:
     return ["".join(choice) for choice in itertools.product(*choices)]
 
 
+@dataclass(frozen=True)
+class Row:
+    """What a row's file gives to the other rules."""
+
+    index: str  # its line of the index
+    test: str  # its Test section, on one line
+
+
+def read_row(row_id: str, lines: list[str], report: Report) -> Row | None:
+    """The row in the file `<ID>.md`, or None after a failure. The form, one empty line between the
+    parts and none elsewhere:
+
+    `# <ID>`; the lines `Name: …`, `Runs on: …` and `Milestone: …`; then the sections `## Attack`
+    (`ATTACK` has the two that say more), `## PASS condition` and `## Test`, each its heading, an
+    empty line and its text. A line of the text has no space at either end and does not start like
+    Markdown structure. A short line has no bar but `\\|`, and only `\\n` ends a line.
+    """
+
+    def at(number: int) -> str:
+        return lines[number - 1] if number <= len(lines) else ""
+
+    def refuse(number: int, wrong: str) -> None:
+        report.add(f"{ROWS}/{row_id}.md line {number}: {wrong}")
+
+    def fixed(number: int, want: str) -> bool:
+        if at(number) == want:
+            return True
+        refuse(number, f"want `{want}`" if want else "want an empty line")
+        return False
+
+    for number, line in enumerate(lines, 1):
+        if len(line.splitlines()) > 1:
+            refuse(number, "a line end that is not `\\n`")
+            return None
+    if not (fixed(1, f"# {row_id}") and fixed(2, "")):
+        return None
+    short: list[str] = []
+    for number, label in enumerate(SHORT, 3):
+        value = at(number).removeprefix(label)
+        if not at(number).startswith(label) or not value or value != value.strip():
+            refuse(number, f"want `{label}` and a text with no space at its ends")
+            return None
+        if re.search(r"(?<!\\)\|", value):
+            refuse(number, "a bar that would cut its cell of the index")
+            return None
+        short.append(value)
+    if not fixed(6, ""):
+        return None
+
+    number = 7
+    text = ""
+    for heading in (ATTACK.get(row_id.split("-")[1], "Attack"), "PASS condition", "Test"):
+        if not (fixed(number, f"## {heading}") and fixed(number + 1, "")):
+            return None
+        first = number = number + 2
+        while line := at(number):
+            if line != line.strip():
+                refuse(number, "a space at an end of the line")
+                return None
+            if STRUCTURE.match(line):
+                refuse(number, "starts like Markdown structure")
+                return None
+            number += 1
+        if number == first:
+            refuse(number, "the section above holds nothing")
+            return None
+        text = " ".join(lines[first - 1 : number - 1])
+        number += 1
+    # `lines` ends in one empty text when the file's last line has its line end.
+    if number - 1 > len(lines):
+        refuse(len(lines), "the last line has no line end")
+        return None
+    if number - 1 < len(lines):
+        refuse(number - 1, "the file goes on below its Test section")
+        return None
+    return Row(f"| [{row_id}](rows/{row_id}.md) | {' | '.join(short)} |", text)
+
+
+def read_files(root: Path, report: Report) -> dict[str, list[str]]:
+    """The lines of each row's file, by the row's ID. Anything else in the folder is a failure."""
+    files: dict[str, list[str]] = {}
+    for path in sorted((root / ROWS).iterdir()):
+        row_id = path.name.removesuffix(".md")
+        named = path.name.endswith(".md") and PLAIN_ID.fullmatch(row_id)
+        if not named or path.is_symlink() or not path.is_file():
+            report.add(f"{ROWS}/{path.name} is not a plain file named by a row's ID")
+            continue
+        # Only `\n` ends a line here; `read_row` refuses every other line end.
+        with path.open(encoding="utf-8", newline="") as file:
+            files[row_id] = file.read().split("\n")
+    return files
+
+
 def names_in_suite(
-    root: Path, suite: list[str], tests: dict[str, list[str]], report: Report
+    root: Path, file: str, text: list[str], tests: dict[str, list[str]], report: Report
 ) -> set[str]:
-    """The tests the suite names in full. Every other form is checked here and names none."""
+    """The tests one file of the suite names in full. Every other form is checked here and names
+    none."""
     files = {path.name for path in (root / "crates").rglob("rt_*.rs")}
     named: set[str] = set()
-    for number, line in enumerate(suite, 1):
-        where = f"written in the suite (line {number})"
+    for number, line in enumerate(text, 1):
+        where = f"written in {file} (line {number})"
         line = line.replace(PATTERN, "")
         for match in WRITTEN.finditer(line):
             token = match[0]
@@ -161,8 +271,8 @@ def names_in_suite(
                 or any(re.fullmatch(r"rt_[a-z0-9_]*", stem) is None for stem in stems)
             ):
                 report.add(
-                    f"line {number} of the suite writes a test name in a form this check does"
-                    f" not know: {token}{follows}"
+                    f"{file} line {number} writes a test name in a form this check does not know:"
+                    f" {token}{follows}"
                 )
             elif cut:
                 if not any(test.startswith(stems[0]) for test in tests):
@@ -176,30 +286,42 @@ def names_in_suite(
     return named
 
 
-def find_rows(suite: list[str], report: Report) -> dict[str, str]:
-    """Each row of the category tables (header `| ID |`, last column Test), with its Test column."""
-    rows: dict[str, str] = {}
+def find_rows(
+    suite: list[str], files: dict[str, list[str]], report: Report
+) -> dict[str, str | None]:
+    """Each row of the index (the category tables, header `INDEX`), with its Test section, or None
+    where its file is not in the form."""
+    read = {row_id: read_row(row_id, lines, report) for row_id, lines in files.items()}
+    rows: dict[str, str | None] = {}
     counts: dict[str, int] = {}
     changed: dict[str, int] = {}  # the rows of a table that says what an earlier test became
     in_table = in_changes = False
-    bars = 0  # in the category table's header: a row has as many, or more in its code spans
     for number, line in enumerate(suite, 1):
         if not line.startswith("|"):
             in_table = in_changes = False
         if line.startswith("| Row | Old |"):
             in_changes = True
-        elif line.startswith("| ID |") and line.endswith("| Test |"):
+        elif line == INDEX:
             in_table = True
-            bars = line.count("|")
         elif in_table and not line.startswith("|---"):
-            row = ROW.match(line)
+            row = INDEX_ROW.match(line)
             if row is None:
-                report.add(f"line {number} of the suite: a category table's row has no plain ID")
-            elif line.count("|") < bars or not line.endswith("|"):
-                report.add(f"line {number} of the suite: {row[1]} has a column too few")
+                report.add(
+                    f"line {number} of the suite: a category table's row does not start with a"
+                    " plain ID that links to its file"
+                )
+            elif row[1] not in read:
+                report.add(
+                    f"line {number} of the suite: {row[1]} has no file {ROWS}/{row[1]}.md"
+                )
             else:
-                # From the right: a code span in an earlier column may hold a `|`.
-                rows[row[1]] = line.rstrip("|").rpartition("|")[2]
+                file = read[row[1]]
+                if file and line != file.index:
+                    report.add(
+                        f"line {number} of the suite: {row[1]} is not the line its file gives,"
+                        f" `{file.index}`"
+                    )
+                rows[row[1]] = file and file.test
                 counts[row[1]] = counts.get(row[1], 0) + 1
         elif row := ANY_ROW.match(line):
             if in_changes:
@@ -215,21 +337,29 @@ def find_rows(suite: list[str], report: Report) -> dict[str, str]:
     for row_id, count in counts.items():
         if count > 1:
             report.add(f"{row_id}: {count} rows of that ID")
+    for row_id in files:
+        if row_id not in rows:
+            report.add(f"{ROWS}/{row_id}.md: the suite's index has no line for it")
     return rows
 
 
 def check_files(
-    root: Path, rows: dict[str, str], tests: dict[str, list[str]], waiting: set[str], report: Report
+    root: Path,
+    rows: dict[str, str | None],
+    tests: dict[str, list[str]],
+    waiting: set[str],
+    report: Report,
 ) -> None:
-    """Each test's file is in its row's Test column, and each path there exists."""
-    columns = {row_id: set(PATH.findall(column)) for row_id, column in rows.items()}
-    for row_id, column in rows.items():
+    """Each test's file is in its row's Test section, and each path there exists."""
+    sections = {row_id: text for row_id, text in rows.items() if text is not None}
+    columns = {row_id: set(PATH.findall(column)) for row_id, column in sections.items()}
+    for row_id, column in sections.items():
         for odd in ODD_PATH.findall(column):
-            report.add(f"{row_id}: its Test column writes a path this check does not read: {odd}")
+            report.add(f"{row_id}: its Test section writes a path this check does not read: {odd}")
     for row_id, paths in columns.items():
         for path in sorted(paths):
             if not (root / path).exists():
-                report.add(f"{row_id}: its Test column names {path}, which does not exist")
+                report.add(f"{row_id}: its Test section names {path}, which does not exist")
     for test, files in sorted(tests.items()):
         carried = TEST_ID.match(test)
         if carried is None:
@@ -240,8 +370,10 @@ def check_files(
             if test not in waiting:
                 report.add(f"{test}: the suite has no row {row_id}")
             continue
+        if row_id not in columns:
+            continue  # its file is refused already
         for file in sorted(set(files) - columns[row_id]):
-            report.add(f"{row_id}: its Test column does not name {file}, which holds {test}")
+            report.add(f"{row_id}: its Test section does not name {file}, which holds {test}")
 
 
 def cited_in(line: str, below: str, number: int, report: Report) -> Iterator[str]:
@@ -272,7 +404,7 @@ def cited_in(line: str, below: str, number: int, report: Report) -> Iterator[str
                     yield f"RT-{match[1]}-{value:02}"
 
 
-def find_citations(root: Path, rows: dict[str, str], report: Report) -> set[str]:
+def find_citations(root: Path, rows: dict[str, str | None], report: Report) -> set[str]:
     """The rows THREAT_MODEL.md cites."""
     cited: set[str] = set()
     lines = (root / MODEL).read_text(encoding="utf-8").splitlines()
@@ -310,8 +442,11 @@ def check(root: Path) -> tuple[Report, str]:
     tests = find_tests(root, report)
     waiting = read_list(root, WAITING, TEST_LINE, report)
     uncited = read_list(root, UNCITED, UNCITED_LINE, report)
-    named = names_in_suite(root, suite, tests, report)
-    rows = find_rows(suite, report)
+    files = read_files(root, report)
+    named = names_in_suite(root, SUITE, suite, tests, report)
+    for row_id, lines in files.items():
+        named |= names_in_suite(root, f"{ROWS}/{row_id}.md", lines, tests, report)
+    rows = find_rows(suite, files, report)
     cited = find_citations(root, rows, report)
 
     for found, nothing in (

@@ -2510,7 +2510,8 @@ sallyport/
 │   └── src-tauri/                   # thin bridge: spawn sallyd sidecar, forward allowlisted RPC
 ├── tests/
 │   ├── redteam/                     # the rt_ tests themselves live in the crates (REDTEAM_SUITE.md, Harness)
-│   │   ├── REDTEAM_SUITE.md
+│   │   ├── REDTEAM_SUITE.md         # how the suite works, and the index of its rows
+│   │   ├── rows/                    # one file for each row, named by its ID
 │   │   ├── attacks/model_scripts/   # scripted-model turns for the RT-DRV and RT-AG tests
 │   │   ├── probe/probe.c            # syscall probe, built into the test image at test time
 │   │   └── tls/                     # verify.go, verify.py: clients that check the session CA

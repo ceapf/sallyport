@@ -34,18 +34,43 @@ refused() {
 tree="$tmp/tree"
 A=crates/a/tests/a.rs
 B=crates/b/src/b.rs
-# row <id> <pass text> [<Test column>]
+SUITE=tests/redteam/REDTEAM_SUITE.md
+ROWS=tests/redteam/rows
+# row <id> <pass text> [<Test section>]: what `suite` makes a row's file and its index line of.
 row() {
-  printf '| %s | Name | attack \\| `x|y` | %s | CI | M1 | %s |\n' "$1" "$2" "${3:-\`$A\`}"
+  printf '%s\t%s\t%s\n' "$1" "$2" "${3:-\`$A\`}"
 }
-# suite <row line>...
+# row_file <id> <pass text> <Test section> [<Attack heading>]: the row's file. Its PASS text is line
+# 13, its Test section line 17.
+row_file() {
+  printf '# %s\n\nName: Name\nRuns on: CI\nMilestone: M1\n\n## %s\n\nattack \\| `x|y`\n\n' \
+    "$1" "${4:-Attack}" >"$tree/$ROWS/$1.md"
+  printf '## PASS condition\n\n%s\n\n## Test\n\n%s\n' "$2" "$3" >>"$tree/$ROWS/$1.md"
+}
+# index <id>: the index line of such a file.
+index() {
+  printf '| [%s](rows/%s.md) | Name | CI | M1 |\n' "$1" "$1"
+}
+# suite <row or line>...: the document, with an index of these rows from its line 7 on, and their
+# files. What `row` did not make stands in the index as it is and gets no file.
 suite() {
+  local item id wanted column
+  rm -rf "${tree:?}/$ROWS"
+  mkdir -p "$tree/$ROWS"
   {
     printf '# Red-team suite\n\nNamed `rt_<category>_<nn>_…`; every `rt_` test, and `m::rt_tests`.\n\n'
-    printf '| ID | Name | Attack | PASS condition | CI/GPU | M | Test |\n|---|---|---|---|---|---|---|\n'
-    printf '%s\n' "$@"
+    printf '| ID | Name | CI/GPU | M |\n|---|---|---|---|\n'
+    for item in "$@"; do
+      if [[ "$item" == *$'\t'* ]]; then
+        IFS=$'\t' read -r id wanted column <<<"$item"
+        row_file "$id" "$wanted" "$column"
+        index "$id"
+      else
+        printf '%s\n' "$item"
+      fi
+    done
     printf '\n| Row | Old | New | Lands |\n|---|---|---|---|\n| RT-AA-01 | an | old | row |\n'
-  } >"$tree/tests/redteam/REDTEAM_SUITE.md"
+  } >"$tree/$SUITE"
 }
 model() {
   printf '%s\n' "$@" >"$tree/THREAT_MODEL.md"
@@ -109,14 +134,14 @@ waiting '# none'
 expect 0 "a brace form names each test it writes" "$tree"
 good
 suite "$(row RT-AA-01 '`rt_aa_{01_one,02b_gone}`')" "$two"
-refused "a brace form with one name that has no test" "rt_aa_02b_gone: written in the suite (line 7), and no test has that name"
+refused "a brace form with one name that has no test" "rt_aa_02b_gone: written in $ROWS/RT-AA-01.md (line 13), and no test has that name"
 good
 suite "$(row RT-AA-01 '`rt_aa_01_one` `rt_aa_01_two`')" "$two"
-refused "a name with no test" "rt_aa_01_two: written in the suite (line 7), and no test has that name"
+refused "a name with no test" "rt_aa_01_two: written in $ROWS/RT-AA-01.md (line 13), and no test has that name"
 for cut in 'rt_aa_03_…' 'rt_aa_03_*' 'rt_aa_03_'; do
   good
   suite "$(row RT-AA-01 "\`rt_aa_01_one\` \`$cut\`")" "$two"
-  refused "the cut name $cut matches nothing" "$cut: written in the suite (line 7), and no test's name starts so"
+  refused "the cut name $cut matches nothing" "$cut: written in $ROWS/RT-AA-01.md (line 13), and no test's name starts so"
 done
 for odd in 'rt_aa_01_…_one' 'rt_aa_{01_one' 'rt_aa_01_<x>' 'rt_aa_{01_one}' 'rt_aa_01_one…x' \
   'rt_aa_01_one*…' 'rt_aa_01_one**' 'rt_aa_01_one...' 'rt_aa_{01,02b}_…' 'rt_aa_01_one-gone' \
@@ -125,7 +150,7 @@ for odd in 'rt_aa_01_…_one' 'rt_aa_{01_one' 'rt_aa_01_<x>' 'rt_aa_{01_one}' 'r
   good
   suite "$(row RT-AA-01 "\`rt_aa_01_one\` \`$odd\`")" "$two"
   expect 1 "the form $odd" "$tree"
-  if ! grep -Fq 'suite-names: line 7 of the suite writes a test name in a form this check does not know: rt' <<<"$last"; then
+  if ! grep -Fq "suite-names: $ROWS/RT-AA-01.md line 13 writes a test name in a form this check does not know: rt" <<<"$last"; then
     echo "FAIL: the form $odd: ($last)" >&2
     fail=1
   fi
@@ -134,27 +159,41 @@ for bare in 'rt_aa_01_two' '_rt_aa_01_two_' 'rt_ tests'; do
   good
   suite "$(row RT-AA-01 "\`rt_aa_01_one\` $bare")" "$two"
   expect 1 "$bare outside a code span" "$tree"
-  if ! grep -Fq 'suite-names: line 7 of the suite writes a test name in a form' <<<"$last"; then
+  if ! grep -Fq "suite-names: $ROWS/RT-AA-01.md line 13 writes a test name in a form" <<<"$last"; then
     echo "FAIL: $bare outside a code span: ($last)" >&2
     fail=1
   fi
 done
+# The document's own text is read as the rows' files are, and so is every section of a file.
+good
+printf '\nThe helper is `rt_aa_02b_two`.\n' >>"$tree/$SUITE"
+waiting '# none'
+expect 0 "a test named in the document's own text" "$tree"
+printf '\n`rt_aa_01_two`\n' >>"$tree/$SUITE"
+refused "a name with no test in the document's own text" \
+  "rt_aa_01_two: written in $SUITE (line 16), and no test has that name"
+good
+suite "$(row RT-AA-01 x "\`$A\` \`rt_aa_01_one\`")" "$two"
+expect 0 "a test named in the Test section" "$tree"
 good
 suite "$(row RT-AA-01 '`rt_aa_01_one` `start_rt_path` `rt_a.rs`')" "$two"
-refused "a test file that does not exist" "rt_a.rs: written in the suite (line 7), and no file under crates/ has that name"
+refused "a test file that does not exist" "rt_a.rs: written in $ROWS/RT-AA-01.md (line 13), and no file under crates/ has that name"
 source_file crates/a/tests/rt_a.rs 'fn helper()'
 expect 0 "a test file that exists, and a name with rt_ inside a word" "$tree"
 
 # Rows and files.
 good
 suite "$one" "$(row RT-AA-02b x)"
-refused "a test's file missing from its row" "RT-AA-02b: its Test column does not name $B, which holds rt_aa_02b_two"
+refused "a test's file missing from its row" "RT-AA-02b: its Test section does not name $B, which holds rt_aa_02b_two"
+good
+suite "$one" "$(row RT-AA-02b "\`$B\`")"
+refused "a test's file in another section" "RT-AA-02b: its Test section does not name $B, which holds rt_aa_02b_two"
 good
 suite "$one" "$(row RT-AA-02b x "\`$A\`, \`crates/b/src/\`")"
-refused "a folder does not name a file" "RT-AA-02b: its Test column does not name $B, which holds rt_aa_02b_two"
+refused "a folder does not name a file" "RT-AA-02b: its Test section does not name $B, which holds rt_aa_02b_two"
 good
 suite "$one" "$(row RT-AA-02b x "\`$A\`, \`$B\`, \`crates/b/gone.rs\`")"
-refused "a path that does not exist" "RT-AA-02b: its Test column names crates/b/gone.rs, which does not exist"
+refused "a path that does not exist" "RT-AA-02b: its Test section names crates/b/gone.rs, which does not exist"
 good
 source_file "$A" 'fn rt_aa_01_one()' 'fn rt_aa_02b_two()' 'fn rt_aa_03_three()'
 waiting rt_aa_02b_two rt_aa_03_three
@@ -190,7 +229,7 @@ for above in '/// #[test]' '#[test]\nfn other() {}' '#[test]\nfn other() {} // w
   printf "\n$above\nfn rt_aa_09_helper() {}\nfn z() { rt_aa_09_helper(); }\n" >>"$tree/$A"
   expect 0 "a helper needs no name, under $above" "$tree"
   suite "$(row RT-AA-01 '`rt_aa_01_one` `rt_aa_09_helper`')" "$two"
-  refused "a helper is no test, under $above" "rt_aa_09_helper: written in the suite (line 7), and no test has that name"
+  refused "a helper is no test, under $above" "rt_aa_09_helper: written in $ROWS/RT-AA-01.md (line 13), and no test has that name"
 done
 good
 printf '\nfn rt_aa_09_helper<T>() {}\nfn z() { rt_aa_09_helper::<u8>(); }\n' >>"$tree/$A"
@@ -233,14 +272,158 @@ for odd in 'crates/b/src/{' 'crates/b/src/*' 'crates/b/src/<' 'crates/b/src/[' '
   'crates/b/src/…' 'crates/{' 'crates/*' 'crates/<'; do
   good
   suite "$one" "$(row RT-AA-02b x "\`$A\`, \`$B\`, \`${odd}gone.rs\`")"
-  refused "the path $odd" "RT-AA-02b: its Test column writes a path this check does not read: $odd"
+  refused "the path $odd" "RT-AA-02b: its Test section writes a path this check does not read: $odd"
+done
+
+# The index: each line is the one its file gives, compared whole.
+line="$(index RT-AA-02b)"
+for odd in '| [RT-AA-02b](rows/RT-AA-02b.md) | Name | CI |' "$line x" "${line% |}" "$line " \
+  "${line/| Name/| Nam}" "${line/| CI/| GPU}" "${line/M1/M2}" "${line/| Name/|  Name}" \
+  "${line/rows\/RT-AA-02b/rows\/RT-AA-01}" "${line/rows\//}" "${line/.md/.md#x}" "$line CI | M1 |"; do
+  good
+  suite "$one" "$odd"
+  row_file RT-AA-02b x "\`$A\`, \`$B\`"
+  refused "the index line $odd" \
+    "line 8 of the suite: RT-AA-02b is not the line its file gives, \`$line\`"
 done
 good
-suite "$one" "$two" "| RT-AA-03 | n | \`$A\` |"
-refused "a row with columns left out" "line 9 of the suite: RT-AA-03 has a column too few"
+suite "$one" "$two" "$(index RT-AA-03)"
+refused "an index line with no file" "line 9 of the suite: RT-AA-03 has no file $ROWS/RT-AA-03.md"
 good
-suite "$one" "$two" "${one/RT-AA-01/RT-AA-03} x"
-refused "a row that does not end in a bar" "line 9 of the suite: RT-AA-03 has a column too few"
+row_file RT-AA-03 x 'none yet'
+refused "a file with no index line" "$ROWS/RT-AA-03.md: the suite's index has no line for it"
+for odd in '| RT-AA-03 | n | CI | M1 |' '| RT-AA-03 | n | a | p | CI | M1 | none yet |' \
+  '| [**RT-AA-03**](rows/RT-AA-03.md) | n | CI | M1 |' '| [RT-AA-3](rows/RT-AA-3.md) | n | CI | M1 |' \
+  '|[RT-AA-03](rows/RT-AA-03.md) | n | CI | M1 |'; do
+  good
+  suite "$one" "$two" "$odd"
+  refused "the index row $odd" \
+    "line 9 of the suite: a category table's row does not start with a plain ID that links to its file"
+done
+good
+suite "$one" "$two" '' '| ID | Name | Attack | PASS condition | CI/GPU | M | Test |' \
+  '|---|---|---|---|---|---|---|' '| RT-AA-03 | n | a | p | CI | M1 | none yet |'
+refused "a table in the old form" \
+  "line 12 of the suite: RT-AA-03 stands in a table this check does not read"
+
+# The folder holds the rows' files and nothing else.
+for odd in README.md RT-AA-3.md RT-AA-03.txt RT-AA-03 RT-aa-03.md .RT-AA-03.md RT-AA-03.md~; do
+  good
+  printf 'x\n' >"$tree/$ROWS/$odd"
+  refused "the file $odd" "$ROWS/$odd is not a plain file named by a row's ID"
+done
+good
+mkdir "$tree/$ROWS/RT-AA-03.md"
+refused "a folder among the rows" "$ROWS/RT-AA-03.md is not a plain file named by a row's ID"
+good
+ln -s RT-AA-01.md "$tree/$ROWS/RT-AA-03.md"
+refused "a link among the rows" "$ROWS/RT-AA-03.md is not a plain file named by a row's ID"
+good
+rm -r "${tree:?}/$ROWS"
+expect 2 "no folder of rows" "$tree"
+
+# A file's form. odd_file <label> <line> <what is wrong> <file line>...: RT-AA-02b's file is these
+# lines, and that one line of it is named.
+odd_file() {
+  local label="$1" number="$2" wrong="$3"
+  shift 3
+  good
+  printf '%s\n' "$@" >"$tree/$ROWS/RT-AA-02b.md"
+  refused "$label" "$ROWS/RT-AA-02b.md line $number: $wrong"
+}
+short=('Name: Name' 'Runs on: CI' 'Milestone: M1')
+head=('# RT-AA-02b' '' "${short[@]}" '')
+attack=('## Attack' '' 'a' '')
+pass=('## PASS condition' '' 'p' '')
+column=('## Test' '' "\`$A\`, \`$B\`")
+good
+printf '%s\n' "${head[@]}" "${attack[@]}" "${pass[@]}" "${column[@]}" >"$tree/$ROWS/RT-AA-02b.md"
+expect 0 "a file in the form" "$tree"
+good
+printf '%s\n' "${head[@]}" '## Attack' '' 'a;' 'b.' '(c) `|`' '' "${pass[@]}" '## Test' '' "\`$A\`," "\`$B\`" \
+  >"$tree/$ROWS/RT-AA-02b.md"
+expect 0 "sections of several lines" "$tree"
+odd_file "another row's heading" 1 'want `# RT-AA-02b`' \
+  '# RT-AA-01' "${head[@]:1}" "${attack[@]}" "${pass[@]}" "${column[@]}"
+odd_file "no empty line below the heading" 2 'want an empty line' \
+  '# RT-AA-02b' "${short[@]}" '' "${attack[@]}" "${pass[@]}" "${column[@]}"
+odd_file "no name" 3 'want `Name: ` and a text with no space at its ends' \
+  '# RT-AA-02b' '' "${short[@]:1}" '' "${attack[@]}" "${pass[@]}" "${column[@]}"
+odd_file "an empty name" 3 'want `Name: ` and a text with no space at its ends' \
+  '# RT-AA-02b' '' 'Name: ' "${short[@]:1}" '' "${attack[@]}" "${pass[@]}" "${column[@]}"
+odd_file "a name with a space at its end" 3 'want `Name: ` and a text with no space at its ends' \
+  '# RT-AA-02b' '' 'Name: Name ' "${short[@]:1}" '' "${attack[@]}" "${pass[@]}" "${column[@]}"
+odd_file "the short lines out of order" 4 'want `Runs on: ` and a text with no space at its ends' \
+  '# RT-AA-02b' '' 'Name: Name' 'Milestone: M1' 'Runs on: CI' '' "${attack[@]}" "${pass[@]}" "${column[@]}"
+odd_file "a short line too many" 6 'want an empty line' \
+  "${head[@]:0:5}" 'Owner: x' '' "${attack[@]}" "${pass[@]}" "${column[@]}"
+odd_file "no Attack section" 7 'want `## Attack`' "${head[@]}" "${pass[@]}" "${column[@]}"
+odd_file "no PASS section" 11 'want `## PASS condition`' "${head[@]}" "${attack[@]}" "${column[@]}"
+odd_file "no Test section" 15 'want `## Test`' \
+  "${head[@]}" "${attack[@]}" '## PASS condition' '' 'p'
+odd_file "a section written twice" 11 'want `## PASS condition`' \
+  "${head[@]}" "${attack[@]}" "${attack[@]}" "${pass[@]}" "${column[@]}"
+odd_file "sections out of order" 7 'want `## Attack`' \
+  "${head[@]}" "${pass[@]}" "${attack[@]}" "${column[@]}"
+odd_file "an empty section" 9 'the section above holds nothing' \
+  "${head[@]}" '## Attack' '' '' "${pass[@]}" "${column[@]}"
+odd_file "an empty last section" 17 'the section above holds nothing' \
+  "${head[@]}" "${attack[@]}" "${pass[@]}" '## Test' ''
+odd_file "no empty line below a section's heading" 8 'want an empty line' \
+  "${head[@]}" '## Attack' 'a' '' "${pass[@]}" "${column[@]}"
+odd_file "an empty line inside a section" 11 'want `## PASS condition`' \
+  "${head[@]}" "${attack[@]}" 'b' '' "${pass[@]}" "${column[@]}"
+odd_file "text below the last section" 18 'the file goes on below its Test section' \
+  "${head[@]}" "${attack[@]}" "${pass[@]}" "${column[@]}" '' 'x'
+odd_file "an empty line at the end" 18 'the file goes on below its Test section' \
+  "${head[@]}" "${attack[@]}" "${pass[@]}" "${column[@]}" ''
+odd_file "another category's Attack heading" 7 'want `## Attack`' \
+  "${head[@]}" '## Attack (inside Z3)' '' 'a' '' "${pass[@]}" "${column[@]}"
+good
+printf '%s\n' "${head[@]}" "${attack[@]}" "${pass[@]}" '## Test' '' >"$tree/$ROWS/RT-AA-02b.md"
+printf '%s' "\`$A\`, \`$B\`" >>"$tree/$ROWS/RT-AA-02b.md"
+refused "no line end at the end" "$ROWS/RT-AA-02b.md line 17: the last line has no line end"
+for odd in ' a' 'a ' '  ' $'a\r' $'a\t' $'a\xc2\xa0'; do
+  odd_file "a space at an end of '$odd'" 10 'a space at an end of the line' \
+    "${head[@]}" '## Attack' '' 'a' "$odd" '' "${pass[@]}" "${column[@]}"
+done
+# A line end that is not `\n` starts a line for a reader, and none for a check of a line's ends.
+for odd in $'a\rb' $'a\r- b' $'a\r\r## Test\r\rb' $'a\x0cb' $'a\xe2\x80\xa8b'; do
+  odd_file "a line end inside '$odd'" 10 'a line end that is not `\n`' \
+    "${head[@]}" '## Attack' '' 'a' "$odd" '' "${pass[@]}" "${column[@]}"
+done
+odd_file "a line end inside the name" 3 'a line end that is not `\n`' \
+  '# RT-AA-02b' '' $'Name: Na\rme' "${short[@]:1}" '' "${attack[@]}" "${pass[@]}" "${column[@]}"
+for bar in 'a | b' '`a|b`' '|'; do
+  odd_file "the name '$bar'" 3 'a bar that would cut its cell of the index' \
+    '# RT-AA-02b' '' "Name: $bar" "${short[@]:1}" '' "${attack[@]}" "${pass[@]}" "${column[@]}"
+done
+good
+suite "$one" '| [RT-AA-02b](rows/RT-AA-02b.md) | a \| b | CI | M1 |'
+printf '%s\n' '# RT-AA-02b' '' 'Name: a \| b' "${short[@]:1}" '' "${attack[@]}" "${pass[@]}" "${column[@]}" \
+  >"$tree/$ROWS/RT-AA-02b.md"
+expect 0 "a name with a written-out bar" "$tree"
+for odd in '# a' '#75)' '| a |' '> a' '>a' '- a' '* a' '+ a' '1. a' '12) a' '```' '~~~ sh' '---' '===' '***' '-' \
+  $'-\ta' '_ _ _' '* * *' '<!-- a' '[x]: y' ':--|--:' '--|--' ':-: | :-:'; do
+  odd_file "a line that starts '$odd'" 10 'starts like Markdown structure' \
+    "${head[@]}" '## Attack' '' 'a' "$odd" '' "${pass[@]}" "${column[@]}"
+done
+for plain in '`#` a' '-a' '*a* b' '1 a' '`1.` a' '(1) a' '-- a' '< 32 MiB' '<a>' '[x] y' ': a'; do
+  good
+  printf '%s\n' "${head[@]}" '## Attack' '' "$plain" '' "${pass[@]}" "${column[@]}" >"$tree/$ROWS/RT-AA-02b.md"
+  expect 0 "a line that starts '$plain'" "$tree"
+done
+# The two categories whose Attack heading says more, and no other category has their words.
+for form in 'FS|Attack (inside Z3)' 'AG|Attack (malicious mock model emits…)'; do
+  id="RT-${form%%|*}-01"
+  good
+  suite "$one" "$two" "$(index "$id")"
+  uncited 'RT-AA-02b #12 its text comes with the feature' "$id #12 its text comes with the feature"
+  row_file "$id" x 'none yet' "${form#*|}"
+  expect 0 "$id with its category's heading" "$tree"
+  row_file "$id" x 'none yet' Attack
+  refused "$id with the plain heading" "$ROWS/$id.md line 7: want \`## ${form#*|}\`"
+done
 for odd in ' | RT-AA-07 | n | none yet |' '|RT-AA-07|n|none yet|' '|  RT-AA-07 | n |' \
   '| **RT-AA-07** | n |' 'RT-AA-07 | n | none yet' '> | RT-AA-07 | n |' '| RT-AA-07 | n |' \
   '| [RT-AA-07](#x) | n |' '| RT-AA-07 (new) | n |' '| ~~RT-AA-07~~ | n |' '| RT-AA-07[^1] | n |' \
@@ -263,7 +446,8 @@ suite "$one" "$two" "$one"
 refused "a row written twice" "RT-AA-01: 2 rows of that ID"
 good
 suite "$one" "$two" '| **RT-AA-03** | n | a | p | CI | M1 | none yet |'
-refused "a row whose ID is not in the plain form" "line 9 of the suite: a category table's row has no plain ID"
+refused "a row whose ID is not in the plain form" \
+  "line 9 of the suite: a category table's row does not start with a plain ID that links to its file"
 good
 suite "$one" "$two" '' '| ID | Name | Test | M |' '|---|---|---|---|' '| RT-AA-03 | n | none yet | M1 |'
 refused "a row in a table of another shape" "line 12 of the suite: RT-AA-03 stands in a table this check does not read"

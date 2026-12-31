@@ -40,13 +40,29 @@ is() {
   fi
 }
 
-# suite <row line>...: a suite file with one category table of these rows, and an old-to-new table
-# whose row names the relay (it must select nothing).
+# suite <row>...: a suite file with one category table, the rows' files beside it, and an old-to-new
+# table whose row names the relay (it must select nothing). A row `| ID | Name | Attack | PASS
+# condition | CI/GPU | M | Test |` becomes a file and its index line; any other line stands in the
+# table as it is, with no file.
 suite() {
+  local line id name attack wanted runs milestone column
+  rm -rf "$tmp/rows"
+  mkdir "$tmp/rows"
   {
     printf '# Red-team suite\n\nThe shim, relay and /opt/sallyport/ in prose select nothing.\n\n'
-    printf '| ID | Name | Attack | PASS condition | CI/GPU | M | Test |\n|---|---|---|---|---|---|---|\n'
-    printf '%s\n' "$@"
+    printf '| ID | Name | CI/GPU | M |\n|---|---|---|---|\n'
+    for line in "$@"; do
+      if [[ "$line" == '| RT-'* ]]; then
+        IFS='|' read -r _ id name attack wanted runs milestone column _ <<<"${line// | /|}"
+        id="${id# }" column="${column% }"
+        printf '# %s\n\nName: %s\nRuns on: %s\nMilestone: %s\n\n## Attack\n\n%s\n\n' \
+          "$id" "$name" "$runs" "$milestone" "$attack" >"$tmp/rows/$id.md"
+        printf '## PASS condition\n\n%s\n\n## Test\n\n%s\n' "$wanted" "$column" >>"$tmp/rows/$id.md"
+        printf '| [%s](rows/%s.md) | %s | %s | %s |\n' "$id" "$id" "$name" "$runs" "$milestone"
+      else
+        printf '%s\n' "$line"
+      fi
+    done
     printf '\n| Row | Old | New | Lands |\n|---|---|---|---|\n| RT-SEC-99 | the shim | the relay | 9 |\n'
   } >"$tmp/suite.md"
 }
@@ -91,10 +107,32 @@ good
 suite "$plain" "$relay" '| RT-CC-03b | x | the shim | b | CI | M1 | t |'
 check 1 "a lettered row not listed"
 names "a lettered row not listed" "RT-CC-03b names the relay"
+# The index line holds the name alone: the other sections are read in the row's file.
+for only in '| RT-CC-03 | x | the shim | b | CI | M1 | t |' '| RT-CC-03 | x | a | relays | CI | M1 | t |' \
+  '| RT-CC-03 | x | a | b | CI | M1 | `crates/sally-shim/tests/x.rs` |'; do
+  good
+  suite "$plain" "$relay" "$only"
+  check 1 "$only not listed"
+  names "$only not listed" "RT-CC-03 names the relay and is not in the list"
+done
 good
-suite "$plain" "$relay" '| **RT-CC-03** | x | the shim | b | CI | M1 | t |'
-check 1 "a row whose ID is not in the plain form"
-names "a row whose ID is not in the plain form" "a category table's row has no plain ID: | **RT-CC-03**"
+rm "$tmp/rows/RT-AA-01.md"
+check 1 "an index line with no file"
+names "an index line with no file" "$tmp/rows/RT-AA-01.md is missing or unreadable"
+good
+rm "$tmp/rows/RT-AA-01.md"
+mkdir "$tmp/rows/RT-AA-01.md"
+check 1 "an index line with a folder in its file's place"
+names "an index line with a folder in its file's place" "$tmp/rows/RT-AA-01.md is missing or unreadable"
+for odd in '| **RT-CC-03** | x | CI | M1 |' '|  RT-CC-03 | x | the relay | b | CI | M1 | t |' \
+  '| [RT-CC-03](rows/RT-AA-01.md) | x | CI | M1 |' '| [RT-CC-03](RT-CC-03.md) | x | CI | M1 |' \
+  '| [RT-CC-3b7](rows/RT-CC-3b7.md) | x | CI | M1 |' '|[RT-CC-03](rows/RT-CC-03.md) | x | CI | M1 |' \
+  '| [](rows/.md) | x | CI | M1 |'; do
+  good
+  suite "$plain" "$relay" "$odd"
+  check 1 "the row $odd"
+  names "the row $odd" "a category table's row has no plain ID that links to its file: ${odd:0:12}"
+done
 
 good
 list 'RT-BB-02 the_built_image_b' 'RT-AA-01 the_built_image_a'

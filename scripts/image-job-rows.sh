@@ -2,9 +2,10 @@
 # scripts/image-job-rows.sh — which red-team rows the image job (.github/workflows/images.yml)
 # runs on the built images, and proof that it ran them.
 #
-#   rows <suite>                    the rows of the suite's category tables that name the relay:
-#                                   the word shim, a word starting relay, /opt/sallyport/ or
-#                                   podman-init, in any case. There is no way to leave a row out.
+#   rows <suite>                    the rows of the suite's index whose file, rows/<ID>.md beside
+#                                   the suite, names the relay: the word shim, a word starting
+#                                   relay, /opt/sallyport/ or podman-init, in any case. There is
+#                                   no way to leave a row out.
 #   check <suite> <list> <tests>    those rows are exactly the list's rows, and the list's tests
 #                                   are exactly the tests under <tests> marked for the image job
 #                                   (`#[ignore = "image job only …"]`), each defined once
@@ -38,26 +39,39 @@ readable() {
   fi
 }
 
-# rows <suite>: a category table is one whose header starts `| ID | Name |`; the table ends at the
-# first line that is not a row. A row with an ID in any other form fails: it would be left out.
-rows() {
+# indexed <suite>: the ID of each row of the category tables, whose header starts `| ID | Name |`;
+# the table ends at the first line that is not a row. A row that starts in any other form than
+# `| [<ID>](rows/<ID>.md) |` fails: it would be left out.
+indexed() {
   awk '
     /^\| *ID *\| *Name *\|/ { table = 1; next }
     !/^\|/ { table = 0 }
-    table && !/^\| *RT-[A-Z]+-[0-9]+[a-z]? *\|/ && !/^[-|: ]+$/ {
-      print "image-job-rows: a category table'\''s row has no plain ID: " substr($0, 1, 60) >"/dev/stderr"
-      odd = 1
-    }
-    table && /^\| *RT-[A-Z]+-[0-9]+[a-z]? *\|/ {
-      text = tolower($0)
-      if (text ~ /(^|[^a-z0-9_])(shim([^a-z0-9_]|$)|relay)/ ||
-          index(text, "/opt/sallyport/") || index(text, "podman-init")) {
-        split($0, cell, "|")
-        gsub(/ /, "", cell[2])
-        print cell[2]
+    table && !/^[-|: ]+$/ {
+      id = ""
+      if (match($0, /^\| \[RT-[A-Z]+-[0-9]+[a-z]?\]/)) id = substr($0, 4, RLENGTH - 4)
+      start = "| [" id "](rows/" id ".md) |"
+      if (id != "" && substr($0, 1, length(start)) == start) {
+        print id
+      } else {
+        print "image-job-rows: a category table'\''s row has no plain ID that links to its file: " \
+          substr($0, 1, 60) >"/dev/stderr"
+        odd = 1
       }
     }
     END { exit odd }' "$1"
+}
+
+# rows <suite>: the whole text of a row is in its file, rows/<ID>.md beside the suite.
+rows() {
+  local ids id file relay='(^|[^a-z0-9_])(shim([^a-z0-9_]|$)|relay)|/opt/sallyport/|podman-init'
+  ids="$(indexed "$1")" || exit 1
+  for id in $ids; do
+    file="$(dirname "$1")/rows/$id.md"
+    readable "$file"
+    if grep -qiE -- "$relay" "$file"; then
+      echo "$id"
+    fi
+  done
 }
 
 ids=() names=()
