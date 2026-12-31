@@ -11,6 +11,7 @@
 use std::io::{Read, Write};
 use std::path::Path;
 
+use rustix::termios::{OptionalActions, QueueSelector, Termios, tcflush, tcsetattr};
 use sally_core::secrets::{MAX_VALUE_BYTES, SecretStore, SecretsError, SetOutcome, is_secret_name};
 use zeroize::Zeroizing;
 
@@ -160,11 +161,21 @@ fn finish(mut buf: Zeroizing<Vec<u8>>) -> Result<Zeroizing<String>, ValueError> 
     }
 }
 
+/// Discards the unread input of `tty` and gives it `settings`, which it gets even if the input could
+/// not be discarded. The call that sets them empties the line buffer alone, which holds 4095 bytes:
+/// what waits behind a full one would come after it, as if typed then. So all is discarded first.
+fn discard_and_set(tty: &std::fs::File, settings: &Termios) -> rustix::io::Result<()> {
+    let discarded = tcflush(tty, QueueSelector::IFlush);
+    tcsetattr(tty, OptionalActions::Flush, settings).and(discarded)
+}
+
 /// One line from the terminal `tty` with echo off, after `prompt` on `err`. Line editing stays
 /// on. The terminal's interrupt character (Ctrl-C) ends the line as a cancel instead of a
 /// signal, so echo comes back after it too. On every return the saved settings are restored and
-/// unread input is discarded (the rest of a multi-line paste never reaches the shell). If the
-/// terminal cannot be set up, nothing is read.
+/// unread input is discarded, all that has arrived by then: so the rest of a multi-line paste does
+/// not reach the shell. TODO(#661): what the terminal program sends after that does, of a paste that
+/// comes in pieces or is longer than the kernel has room for (some 11 KiB). If the terminal cannot
+/// be set up, nothing is read.
 ///
 /// # Errors
 /// [`ValueError`].
@@ -173,11 +184,11 @@ pub fn read_terminal(
     prompt: &str,
     err: &mut dyn Write,
 ) -> Result<Zeroizing<String>, ValueError> {
-    use rustix::termios::{LocalModes, OptionalActions, SpecialCodeIndex, tcgetattr, tcsetattr};
+    use rustix::termios::{LocalModes, SpecialCodeIndex, tcgetattr};
     struct Restore<'a>(&'a std::fs::File, rustix::termios::Termios);
     impl Drop for Restore<'_> {
         fn drop(&mut self) {
-            let _ = tcsetattr(self.0, OptionalActions::Flush, &self.1);
+            let _ = discard_and_set(self.0, &self.1);
         }
     }
     let term = |e: rustix::io::Errno| ValueError::Terminal(e.to_string());
@@ -190,10 +201,11 @@ pub fn read_terminal(
         quiet.local_modes.remove(LocalModes::ISIG);
         quiet.special_codes[SpecialCodeIndex::VEOL] = c;
     }
-    // Flush: input typed before the prompt (already shown with echo on) is discarded, never
-    // taken as the value (as glibc's getpass).
-    tcsetattr(tty, OptionalActions::Flush, &quiet).map_err(term)?;
+    // Before the change: a discard that fails may leave the terminal changed.
     let _restore = Restore(tty, saved);
+    // Input that has arrived before the prompt (already shown with echo on) is discarded, not taken
+    // as the value (as glibc's getpass).
+    discard_and_set(tty, &quiet).map_err(term)?;
     let _ = write!(err, "{prompt}");
     let _ = err.flush();
     let mut reader = tty;

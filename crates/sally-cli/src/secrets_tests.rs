@@ -310,7 +310,8 @@ fn type_ahead_then_at_prompt(ahead: &[u8], typed: &[u8]) -> Typed {
         let before = tcgetattr(&terminal).unwrap();
         controller.write_all(&ahead).unwrap();
         let queued = std::time::Instant::now();
-        while rustix::io::ioctl_fionread(&terminal).unwrap() < ahead.len() as u64 {
+        // The line buffer holds 4095 bytes at most; more waits behind it, uncounted.
+        while rustix::io::ioctl_fionread(&terminal).unwrap() < ahead.len().min(4095) as u64 {
             assert!(queued.elapsed().as_secs() < 2, "type-ahead never queued");
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
@@ -325,6 +326,8 @@ fn type_ahead_then_at_prompt(ahead: &[u8], typed: &[u8]) -> Typed {
         assert!(err.prompt.starts_with(b"value: "), "{:?}", err.prompt);
         let after = tcgetattr(&terminal).unwrap();
         rustix::fs::fcntl_setfl(&terminal, rustix::fs::OFlags::NONBLOCK).unwrap();
+        // What waits behind a full line buffer comes a moment later, by a worker of the kernel's.
+        std::thread::sleep(std::time::Duration::from_millis(50));
         let mut left = Vec::new();
         let _ = (&terminal).read_to_end(&mut left);
         // Closing every handle on the terminal ends the controller's stream (EIO) once what
@@ -396,6 +399,17 @@ fn input_typed_before_the_prompt_is_not_the_value() {
     restored(&t);
 }
 
+/// So is what waits behind a line buffer that is full before the prompt.
+#[test]
+fn a_long_paste_before_the_prompt_is_not_the_value() {
+    for before in [4095, 6000] {
+        let ahead = format!("{}typed-ahead\n", "\n".repeat(before));
+        let t = type_ahead_then_at_prompt(ahead.as_bytes(), b"the-real-value\n");
+        assert_eq!(t.got.as_deref(), Ok("the-real-value"), "{before}");
+        restored(&t);
+    }
+}
+
 #[test]
 fn an_empty_line_is_refused_and_echo_comes_back() {
     let t = type_at_prompt(b"\n");
@@ -410,6 +424,20 @@ fn the_rest_of_a_pasted_block_is_discarded() {
     assert_eq!(t.got.as_deref(), Ok("first-line"));
     assert!(t.left.is_empty(), "left for the shell: {:?}", t.left);
     restored(&t);
+}
+
+/// So is the rest of a paste that is longer than the kernel's line buffer (4095 bytes): what waits
+/// behind the full buffer is neither shown nor left for the shell.
+#[test]
+fn the_rest_of_a_pasted_block_longer_than_the_line_buffer_is_discarded() {
+    // At most 8192 bytes: a pty takes some 11700 before the one who types has to wait.
+    for lines in [80, 100, 128] {
+        let t = type_at_prompt(format!("{}\n", "k".repeat(63)).repeat(lines).as_bytes());
+        assert_eq!(t.got, Ok("k".repeat(63)), "{lines}");
+        assert!(!shown_contains(&t, b"kk"), "{lines}: shown");
+        assert_eq!(t.left.len(), 0, "{lines}: left for the shell");
+        restored(&t);
+    }
 }
 
 /// Probed: the kernel keeps 4095 bytes of a longer line, so 4094 is the most
