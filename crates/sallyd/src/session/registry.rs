@@ -322,7 +322,7 @@ pub(super) struct Live {
     chat: Option<Arc<HostChat<Engine<InstanceSocket>>>>,
     requests: mpsc::Sender<Message>,
     /// Its place among the sessions, given back once it is not listed any more: nothing of it is
-    /// left then.
+    /// left then, but for a session whose supervisor died (`alone.rs`).
     _claimed: Claimed,
 }
 

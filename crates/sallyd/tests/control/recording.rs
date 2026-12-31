@@ -380,6 +380,9 @@ fn rt_aud_08_a_recorded_session_lives_alone() {
         let id = created(&mut w, p.clone()).await;
         refused(&c, &mut w, plain.clone(), "recorded-session-live").await;
         refused(&c, &mut w, p, "recorded-session-live").await;
+        // Before a look for its model, which no library here has.
+        let absent = json!({"manifest": HEADER, "model": none});
+        refused(&c, &mut w, absent, "recorded-session-live").await;
         // But one that asks for the graphics card in vain is told that first.
         let vain = json!({"manifest": on_card(HEADER)});
         refused(&c, &mut w, vain, "gpu-unsupported").await;

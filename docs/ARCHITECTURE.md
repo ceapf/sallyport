@@ -156,7 +156,11 @@ $XDG_RUNTIME_DIR/sallyport/   # $XDG_RUNTIME_DIR must be ours and 0700 (checked 
 **Trusted files.** `config.toml` and `images.lock` are the user's own word, read through one
 reader (`sally_core::trusted`), `config.toml` by `sallyd` and the CLI, `images.lock` by `sallyd`,
 each once at start; `sallyd` reads `config.toml` once more for each create that is to be recorded,
-for `[recording]` alone, so that a key set up while it runs is the one it compares and logs. The reader opens `/` and then each folder of the path in turn on descriptors,
+for `[recording]` alone, so that a key set up while it runs is the one it compares and logs. The
+whole file has to parse for that. If it does not, after a change made while `sallyd` runs, `sallyd`
+refuses a create that is to be recorded, `recording-config`, unless something before that refused it
+already, and starts others as before; `sally` reads the file for every launch, so it launches
+nothing then. The reader opens `/` and then each folder of the path in turn on descriptors,
 following no link (`RESOLVE_NO_SYMLINKS`); each folder must be owned by root or the user and not
 writable by group or others, the owner and write rules of the folders above a configured binary.
 No link is followed anywhere on the path, a root-owned one included, which is stricter than a
@@ -1301,10 +1305,11 @@ request is `-32000` with `data`
   files; `sallyd` cannot see from the locked copy which key it is for. A recorded session is the
   only one: beside another it is refused `recording-not-alone`, also while the containers of a
   start that failed may still be there (until `sallyd` ends, once their cleanup has given up), and
-  a create beside it `recorded-session-live`. What `model.gpu_layers` asks of the graphics card
-  against the user's settings is refused before all of these (above). Whether the session may start
-  beside the others is looked at before the rest of them, and once more when it starts. `sally`
-  sends a refused create once.
+  a create beside it `recorded-session-live`. A create that the user's settings
+  refuse the graphics card, `gpu-unsupported` or `gpu-model`, is refused before all of these
+  (above); the model's size is held to `[gpu] memory` after them, and what the launch finds of the
+  card comes last. Whether the session may start beside the others is looked at
+  before the rest of them, and once more when it starts. `sally` sends a refused create once.
 - `{kind: "scripted", script, driven: true}`. `script` is JSON Lines text of at most 256 KiB
   (`sally_proto::MAX_SCRIPT_BYTES`; `sallyd` opens no file), parsed whole before anything
   launches: each line is exactly one of `{"content"}`, `{"tool_calls": [{name, arguments}]}`

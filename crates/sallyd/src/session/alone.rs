@@ -3,7 +3,10 @@
 //! before anything of it exists until it is listed no more. What a failed start may have left
 //! behind counts too, for as long as the launcher has not seen its containers go.
 //!
-//! One thing is not held: a closing that a disk hangs up keeps the key past its session's end.
+//! Two things are not held. A closing that a disk hangs up keeps the key past its session's end.
+//! And when a fault in `sallyd` ends the task that supervises a session, a stop takes the session
+//! off the list though its containers may still be there. `sallyd` ends itself after such a fault;
+//! until it refuses every start, one that is not to be recorded can come beside them.
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 

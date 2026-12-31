@@ -223,6 +223,19 @@ fn the_cards_memory_and_models_are_read_and_have_no_default() {
     );
 }
 
+/// The card's settings and the recording's key stand in one file: a key that is added after them
+/// leaves them as they were.
+#[test]
+fn the_cards_settings_and_a_recording_key_stand_in_one_file() {
+    let a = digest('a');
+    let old = format!("[gpu]\nmemory = \"4GiB\"\nmodels = [\"{a}\"]\n");
+    let read = parse_config(&with_recording_key(&old, KEY).unwrap()).unwrap();
+    assert_eq!(read.recording.public_key.as_deref(), Some(KEY));
+    assert_eq!(read.gpu.memory.map(ByteSize::bytes), Some(4 << 30));
+    let models: Vec<String> = read.gpu.models.iter().map(ToString::to_string).collect();
+    assert_eq!(models, [a]);
+}
+
 /// One wrong value refuses the whole file and says which one it is. Every text is asserted: a file
 /// with any `[gpu]` would be refused as an unknown field too.
 #[test]
