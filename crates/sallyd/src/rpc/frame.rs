@@ -180,6 +180,14 @@ mod tests {
         assert_eq!(r.held.get(..5).unwrap(), b"\0\0key");
     }
 
+    /// It reads 8 KiB at a time, as tokio's own buffered reader does.
+    #[tokio::test]
+    async fn a_reader_has_room_for_8_kib() {
+        let sent = [b'a'; 8193];
+        let mut r = Wiping::over(&sent[..]);
+        assert_eq!(r.fill_buf().await.unwrap().len(), 8192);
+    }
+
     #[tokio::test]
     async fn a_frame_of_exactly_the_limit_passes() {
         let got = frames(b"abcd\nxy\n", 4, 2).await;
