@@ -923,6 +923,34 @@ fn a_summary_with_a_model_that_is_not_shown_whole_gives_no_value() {
     assert!(rejoined(&err.shown()).ends_with(said));
 }
 
+/// Why a run cannot be recorded, which can quote a path, is broken into marked rows on a terminal, for
+/// a run and for a summary, and says the same in one line anywhere else.
+#[test]
+fn why_a_run_cannot_be_recorded_is_broken_into_marked_rows_on_a_terminal() {
+    let file = File::holding(
+        "a-norec",
+        &format!("{OPEN}audit:\n  record: conversation\n"),
+    );
+    let config = "/nonexistent/a folder with a name of some length/config.toml";
+    let summarized = same_on_terminals(|o| {
+        let files = Files {
+            store: Path::new("/nonexistent/secrets.toml"),
+            config: Path::new(config),
+        };
+        let connect = || panic!("nothing to ask sallyd for");
+        let code = summary(connect, &file.0, &model_digest(), files, o);
+        assert_eq!(code, EXIT_FAILED);
+    });
+    let run = same_on_terminals(|o| {
+        let why = format!("{config} cannot be read");
+        assert_eq!(not_recorded(&why, o), EXIT_FAILED);
+    });
+    for ([_, whole], [_, rows]) in [summarized, run] {
+        assert!(whole.contains(config), "{whole}");
+        assert!(rows.contains("\n  : "), "{rows}");
+    }
+}
+
 /// A summary starts nothing, so its refusal of a model that the manifest does not name says nothing
 /// of a start; the run's does.
 #[test]

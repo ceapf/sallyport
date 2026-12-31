@@ -49,7 +49,7 @@ use crate::consent::{
 };
 use crate::given::Given;
 use crate::local::{Files, review, unshowable, validated};
-use crate::marked::check_width;
+use crate::marked::{check_width, tell};
 use crate::pick::{Chosen, STARTING, asked_for, choose, say_context};
 use crate::recording::keys::PublicKey;
 use crate::recording::session::{FindProgram, Locks, key_for, key_line, locks_for};
@@ -142,7 +142,7 @@ fn refused(why: &str, o: &mut Out<'_>) -> u8 {
 
 /// Says `why` the run cannot be recorded on `o`: the exit code of a run that failed.
 fn not_recorded(why: &str, o: &mut Out<'_>) -> u8 {
-    let _ = writeln!(o.err, "sally: {}; not started", clean::line(why).text);
+    tell(o.err, &format!("sally: {why}; not started"));
     EXIT_FAILED
 }
 
@@ -424,7 +424,7 @@ fn summarized(
     let asked = asked_for(reference, Some(model)).map_err(|why| refused(why, o))?;
     // As for the run: one with no key for its recording has no value that accepts it.
     let key = key_for(valid.manifest.manifest(), files.config).map_err(|why| {
-        let _ = writeln!(o.err, "sally: {}", clean::line(&why).text);
+        tell(o.err, &format!("sally: {why}"));
         EXIT_FAILED
     })?;
     let mut c = connect().map_err(|e| failed(&e, &mut *o.err))?;
