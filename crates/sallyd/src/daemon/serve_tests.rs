@@ -116,7 +116,8 @@ fn the_socket_names_are_the_ones_the_cli_derives() {
 
 /// A start refused at the orphan sweep says how to list this installation's
 /// containers, by its label (never by an `sp-*` name), in constant text that adds no
-/// byte of the listing.
+/// byte of the listing. It also names the one way out for an engine that hangs on the graphics
+/// card, which no `podman rm` ends.
 #[test]
 fn a_refused_orphan_sweep_names_the_label_to_list_by() {
     let e = DaemonError::Orphans(LaunchError::Command {
@@ -127,7 +128,8 @@ fn a_refused_orphan_sweep_names_the_label_to_list_by() {
         e.to_string(),
         "removing orphaned containers: podman ps: stdout refused: over 65536 bytes (list \
          them with `podman ps --all --filter label=sallyport.installation=<id>`; the id is \
-         the `installation` file in sallyd's state directory)"
+         the `installation` file in sallyd's state directory; if one that used the graphics \
+         card stays after another start, restart WSL, which ends everything that runs in it)"
     );
     // The hint spells the label as a literal: it must be the label the launcher sets.
     let filter = format!("label={}=<id>", crate::sandbox::INSTALLATION_LABEL);
@@ -142,7 +144,8 @@ fn a_refused_orphan_sweep_names_the_label_to_list_by() {
         "removing orphaned containers: podman rm: 1 of 2 orphaned containers not removed; \
          first: sp-ws-a (list them with `podman ps --all --filter \
          label=sallyport.installation=<id>`; the id is the `installation` file in sallyd's \
-         state directory)"
+         state directory; if one that used the graphics card stays after another start, \
+         restart WSL, which ends everything that runs in it)"
     );
 }
 

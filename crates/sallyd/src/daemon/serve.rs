@@ -115,11 +115,13 @@ pub enum DaemonError {
     #[error(transparent)]
     Podman(#[from] PodmanError),
     /// Containers a previous `sallyd` left could not be removed. The text says how to list them
-    /// by this installation's label, never by name.
+    /// by this installation's label, never by name, and the way out for an engine that hangs on the
+    /// graphics card.
     #[error(
         "removing orphaned containers: {0} (list them with `podman ps --all --filter \
          label=sallyport.installation=<id>`; the id is the `installation` file in sallyd's \
-         state directory)"
+         state directory; if one that used the graphics card stays after another start, \
+         restart WSL, which ends everything that runs in it)"
     )]
     Orphans(#[source] LaunchError),
     /// A stop of the `sallyd` before went on without its entries, and the note of it could not

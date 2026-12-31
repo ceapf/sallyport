@@ -661,7 +661,9 @@ has removed it, below).
    `sandbox::orphans`. The refusal names the recovery: `podman ps --all --filter
    label=sallyport.installation=<id>` lists this installation's containers, where `<id>` is the
    `installation` file in the state directory. Containers are listed and removed by that label,
-   never by an `sp-*` name, which other installations and test runs share.
+   never by an `sp-*` name, which other installations and test runs share. A start refused over
+   containers that are left names a restart of WSL too: an engine that hangs on the graphics card
+   may end in no other way.
 2. **Checks.** The host's `core_pattern` (`core-pattern`, RT-FS-27), the runtime binary and the
    podman binary are re-checked (B5), for every role, by the one launch path before the role's
    preparation. Everything podman
