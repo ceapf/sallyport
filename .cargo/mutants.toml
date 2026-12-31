@@ -15,7 +15,8 @@
 # mutants_config/scope.rs `the_nightly_pins_the_cargo_mutants_version_the_guards_were_read_at`
 # fails. The same file refuses `mutants::skip` in every source file of a mutated crate, and
 # mutants_config.rs any key here but `profile`, `test_tool` and `exclude_re`.
-# Build with Cargo.toml's `mutants` profile: the test profile without debug info (#82).
+# Build with Cargo.toml's `mutants` profile: the test profile without debug info (#82) and without
+# the compiler's incremental cache.
 profile = "mutants"
 # Run each mutant's tests under nextest's `mutants` profile (.config/nextest.toml), whose per-test
 # limit ends a hung test in seconds (#82). nextest runs no doctests.
