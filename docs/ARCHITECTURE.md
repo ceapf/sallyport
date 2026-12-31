@@ -3365,10 +3365,18 @@ Before a merge, `make mutants-diff` (`scripts/mutants_diff.py`) runs only the mu
 that the branch changes, through the same targets, so by the same lists, limits and gate. A listed
 file runs whole if only its tests changed, if code of it changed but no line that has a mutant, if
 it is new in its list, or if no mutant of its change could be built, each by an error of its own (one
-whose build crashed or left no log is red there too). If its code and its tests both changed, only the change's mutants run, and the plan names the tests. What else changed in the
-repository is named and does not run: a file under `profiles/` that a listed file compiles in is one
-of these, and so are what tests read and what every run is built by. A mutant in an unchanged line
-that a changed function no longer catches shows only in the nightly, which runs every list whole.
+whose build crashed or left no log is red there too). If its code and its tests both changed, only
+the change's mutants run, and the plan names the tests. What else changed in the repository is named
+and does not run: a file under `profiles/` that a listed file compiles in is one of these, and so
+are what tests read and what every run is built by. A mutant in an unchanged line that a changed
+function no longer catches shows only in the nightly, which runs every list whole.
+
+A run takes several files of one list, which are built and tested without a mutant once for them
+all: six at most, and 15 mutants, so that it gives the disk lock back within the 20 minutes that the
+tests of the disk floor wait for it; a file with more has a run to itself. The gate asks of a run
+whether anything in it was tested, so one caught mutant would hide a file whose mutants all failed
+to build. Therefore each file is judged by its own results too: they have to be as many as the plan
+has mutants for it, and one of them has to have been tested.
 
 The nightly also runs `loaded-repeat` (#141): RT-AG-09's bombs binary, 10 repeats beside one
 `make test` pass (`make loaded-repeat`, `scripts/loaded-repeat.sh`). It reports and does not gate:

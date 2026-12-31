@@ -314,9 +314,9 @@ mutants-wide-keys:
 	$(call mutants_wide,$(MUTANTS_WIDE_PACKAGE_KEYS),$(MUTANTS_WIDE_KEYS),$(MUTANTS_WIDE_TESTS_KEYS))
 
 # The run before a merge: the mutants of what this branch changes against its merge base with
-# origin/main (MUTANTS_DIFF_BASE=<commit> for another), by the lists above, one file at a time and
-# one run for each through the target of its list. A listed file of which only the tests changed
-# runs whole; what changed and does not run is named (scripts/mutants_diff.py says which).
+# origin/main (MUTANTS_DIFF_BASE=<commit> for another), by the lists above and through the target of
+# each, one run after the other and a few files of one list in each. A listed file of which only the
+# tests changed runs whole; what changed and does not run is named (scripts/mutants_diff.py says which).
 # `make mutants-diff-plan` prints what would run; MUTANTS_DIFF_ONLY=<file> takes one file of it. The
 # output is under target/mutants-diff. The nightly runs every list whole.
 MUTANTS_DIFF_BASE ?=
