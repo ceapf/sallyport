@@ -114,7 +114,7 @@ cat >"$tmp/bin/cargo" <<'EOF'
 #!/usr/bin/env bash
 echo "$*" >>"$FAKE_LOG"
 cat >>"$FAKE_LOG" # what it is given as input: nothing
-target="$6"
+target="$8"
 if [ "$target" = d ]; then
   case "$FAKE" in
     crash) exit 77 ;;
@@ -134,8 +134,8 @@ run() {
 run 0 "a part" "ran 2 targets, 3 s each" well 1
 [ "$(cat "$tmp/ran")" = "$(printf 'a\nd')" ] || bad "a part: says it ran $(cat "$tmp/ran")"
 [ "$(cat "$tmp/log")" = "$(printf '%s\n' \
-  "+pinned fuzz run --fuzz-dir $fuzz a $fuzz/corpus/a -- -max_total_time=3" \
-  "+pinned fuzz run --fuzz-dir $fuzz d $fuzz/corpus/d -- -max_total_time=3")" ] ||
+  "+pinned fuzz run --target x86_64-unknown-linux-gnu --fuzz-dir $fuzz a $fuzz/corpus/a -- -max_total_time=3" \
+  "+pinned fuzz run --target x86_64-unknown-linux-gnu --fuzz-dir $fuzz d $fuzz/corpus/d -- -max_total_time=3")" ] ||
   bad "a part: asked cargo for $(cat "$tmp/log")"
 run 0 "the second part" "ran 2 targets" crash 2
 [ "$(cat "$tmp/ran")" = "$(printf 'b\ne')" ] || bad "the second part: says it ran $(cat "$tmp/ran")"
@@ -224,6 +224,8 @@ has() {
     has fuzz-part "ran_$n: "'${{ steps.ran.outputs.ran_'"$n }}"
   done
   has fuzz-part 'run: make fuzz-part PART="$PART" CARGO_FUZZ_TOOLCHAIN="+$FUZZ_NIGHTLY"'
+  # The same target as each run's (above): a run that had to build first would count that as its time.
+  has fuzz-part 'run: cargo "+$FUZZ_NIGHTLY" fuzz build --target x86_64-unknown-linux-gnu --fuzz-dir fuzz'
 }
 has fuzz "run: make fuzz-joined"
 has fuzz-part "part: [1, 2, 3]"

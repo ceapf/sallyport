@@ -3180,8 +3180,9 @@ Required on every PR (`.github/workflows/ci.yml`; every action pinned by commit 
 `permissions: contents: read`, **no caches**: no build output or tool binary restored from a
 cache decides a gate, because a poisoned cache entry would print whatever version it is asked for.
 Tools are built with `cargo install --locked --version <pinned>`, but for cargo-nextest in the
-`rust` and `redteam-part` jobs: there `scripts/install-nextest.sh` takes the project's own release
-binary, once its archive has the SHA-256 that `ci.yml` commits, and fails on any other sum):
+`rust` and `redteam-part` jobs and cargo-fuzz in `fuzz-part`: there `scripts/install-release.sh`
+takes the project's own release binary, once its archive has the SHA-256 that `ci.yml` commits, and
+fails on any other sum):
 
 | Job | Gate |
 |---|---|

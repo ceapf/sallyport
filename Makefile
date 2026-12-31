@@ -58,10 +58,10 @@ test: test-scripts shim-check
 # Shell-script tests (doctor's --redact filter, the commit trailer check, the check that a change
 # to an image raises its contract number or says why not, the mutation and coverage gates, the
 # mutation lists' path and reach checks, the nightly's shard matrix, the test-run sweep, the CI
-# disk check, CI's install of cargo-nextest, the red-team guard, the checks that CI's divided test
-# runs lose no test and its divided fuzz run no target, the question whether a merge's tree was
-# tested already, the loaded repeat's verdicts, the image build's Containerfile check and pins
-# reader, its fetcher, its context checks and lock install, its engine build, its checks of the
+# disk check, CI's install of cargo-nextest and cargo-fuzz, the red-team guard, the checks that CI's
+# divided test runs lose no test and its divided fuzz run no target, the question whether a merge's
+# tree was tested already, the loaded repeat's verdicts, the image build's Containerfile check and
+# pins reader, its fetcher, its context checks and lock install, its engine build, its checks of the
 # inference image, and the image job's rows), and the check that the red-team tests, the suite
 # document and the threat model name each other (scripts/suite_names.py, python3 >= 3.12).
 test-scripts:
@@ -76,7 +76,7 @@ test-scripts:
 	bash tests/scripts/test_run_test.sh
 	bash tests/scripts/disk_lock_test.sh
 	bash tests/scripts/disk_check_test.sh
-	bash tests/scripts/install_nextest_test.sh
+	bash tests/scripts/install_release_test.sh
 	bash tests/scripts/redteam_guard_test.sh
 	bash tests/scripts/test_parts_test.sh
 	bash tests/scripts/fuzz_parts_test.sh
@@ -315,7 +315,7 @@ mutants-paths:
 zizmor:
 	zizmor --min-severity low .github/workflows
 
-# Fuzz smoke: 60 s per target (needs nightly + cargo-fuzz; CI pins both). The targets are those of
+# Fuzz smoke: 60 s per target, on x86-64 Linux (needs nightly + cargo-fuzz; CI pins both). They are those of
 # fuzz/Cargo.toml, every third one in each of three parts (scripts/fuzz-parts.sh). CI runs the parts
 # in three jobs, each with `fuzz-part`; `fuzz-joined`, its last job, takes what they ran (RESULT and
 # RAN_1 to RAN_3 in its environment) and fails unless all succeeded and every target ran once.

@@ -85,9 +85,10 @@ run() {
   : >"$2"
   for t in $own; do
     start=$SECONDS
-    # </dev/null: nothing of this script is ever input to a target.
-    cargo ${CARGO_FUZZ_TOOLCHAIN:+"$CARGO_FUZZ_TOOLCHAIN"} fuzz run --fuzz-dir "$dir" "$t" "$dir/corpus/$t" \
-      -- "-max_total_time=$FUZZ_SECS" </dev/null || {
+    # --target: cargo-fuzz's own default is what it was built for itself, and that is musl for its
+    # release binary. </dev/null: nothing of this script is ever input to a target.
+    cargo ${CARGO_FUZZ_TOOLCHAIN:+"$CARGO_FUZZ_TOOLCHAIN"} fuzz run --target x86_64-unknown-linux-gnu \
+      --fuzz-dir "$dir" "$t" "$dir/corpus/$t" -- "-max_total_time=$FUZZ_SECS" </dev/null || {
       echo "fuzz-parts: $t failed" >&2
       exit 1
     }
