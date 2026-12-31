@@ -128,12 +128,14 @@ One that times out has not run, which is not a failure: `scripts/test-run.sh` re
 at the end of the suite and exits 6 if it still cannot run. Before a merge a branch runs the
 mutants of its own change, `make mutants-diff` (`make mutants-diff-plan` prints what that is):
 the same lists, limits, lock and gate, one file at a time and one run per file, so the lock is
-released between files. A listed file runs whole if only its tests changed, or if no line of its
-change has a mutant; its tests are the modules it declares and `<name>_tests.rs` beside it. If its
-code and its tests both changed, only the change's mutants run, and the plan names the tests. What
-else changed in those crates, such as a file under `tests/`, is named there and does not run: if it
-holds tests of a listed file, run that file whole. Full runs belong to the nightly, which stays the
-rule for zero survivors.
+released between files. A listed file runs whole if only its tests changed, if code of it changed
+but no line that has a mutant, if it is new in its list, or if no mutant of its change could be
+built. Its tests are the module inside it, the test modules it declares, `<name>_tests.rs` beside
+it, and, if it has none of these, those of the module above it. If its code and its tests both
+changed, only the change's mutants run, and the plan names the tests. What else changed, wherever
+it lies, is named there and does not run: whoever changed such a file runs whole each listed file
+that reads it, or whose tests do. Full runs belong to the nightly, which stays the rule for zero
+survivors.
 
 Container tests are run-scoped (`scripts/test-run.sh`), so two worktrees may run
 `make test`/`make redteam` side by side.

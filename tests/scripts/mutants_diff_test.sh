@@ -77,6 +77,7 @@ git config diff.noprefix true
 git config color.ui always
 git config diff.external false
 git config diff.context 0
+git config status.showUntrackedFiles no
 echo /target >.gitignore
 cat >Makefile <<'EOF'
 MUTANTS_FILES := crates/core/src/deny/*.rs
@@ -112,6 +113,9 @@ printf 'fn y() {} // MUT\n#[cfg(test)]\nmod tests {}\n' >"$D/sub/y.rs"
 printf 'fn k() {} // MUT\n#[cfg(test)]\n/// See [`k`]\nmod tests;\n' >"$D/kit.rs"
 printf '#[cfg(test)]\nfn helper() {}\nfn z() {} // MUT\n' >"$D/kit/x.rs"
 echo 'profile = "mutants"' | tee .cargo/mutants.toml .config/nextest.toml >/dev/null
+# Outside the crates: what a listed file compiles in, what tests read, and what every run is built by.
+mkdir -p profiles fuzz/corpus
+echo '{}' | tee profiles/filter.json fuzz/corpus/seed Cargo.toml NOTES.md >/dev/null
 git add -A
 git commit -q -m base
 base="$(git rev-parse HEAD)"
@@ -151,7 +155,7 @@ in_both() {
 }
 tests_of() { printf '%s: %s mutants, the whole file (its tests changed: %s)' "$1" "$2" "$3"; }
 no_line() { printf '%s: %s mutants, the whole file (it changed, by no line that has a mutant)' "$1" "$2"; }
-unlisted() { printf "%s: changed, but in no list and no listed file's test: no run" "$1"; }
+unlisted() { printf "%s: changed, in no list and not known as a listed file's test: no run" "$1"; }
 beside() { printf '%s: has no tests of its own, and tests beside it changed: no run' "$1"; }
 nothing="no mutation run for what changed since $base"
 
@@ -180,6 +184,13 @@ $(for f in lib.rs bare.rs sub/x.rs kit/x.rs; do tests_of "$D/$f" 1 "$D/own.rs"; 
 echo 'fn u() {}' >>"$D/side_tests.rs"
 plan "tests named after a file" 0 "$(not_own part.rs sub/mod.rs sub/y.rs kit.rs)
 $(for f in lib.rs bare.rs side.rs sub/x.rs kit/x.rs; do tests_of "$D/$f" 1 "$D/side_tests.rs"; echo; done)"
+echo 'fn t() {}' >"$D/kit/x_tests.rs"
+commit "tests that no listed file declares"
+old="$base" base="$(git rev-parse HEAD)"
+echo 'fn u() {}' >>"$D/kit/x_tests.rs"
+plan "tests named after a file, declared by no listed one" 0 "$(tests_of "$D/kit/x.rs" 1 "$D/kit/x_tests.rs")"
+base="$old"
+git reset -q --hard "$base"
 # Tests that a module declares stand for the files of its folder that have none; one that has some is
 # named.
 echo 'fn u() {}' >>"$D/sub/both.rs"
@@ -196,6 +207,9 @@ printf '//\n//\n//\n//\nfn a() {} // MUT\n#[cfg(test)]\nmod tests {\n}\n' >"$C/d
 plan "a test inside the file is gone, and the file is longer" 0 "$(tests_of "$C/deny/a.rs" 1 "$C/deny/a.rs")"
 printf 'fn a() {} // MUT\n// Words. MUT\n#[cfg(test)]\nmod tests {\n    fn u() {}\n}\n' >"$C/deny/a.rs"
 plan "a test inside the file, and a comment" 0 "$(tests_of "$C/deny/a.rs" 2 "$C/deny/a.rs")"
+# A changed test is none of the code, though a mutant were found at it.
+printf 'fn a() {} // MUT\n#[cfg(test)]\nmod tests {\n    fn u() {} // MUT\n}\n' >"$C/deny/a.rs"
+plan "a mutant at a test inside the file" 0 "$(tests_of "$C/deny/a.rs" 2 "$C/deny/a.rs")"
 printf 'fn a() {} // MUT\n#[cfg(test)]\nmod tests {\n    fn t() {}\n}\nconst K: u8 = 1;\n' >"$C/deny/a.rs"
 plan "a line after the tests" 0 "$(no_line "$C/deny/a.rs" 1)"
 printf 'fn a() {} // MUT\n' >"$C/deny/a.rs"
@@ -245,6 +259,28 @@ echo 'fn n() {} // MUT' >>"$D/part.rs"
 plan "the file and its tests" 0 "$(in_both "$D/part.rs" 1 "$D/part/more.rs")"
 printf 'fn a() {} // MUT\nfn n() {} // MUT\n#[cfg(test)]\nmod tests {\n    fn u() {}\n}\n' >"$C/deny/a.rs"
 plan "the file and a test inside it" 0 "$(in_both "$C/deny/a.rs" 1 "$C/deny/a.rs")"
+# A text over several lines may hold a line that looks like the end of the module of tests.
+text='    const J: &str = r#"\n{"a": 1\n}\n}"#;\n    const L: &str = r#"x"#;\n    const P: &str = "\n}x";\n    // As r#" opens one.\n'
+# with_text <code> <test> <last line>: a file whose tests hold such texts.
+with_text() {
+  printf 'fn a() {} // MUT\n%s#[cfg(test)]\nmod tests {\n%b    fn %s() {}\n}\nconst K: u8 = %s;\n' "$1" "$text" "$2" "$3" >"$C/deny/a.rs"
+}
+with_text "" u 1
+commit "a text in the tests"
+old="$base" base="$(git rev-parse HEAD)"
+with_text $'fn n() {} // MUT\n' v 1
+plan "a file and a test behind a text inside it" 0 "$(in_both "$C/deny/a.rs" 1 "$C/deny/a.rs")"
+with_text "" u 2
+plan "a line behind tests with a text" 0 "$(no_line "$C/deny/a.rs" 1)"
+# A text that only looks like the start of one hides the end: the rest of the file counts as tests.
+text='    const R: &str = "a r";\n'
+with_text "" u 1
+commit "a text that looks like one"
+base="$(git rev-parse HEAD)"
+with_text "" v 1
+plan "a test behind what looks like a text" 0 "$(tests_of "$C/deny/a.rs" 1 "$C/deny/a.rs")"
+base="$old"
+git reset -q --hard "$base"
 # cargo-mutants takes a comment inside a function for a change of it.
 echo '// Words in a function. MUT' >>"$D/part.rs"
 plan "only a comment, in a function" 0 "$D/part.rs: only comments changed, no run
@@ -252,6 +288,19 @@ $nothing"
 echo '// Words in a function. MUT' >>"$D/part.rs"
 echo 'fn u() {}' >>"$D/part/more.rs"
 plan "a comment in a function, and the tests" 0 "$(tests_of "$D/part.rs" 3 "$D/part/more.rs")"
+# So the mutant of a comment does not stand in for a line that has none: beside it, above it, gone.
+for text in '// Words.\nfn c() {} // MUT\nconst K: u8 = 2;\n// In a function. MUT\n' \
+  '// Words.\n// In a function. MUT\nfn c() {} // MUT\nconst K: u8 = 2;\n' \
+  'fn c() {} // MUT\nconst K: u8 = 2;\n// In a function. MUT\n'; do
+  # The text is a format on purpose.
+  # shellcheck disable=SC2059
+  printf "$text" >"$D/bare.rs"
+  plan "a line with no mutant, and a comment in a function" 0 "$(no_line "$D/bare.rs" 2)"
+done
+# The last of these took a comment out, which the stand-in does not see: it is no change either.
+[ "$(grep -c '^-[^-]' target/mutants-diff/code.diff)" -eq 1 ] || bad "a comment that is gone counts as code"
+printf '// Words. MUT\nfn c() {} // MUT\nfn n() {} // MUT\nconst K: u8 = 2;\n' >"$D/bare.rs"
+plan "a mutant, a line with none, and a comment" 0 "$(in_change "$D/bare.rs" 2)"
 printf '// Other words.\n\nfn c() {} // MUT\nconst K: u8 = 1;\n' >"$D/bare.rs"
 plan "only a comment" 0 "$D/bare.rs: only comments changed, no run
 $nothing"
@@ -264,11 +313,30 @@ plan "in no list" 0 "$(unlisted "$D/loose.rs")
 $(unlisted "$D/part/inner.rs")
 $(unlisted crates/daemon/tests/data.json)
 $(unlisted crates/daemon/tests/whole.rs)
+$(unlisted crates/other/src/lib.rs)
+$nothing"
+# Outside the crates too: a listed file may compile it in, a test may read it, a run is built by it.
+echo 'more' | tee -a profiles/filter.json Cargo.toml NOTES.md >/dev/null
+rm fuzz/corpus/seed
+echo '# Not a list, but a limit of every run, say.' >>Makefile
+plan "outside the crates" 0 "$(unlisted Cargo.toml)
+$(unlisted Makefile)
+$(unlisted NOTES.md)
+$(unlisted fuzz/corpus/seed)
+$(unlisted profiles/filter.json)
+$nothing"
+echo 'more' >>profiles/filter.json
+echo 'fn n() {} // MUT' >>"$D/part.rs"
+plan "outside the crates, beside a change that runs" 0 "$(unlisted profiles/filter.json)
+$(in_change "$D/part.rs" 1)"
+echo '{}' >crates/daemon/tests/naïve.txt
+plan "a name that git would quote" 0 "$(unlisted crates/daemon/tests/naïve.txt)
 $nothing"
 echo '# more' | tee -a .cargo/mutants.toml .config/nextest.toml >/dev/null
 sed 's/:= --lib/:= --lib --test=whole/' Makefile >"$tmp/Makefile" && cp "$tmp/Makefile" Makefile
 plan "the settings of the runs" 0 ".cargo/mutants.toml: changed, and every mutation run reads it: no run
 .config/nextest.toml: changed, and every mutation run reads it: no run
+$(unlisted Makefile)
 MUTANTS_WIDE_TESTS_DAEMON: changed, so its list runs with other tests: no run
 $nothing"
 
@@ -277,11 +345,14 @@ printf 'fn t() {} // MUT\n' >"$D/loose.rs"
 commit "a mutant in no list"
 old="$base" base="$(git rev-parse HEAD)"
 sed 's/bare\.rs/bare.rs loose.rs/' Makefile >"$tmp/Makefile" && cp "$tmp/Makefile" Makefile
-plan "a file enters a list" 0 "$D/loose.rs: 1 mutants, the whole file (it is new in its list)"
+plan "a file enters a list" 0 "$(unlisted Makefile)
+$D/loose.rs: 1 mutants, the whole file (it is new in its list)"
 printf 'MUTANTS_WIDE_NEW_2 = %s/loose.rs\nMUTANTS_WIDE_PACKAGE_NEW_2 = daemon\nmutants-wide-new-2:\n' "$D" >>Makefile
-plan "a new list" 0 "$D/loose.rs: 1 mutants, the whole file (it is new in its list)"
+plan "a new list" 0 "$(unlisted Makefile)
+$D/loose.rs: 1 mutants, the whole file (it is new in its list)"
 sed 's/bare\.rs //' Makefile >"$tmp/Makefile" && cp "$tmp/Makefile" Makefile
 plan "a file leaves its list" 0 "$D/bare.rs: taken off its list: no run
+$(unlisted Makefile)
 no mutation run for what changed since $base"
 base="$old"
 git reset -q --hard "$base"
@@ -299,6 +370,10 @@ printf '#[cfg(test)]\n#[allow(\n    dead_code\n)]\nmod gone;\n' >"$C/deny/b.rs"
 refused "an attribute over several lines" "deny/b.rs:5: an attribute over several lines"
 echo 'fn n() {} // MUT' >>"$D/part.rs"
 FAKE_CARGO=broken refused "cargo-mutants fails" "no such crate"
+printf 'fn n() {} // MUT \377\n' >>"$D/part.rs"
+refused "a file that is no text" "can't decode byte 0xff"
+rm "$D/side.rs"
+refused "a listed file that is gone" "No such file or directory: '$D/side.rs'"
 echo 'x := 1' >Makefile
 refused "no list" "gives no mutation list"
 sed '/^MUTANTS_WIDE_PACKAGE_DAEMON/d' Makefile >"$tmp/Makefile" && cp "$tmp/Makefile" Makefile
