@@ -240,6 +240,7 @@ fn ran(tag: &str, replies: Vec<Reply>, on: &On<'_>) -> Ran {
         let mut terminal = Tty {
             input: &mut input,
             output: &mut tty,
+            quiet: &mut || Ok(()),
             flush: &mut flush,
             size: &mut c,
         };

@@ -56,7 +56,7 @@ fn drilled(tag: &str, does: [Does; 8], answer: &str) -> (Vec<String>, i32, Strin
     let top = std::fs::metadata(h.join(TOP)).unwrap();
     assert_eq!(top.permissions().mode() & 0o7777, 0o700);
     t.answer("yes\n");
-    let seen = t.shows(ASKED);
+    let seen = t.asks(ASKED);
     assert!(seen.contains("delete s-1"), "{seen}");
     t.answer(answer);
     let (code, _, screen) = t.end_seen();
@@ -159,7 +159,7 @@ fn what_is_typed_during_a_drill_is_not_left_for_the_shell() {
     t.answer("go\n");
     t.asked();
     t.answer("yes\n");
-    t.shows(ASKED);
+    t.asks(ASKED);
     t.answer("deny\nfirst\n");
     t.shows("ENDED 0");
     t.answer("second\n");
@@ -200,7 +200,7 @@ fn a_file_of_the_users_own_is_left() {
     t.asked();
     let own = h.write("sallyport-drill/asks/own.txt", "mine");
     t.answer("yes\n");
-    t.shows(ASKED);
+    t.asks(ASKED);
     t.answer("deny\n");
     let (code, _, screen) = t.end_seen();
     assert_eq!(code, Some(2), "{screen}");
@@ -241,7 +241,7 @@ fn the_manifest_and_the_script_are_shown_on_request() {
     let mut t = OnTerminal::spawn(&f, &h, &drill(), "", Some(100));
     t.asked();
     t.answer("yes\n");
-    t.shows(ASKED);
+    t.asks(ASKED);
     t.answer("deny\n");
     let (code, err) = t.end();
     assert_eq!(code, Some(0), "{err}");

@@ -3,10 +3,13 @@
 
 use std::io::{Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+use rustix::termios::LocalModes;
 
 use super::{Fake, stderr};
 
@@ -264,9 +267,17 @@ impl OnTerminal {
         String::from_utf8_lossy(&self.screen.lock().unwrap()).into_owned()
     }
 
-    /// Waits until the question is on the terminal.
+    /// Waits until the question of a launch is on the terminal and is read.
     pub fn asked(&self) -> String {
-        self.shows(QUESTION)
+        self.asks(QUESTION)
+    }
+
+    /// Waits until `question` is on the terminal and is read: what is typed before that is
+    /// discarded.
+    pub fn asks(&self, question: &str) -> String {
+        let screen = self.shows(question);
+        self.modes_once("reading the answer", |m| m.contains(LocalModes::ISIG));
+        screen
     }
 
     /// Waits until `text` is on the terminal; what it showed by then.
@@ -302,6 +313,49 @@ impl OnTerminal {
 
     pub fn answer(&mut self, line: &str) {
         self.controller.write_all(line.as_bytes()).unwrap();
+    }
+
+    /// The terminal's local modes (echo, line editing, signal keys) as they are now, also once the
+    /// run has ended.
+    #[allow(dead_code)] // Not every test binary that includes this module asks.
+    pub fn modes(&self) -> LocalModes {
+        rustix::termios::tcgetattr(&self.controller)
+            .unwrap()
+            .local_modes
+    }
+
+    /// Waits until the terminal's local modes are as `are` says; those it had then.
+    #[allow(dead_code)] // Not every test binary that includes this module asks.
+    pub fn modes_once(&self, what: &str, are: impl Fn(LocalModes) -> bool) -> LocalModes {
+        let end = Instant::now() + WAIT;
+        loop {
+            let now = self.modes();
+            if are(now) {
+                return now;
+            }
+            let screen = self.screen();
+            assert!(Instant::now() < end, "not {what}: {now:?}, {screen:?}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Whether the run goes on.
+    #[allow(dead_code)] // Not every test binary that includes this module asks.
+    pub fn runs(&mut self) -> bool {
+        self.child.child().try_wait().unwrap().is_none()
+    }
+
+    /// The signal that ends the run, or `None` if it ends by itself.
+    #[allow(dead_code)] // Not every test binary that includes this module sends one.
+    pub fn ended_by(&mut self) -> Option<i32> {
+        let end = Instant::now() + WAIT;
+        loop {
+            if let Some(status) = self.child.child().try_wait().unwrap() {
+                return status.signal();
+            }
+            assert!(Instant::now() < end, "it goes on: {:?}", self.screen());
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     /// The exit code and stderr, once the run ends.

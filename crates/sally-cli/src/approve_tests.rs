@@ -265,6 +265,7 @@ fn run_sized(
             let mut tty = Tty {
                 input: &mut input,
                 output: &mut shown,
+                quiet: &mut || Ok(()),
                 flush: &mut flush,
                 size: &mut size,
             };
@@ -1096,6 +1097,7 @@ fn a_screen_the_terminal_does_not_take_denies() {
         let mut tty = Tty {
             input: &mut input,
             output: &mut output,
+            quiet: &mut || Ok(()),
             flush: &mut flush,
             size: &mut size,
         };
@@ -1104,6 +1106,126 @@ fn a_screen_the_terminal_does_not_take_denies() {
         assert_eq!(f.decides()[0]["decision"], decision, "{tag}");
         drop(c);
     }
+}
+
+/// A prompt is denied on a terminal that cannot turn echo and the signal keys off: it is not drawn
+/// there, and the `approve` that is there is not read.
+#[test]
+fn a_prompt_is_denied_on_a_terminal_that_cannot_be_quiet() {
+    let f = daemon("not-quiet", vec![prompt("p1")], 1);
+    let (mut c, _queue) = client(&f);
+    let mut input = std::io::Cursor::new("approve\n");
+    let (mut output, mut err) = (Vec::new(), Vec::new());
+    let mut tty = Tty {
+        input: &mut input,
+        output: &mut output,
+        quiet: &mut || Err(std::io::Error::other("tcsetattr failed")),
+        flush: &mut || Ok(()),
+        size: &mut || SCREEN_SIZE,
+    };
+    assert_eq!(approve(&mut c, &mut tty, &mut err), EXIT_REFUSED);
+    assert_eq!(input.position(), 0);
+    assert_eq!(f.decides().len(), 1);
+    assert_eq!(f.decides()[0]["decision"], "deny");
+    let shown = String::from_utf8(output).unwrap();
+    assert_eq!(shown, "\nno terminal input: denied p1\n");
+}
+
+/// The steps of a drawing, in their order, and which of them are left out behind one that fails: a
+/// failed write still puts the settings back, and any failure is told.
+#[test]
+fn a_drawing_goes_quiet_first_and_always_comes_back() {
+    let all = &["quiet", "write", "flush"][..];
+    for (fails, want) in [
+        ("none", all),
+        ("quiet", &all[..1]),
+        ("write", all),
+        ("flush", all),
+    ] {
+        let steps = RefCell::new(Vec::new());
+        let step = |name: &'static str| {
+            steps.borrow_mut().push(name);
+            if name == fails {
+                return Err(std::io::Error::other(name));
+            }
+            Ok(())
+        };
+        let mut tty = Tty {
+            input: &mut std::io::empty(),
+            output: &mut Vec::new(),
+            quiet: &mut || step("quiet"),
+            flush: &mut || step("flush"),
+            size: &mut || SCREEN_SIZE,
+        };
+        let drawn = tty.draw(|_| step("write"));
+        let told = drawn.err().map_or("none".to_owned(), |e| e.to_string());
+        assert_eq!(told, fails);
+        assert_eq!(steps.take(), want, "{fails}");
+    }
+}
+
+/// A terminal to ask on has echo, the echo of a newline and the signal keys off from `quiet` to
+/// `flush` and nothing else changed; then it has the settings that it had, whatever they were. What
+/// was typed meanwhile is gone. A panic in between puts them back too.
+#[test]
+fn a_real_terminal_is_quiet_until_the_flush() {
+    use rustix::termios::{OptionalActions, tcgetattr, tcsetattr};
+    let off = LocalModes::ECHO | LocalModes::ECHONL | LocalModes::ISIG;
+    for changed in [
+        LocalModes::empty(),
+        LocalModes::ECHO,
+        LocalModes::ECHONL,
+        LocalModes::ISIG,
+    ] {
+        let (mut controller, terminal) = crate::secrets::tests::pty();
+        let mut had = tcgetattr(&terminal).unwrap();
+        had.local_modes.toggle(changed);
+        tcsetattr(&terminal, OptionalActions::Now, &had).unwrap();
+        let modes = || tcgetattr(&terminal).unwrap().local_modes;
+        let waits = || rustix::io::ioctl_fionread(&terminal).unwrap();
+        asking(&terminal, |t| {
+            // The second one changes nothing, and what the first one read is what comes back.
+            for _ in 0..2 {
+                (t.quiet)().unwrap();
+                assert_eq!(modes(), had.local_modes - off, "{changed:?}");
+            }
+            // More than the line buffer holds, and a line behind it.
+            let early = format!("{}early\n", "\n".repeat(4095));
+            controller.write_all(early.as_bytes()).unwrap();
+            let end = std::time::Instant::now() + RUN_WAIT;
+            while waits() < 4095 {
+                assert!(std::time::Instant::now() < end, "nothing was typed");
+            }
+            (t.flush)().unwrap();
+            assert_eq!(modes(), had.local_modes, "{changed:?}");
+            // Long enough for what waited behind the buffer to come after, if it were still there.
+            std::thread::sleep(Duration::from_millis(100));
+            assert_eq!(waits(), 0, "{changed:?}");
+        })
+        .unwrap();
+        let panicked = std::panic::catch_unwind(|| {
+            asking(&terminal, |t| {
+                (t.quiet)().unwrap();
+                assert_eq!(modes(), had.local_modes - off);
+                panic!("while it is drawn");
+            })
+        });
+        assert!(panicked.is_err());
+        assert_eq!(modes(), had.local_modes, "{changed:?}");
+    }
+}
+
+/// A terminal that is gone by the end of the drawing cannot be set back, and `flush` says so:
+/// nothing is read then.
+#[test]
+fn a_terminal_that_cannot_be_set_back_is_an_error() {
+    let (controller, terminal) = crate::secrets::tests::pty();
+    asking(&terminal, |t| {
+        (t.quiet)().unwrap();
+        drop(controller);
+        assert!((t.flush)().is_err());
+    })
+    .unwrap();
 }
 
 /// A prompt that closes while one of its pages is on screen is told so, and what was typed is
@@ -1276,13 +1398,15 @@ fn shown_until_questions(
 }
 
 /// On a real terminal (a pty), input typed ahead of a question is never its answer:
-/// `on_terminal` discards the terminal's input (tcflush) before each read. Two prompts;
+/// `on_terminal` discards the terminal's input before each read. Two prompts;
 /// `deny` answers the first, and an `approve` typed in the same write waits in the terminal
 /// until the second is asked. Without the discard the second prompt is approved; with it, the
 /// terminal's hang-up denies it. The first `deny` is typed a while after its question shows, so
 /// it is not discarded by that question's own flush (on a starved machine it could be, and the
 /// test then fails; it never passes falsely). The pty is in canonical mode, where a read returns
-/// at most one line, so this guards the tcflush, not the one-byte reads.
+/// at most one line, so this does not guard the one-byte reads. It shows that something discards;
+/// that the last discard before the read does is shown by `tests/quiet.rs` and
+/// `a_real_terminal_is_quiet_until_the_flush`.
 #[test]
 fn on_a_real_terminal_input_typed_ahead_of_a_question_is_discarded() {
     let mut f = daemon("pty", vec![prompt("p1"), prompt("p2")], 2);

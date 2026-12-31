@@ -3212,6 +3212,15 @@ sallyport/
   page, an empty or blank line goes on, `deny` and `deny-all` answer, and anything else, `approve`
   too, shows the page again; typed-ahead input is discarded before each one. Only after the last
   page is `approve` offered.
+  Every screen is drawn whole with its question while the terminal's echo and its signal keys are
+  off (`Tty::draw`); then what was typed is discarded, all that the kernel holds of it, both are put
+  back as they were, and only after that is the answer read. (What is still on
+  its way of a paste then comes after the discard, and a line of it that is an answer is taken as
+  one: THREAT_MODEL section 6, open, #662.) So nothing typed meanwhile shows among the rows, and a Ctrl-C or
+  Ctrl-Z typed then is thrown away; both work again at the question. Where echo cannot be turned off
+  nothing is drawn, and where that, the write or the way back fails nothing is read: the prompt is
+  denied. The question of a launch is drawn with its block in the same way, and such a failure
+  refuses the launch.
   The terminal's size is read again after every line typed: when it changed since the screen was
   printed, only a deny is taken, and the prompt starts again at its first page. A screen the
   terminal does not take denies the prompt. After the last page, and above every question asked

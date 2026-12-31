@@ -48,6 +48,7 @@ fn printed<T>(typed: &str, with: impl FnOnce(&mut Tty<'_>, &mut Out<'_>) -> T) -
     let mut terminal = Tty {
         input: &mut input,
         output: &mut shown,
+        quiet: &mut || Ok(()),
         flush: &mut || Ok(()),
         size: &mut || Size {
             columns: 100,
