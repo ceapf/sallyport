@@ -87,7 +87,7 @@ fn unhex(text: &str) -> Option<impl Iterator<Item = Option<u8>> + '_> {
     let (pairs, rest) = text.as_bytes().as_chunks::<2>();
     let bytes = pairs
         .iter()
-        .map(move |[high, low]| Some(digit(*high)? << 4 | digit(*low)?));
+        .map(move |[high, low]| Some(digit(*high)? * 16 + digit(*low)?));
     rest.is_empty().then_some(bytes)
 }
 

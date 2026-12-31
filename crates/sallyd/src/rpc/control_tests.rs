@@ -51,6 +51,8 @@ struct Fake {
     held: StdMutex<Option<Arc<tokio::sync::Notify>>>,
     /// Starts answer only once their client left.
     until_left: std::sync::atomic::AtomicBool,
+    /// Another session is there, so that none that is to be recorded may start.
+    others: std::sync::atomic::AtomicBool,
     /// What a stop of a listed session answers (`None`: stopped).
     stop_fails: StdMutex<Option<String>>,
     stopped: StdMutex<Vec<String>>,
@@ -115,7 +117,10 @@ impl SessionSet for Arc<Fake> {
         self.harnessed.lock().unwrap().iter().any(|h| h == id)
     }
 
-    fn may_start(&self, _: bool) -> Result<(), crate::session::NotAlone> {
+    fn may_start(&self, recorded: bool) -> Result<(), crate::session::NotAlone> {
+        if recorded && self.others.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(crate::session::NotAlone::Others);
+        }
         Ok(())
     }
 
