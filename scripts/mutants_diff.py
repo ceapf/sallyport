@@ -37,7 +37,7 @@ change, which a changed function no longer catches, shows only there.
 Variables of the outer `make` and of the environment that would narrow a run (MUTANTS_SHARD, a
 list of one file) do not reach the runs. A tree with changes that are not committed is refused, and
 so is a test module that the script cannot read or whose file it cannot find, a listed file that is
-gone, and a changed file under crates/ that is no UTF-8 text. The exit code is 1 if any run is red,
+gone, and a changed text under crates/ that is not UTF-8. The exit code is 1 if any run is red,
 2 if there is no plan. Tested by tests/scripts/mutants_diff_test.sh.
 """
 
@@ -205,22 +205,32 @@ def inline_tests(file: str, text: str) -> set[int]:
 
 def end_of(lines: list[str], number: int) -> int:
     """The index of the last line of the module that begins at `lines[number]`."""
-    if lines[number].rstrip().endswith("}"):
+    if lines[number].partition("//")[0].rstrip().endswith("}"):
         return number
     closing = ""
     for index in range(number + 1, len(lines)):
         line = lines[index]
-        if closing:
-            closing = "" if closing in line else closing
-        elif line.rstrip() == "}":
-            # rustfmt puts the module's own closing brace alone at the start of a line.
+        # rustfmt puts the module's own closing brace alone at the start of a line. A raw text over
+        # several lines may hold such a line too. So may an ordinary one, which is not seen here.
+        if not closing and line.rstrip() == "}":
             return index
-        elif not COMMENT_OR_BLANK.match(line) and (raw := RAW.search(line)):
-            # A raw text over several lines may hold such a line too.
-            quote = f'"{raw[1]}'
-            closing = "" if quote in line[raw.end() :] else quote
-    # Not found: what follows counts as tests, so that no change of a test passes for one of code.
+        if closing or not COMMENT_OR_BLANK.match(line):
+            closing = open_text(line, closing)
+    # Not found: what follows counts as tests, and a change there runs the file whole.
     return len(lines) - 1
+
+
+def open_text(line: str, closing: str) -> str:
+    """What closes the raw text that is open at the end of `line`; `closing`: at its start."""
+    while True:
+        if closing:
+            _, found, line = line.partition(closing)
+            if not found:
+                return closing
+        raw = RAW.search(line)
+        if not raw:
+            return ""
+        closing, line = f'"{raw[1]}', line[raw.end() :]
 
 
 def test_modules(tree: Tree, file: str, *, is_test: bool, by_path: bool) -> set[str]:
