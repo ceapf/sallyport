@@ -29,12 +29,12 @@ env:
 # The whole nightly holds at most 12 runners: `max-parallel` 1 in `mutants` and 10 in
 # `mutants-wide`, and the one of `loaded-repeat`. At most 20 jobs were seen running at once, and a
 # nightly without the limit held nearly all of them for hours while the checks of a pull request
-# queued. Every shard still runs; those over the limit wait for one to end. In the first 65 of these
-# jobs of the nightly of 30 Dec 2026 (run 52798814649) a sallyd shard took 79 minutes on average and
-# 103 at most, at 96 shards, and a core shard 38 on average. At 128 that is about 61 and 79. So all
-# of them take about 14 hours, and about 18 if every sallyd shard is as slow as that slowest one.
-# Whoever adds a job or a runner keeps the sum at 12, and the whole well under the day to the next
-# nightly.
+# queued. Every shard still runs; those over the limit wait for one to end. In the nightly of 30 Dec
+# 2026 (run 52798814649) a sallyd shard took 78 minutes on average and 104 at most, at 96 shards,
+# and a core shard 39 on average. At 128 a sallyd shard is about 60 and 80. All of them took 15
+# hours from first to last that night, and take about as long at 128; about 20 if every sallyd shard
+# is as slow as that slowest one. Whoever adds a job or a runner keeps the sum at 12, and the whole
+# well under the day to the next nightly.
 jobs:
   mutants:
     runs-on: ubuntu-24.04
@@ -82,18 +82,20 @@ jobs:
           if-no-files-found: ignore
   # The wider scope (CONTRIBUTING.md "Mutation scope"), zero survivors too. Only container-free
   # tests run per mutant, so no podman is needed. Each mutant rebuilds the crate and reruns its
-  # whole test set. core and sallyd are sized from the four nightlies of 24 to 27 Dec 2026 (runs
-  # 51626275951 to 52136666105). core: about 2500 mutants, its slowest job 48, 50, 60 and 58 minutes
-  # from start to end at 12 shards, so about 48 at 16. sallyd: about 5000 mutants, its slowest job
-  # 81, 124, 130 and at least 150 minutes at 48 shards; the limit cut that one after 99 of its 105
-  # mutants, none missed and none timed out, at 143 minutes of mutants, baseline included, so about
-  # 78 at 96. The first 45 of those took up to 103 minutes on 30 Dec 2026, over two-thirds of the
-  # limit, so there are 128 (above). cli 26 and shim 10 unsharded, as measured with the deny paths
-  # (above). The counts leave room for the round-robin split to shift by a third as mutants are
+  # whole test set. core is sized from the four nightlies of 24 to 27 Dec 2026 (runs 51626275951 to
+  # 52136666105), sallyd from those and the one of 30 Dec. core: about 2500 mutants, its slowest job
+  # 48, 50, 60 and 58 minutes from start to end at 12 shards, so about 48 at 16. sallyd: about 5000
+  # mutants, its slowest job 81, 124, 130 and at least 150 minutes at 48 shards; the limit cut that
+  # one after 99 of its 105 mutants, none missed and none timed out, at 143 minutes of mutants,
+  # baseline included, so about 78 at 96. The slowest of those took 104 minutes on 30 Dec 2026, over
+  # two-thirds of the limit, so there are 128 (above). cli: its one job took 47, 47, 45, 57 and 78
+  # minutes in the five nightlies from 26 to 30 Dec 2026 (runs 51970141639 to 52798814649), in which
+  # its mutants grew from 553 to 772, so about 42 at 2. shim: 12 to 18 minutes in the same five,
+  # unsharded. The counts leave room for the round-robin split to shift by a third as mutants are
   # added: under the job's limit, not under two-thirds of it. Mutant TIMEOUTs (#82) need the
   # 150-minute sallyd limit. Tests run under nextest's `mutants` profile, whose 30 s per-test limit
-  # ends a hung test long before the whole-mutant timeout (#82). `max-parallel` is this job's part of
-  # the nightly's 12 runners (above).
+  # ends a hung test long before the whole-mutant timeout (#82). `max-parallel` is this job's part
+  # of the nightly's 12 runners (above).
   mutants-wide:
     runs-on: ubuntu-24.04
     timeout-minutes: ${{ matrix.set == 'sallyd' && 150 || 90 }}
@@ -247,7 +249,8 @@ jobs:
           - { set: sallyd, shard: 126/128 }
           - { set: sallyd, shard: 127/128 }
           - { set: shim, shard: 0/1 }
-          - { set: cli, shard: 0/1 }
+          - { set: cli, shard: 0/2 }
+          - { set: cli, shard: 1/2 }
           - { set: keys, shard: 0/1 }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
