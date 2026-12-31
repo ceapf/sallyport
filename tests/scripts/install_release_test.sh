@@ -4,8 +4,8 @@
 # or a folder in the binary's place it installs nothing, and with a wrong sum it never opens the
 # archive. The download is https only, also after a redirect, with a size and a time limit and no
 # proxy of the caller's. A tool that it does not know is refused before anything is fetched. Also
-# checks that ci.yml takes both tools from it. No network: curl is a stand-in. Runs via
-# `make test-scripts`.
+# checks that ci.yml takes both tools from it, and images.yml cargo-nextest with ci.yml's version and
+# sum. No network: curl is a stand-in. Runs via `make test-scripts`.
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/../.." && pwd)"

@@ -323,11 +323,14 @@ fn text(out: &std::process::Output) -> String {
     )
 }
 
-/// Images of the store carrying `label=value`.
-fn labelled(label: &str) -> String {
-    let out = podman(&["images", "-a", "-q", "--filter", &format!("label={label}")]);
+/// Images of the store carrying `label=value`. None at all is `[]` there, so a lost answer panics
+/// and never reads as "none".
+fn labelled(label: &str) -> Vec<serde_json::Value> {
+    let filter = format!("label={label}");
+    let out = podman(&["images", "-a", "--format", "json", "--filter", &filter]);
     assert!(out.status.success(), "{}", text(&out));
-    String::from_utf8(out.stdout).unwrap()
+    serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|e| panic!("podman images gave no list ({e}): {}", text(&out)))
 }
 
 /// The sha256 of `body` (hex) and the pins line of the file `payload` holding it.
@@ -425,7 +428,8 @@ fn a_build_step_that_reaches_for_the_network_fails_and_a_fetched_input_builds() 
     assert!(t.contains("interfaces:lo,.\n"), "{t}");
     assert!(t.contains("bad address 'probe.invalid'"), "{t}");
     assert_eq!(b.lock(), None);
-    assert_eq!(labelled(&leg), "", "an image of the failed build is left");
+    let left = labelled(&leg);
+    assert!(left.is_empty(), "the failed build left an image: {left:?}");
 
     let body = b"the payload, fetched";
     let f = Build::new(

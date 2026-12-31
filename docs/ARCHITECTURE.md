@@ -1468,9 +1468,9 @@ request is `-32000` with `data`
     or standard error is a terminal that tells a width under 40 columns, nothing is started: exit
     1, before the manifest is read. One that does not tell its width counts as 40. A row can lack
     the mark where anything but `sally` moves the cursor (a key typed there included, #581, the
-    ordinary case with `--stdin`), on a terminal made narrower, and on one that does not tell its
-    width and has under 40 columns (THREAT_MODEL §6). A stream that is no terminal is written as it
-    came, with no mark.
+    ordinary case with `--stdin`), on a terminal made narrower, on one that tells a greater width
+    than it has, and on one that does not tell its width and has under 40 columns (THREAT_MODEL
+    §6). A stream that is no terminal is written as it came, with no mark.
   - `sally run --manifest <file> [--model <name|sha256>] "<task>"` is the CLI's use of a session
     with a harness: the manifest checked, the model looked up, the consent of a launch over both
     (MANIFEST_SPEC §1.2), a bound create with the two digests shown and the task, then
@@ -2004,7 +2004,7 @@ sequenceDiagram
     D->>LIB: promote the verified file (the tail only)
     alt any check fails
         LIB->>LIB: delete the partial (a short one is kept to resume)
-        D->>D: audit model.refuse(reason)
+        D->>D: audit model.refuse(reason, and the digest of the bytes on a mismatch)
         D-->>U: error with reason
     else ok
         LIB->>D: the gate: audit model.import (not written: nothing changes, no reply)
@@ -3454,7 +3454,8 @@ cache decides a gate, because a poisoned cache entry would print whatever versio
 Tools are built with `cargo install --locked --version <pinned>`, but for cargo-nextest in the
 `rust` and `redteam-part` jobs and cargo-fuzz in `fuzz-part`: there `scripts/install-release.sh`
 takes the project's own release binary, once its archive has the SHA-256 that `ci.yml` commits, and
-fails on any other sum):
+fails on any other sum. The `images` job of `images.yml` takes cargo-nextest the same way, with the
+same version and sum):
 
 | Job | Gate |
 |---|---|

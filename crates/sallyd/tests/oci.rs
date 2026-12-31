@@ -526,6 +526,21 @@ fn volumes_of(id: &str) -> Vec<String> {
     names.split_whitespace().map(str::to_owned).collect()
 }
 
+/// The listing behind every "nothing is left" takes "none" from podman's empty list alone. Control:
+/// a list of one is read.
+#[test]
+fn no_container_at_all_is_read_from_an_empty_list() {
+    assert_eq!(names_in(b"[]\n"), Vec::<String>::new());
+    assert_eq!(names_in(br#"[{"Names": ["sp-ws-a"]}]"#), ["sp-ws-a"]);
+}
+
+/// A listing whose output was lost fails; it does not read as "none".
+#[test]
+#[should_panic(expected = "podman ps gave no list")]
+fn a_lost_listing_of_containers_is_not_none() {
+    names_in(b"");
+}
+
 /// Whether volume `name` exists: `podman volume exists` exits 0 when it does and 1 when it does
 /// not; any other status is podman failing, which panics rather than reading as absent.
 fn volume_exists(name: &str) -> bool {

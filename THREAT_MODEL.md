@@ -623,7 +623,8 @@ G5 Get a denied action executed
 │                                                    and on one a row can lack the mark where
 │                                                    anything but `sally` moves the cursor (a key
 │                                                    typed there included, #581), on a terminal made
-│                                                    narrower, and on one that does not tell its
+│                                                    narrower, on one that tells a greater width than
+│                                                    it has, and on one that does not tell its
 │                                                    width and has under 40 columns; no decision is
 │                                                    asked in that terminal (`sally approve` runs
 │                                                    apart). `--tty`
@@ -642,6 +643,7 @@ G5 Get a denied action executed
 │                                                    RESIDUAL: a row can lack the mark where anything
 │                                                    but `sally` moves the cursor (a key typed there
 │                                                    included), on a terminal made narrower, on one
+│                                                    that tells a greater width than it has, on one
 │                                                    that does not tell its width and has under 40
 │                                                    columns, and behind a pipe to a terminal; §6]
 ├─ Drive the terminal of a harness's client (`sally run`) with what the harness writes
@@ -667,7 +669,8 @@ G5 Get a denied action executed
 │                                                    print lines that look like its client's own; a
 │                                                    row can lack the mark where anything but `sally`
 │                                                    moves the cursor (a key typed there included,
-│                                                    #581), on a terminal made narrower, and on one
+│                                                    #581), on a terminal made narrower, on one that
+│                                                    tells a greater width than it has, and on one
 │                                                    that does not tell its width and has under 40
 │                                                    columns; one connection may watch
 │                                                    after its harness has ended; OPEN: what is typed

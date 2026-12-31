@@ -63,9 +63,9 @@ two="$out"
 expect 0 "fuzz/, part 3" "" list 3
 [ "$(printf '%s\n' "$one" "$two" "$out" | sort)" = "$(cd "$root/fuzz/fuzz_targets" && grep -l 'fuzz_target!' ./*.rs | sed 's|^\./||; s|\.rs$||' | LC_ALL=C sort)" ] ||
   bad "fuzz/: the parts are not every target once"
-# Each starts from its folder of seeds, and a run fails without one. A local run makes the folder, so
-# what is committed counts.
-unseeded="$(comm -23 <(printf '%s\n' "$one" "$two" "$out" | LC_ALL=C sort) \
+# Each starts from its folder of seeds, and a run fails without one. The folder may be there on a
+# machine that has fuzzed before, so what is committed counts.
+unseeded="$(LC_ALL=C comm -23 <(printf '%s\n' "$one" "$two" "$out" | LC_ALL=C sort) \
   <(git -C "$root" ls-files fuzz/corpus | cut -d/ -f3 | LC_ALL=C sort -u))"
 [ -z "$unseeded" ] || bad "fuzz/corpus/ has no committed seed for: $unseeded"
 fuzz="$tmp/fuzz"

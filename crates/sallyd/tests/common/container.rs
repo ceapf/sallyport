@@ -1894,7 +1894,7 @@ fn listed_names() -> Vec<String> {
 }
 
 /// The names in what `podman ps --format json` printed; panics on anything but its list.
-fn names_in(listed: &[u8]) -> Vec<String> {
+pub fn names_in(listed: &[u8]) -> Vec<String> {
     let all: Vec<serde_json::Value> = serde_json::from_slice(listed)
         .unwrap_or_else(|e| panic!("podman ps gave no list ({e}): {listed:?}"));
     let names = all.iter().flat_map(|c| {
