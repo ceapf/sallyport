@@ -46,8 +46,11 @@ impl RecordFile {
     /// [`FileError`]; a name that is taken, by a link too, is one.
     pub(super) fn create(session: &Path, header: &[u8]) -> Result<Self, FileError> {
         let path = session.join(FILE);
-        let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW;
-        let file = fd::open(&path, flags, Mode::RUSR | Mode::WUSR)
+        let flags = OFlags::WRONLY
+            .union(OFlags::CREATE)
+            .union(OFlags::EXCL)
+            .union(OFlags::NOFOLLOW);
+        let file = fd::open(&path, flags, Mode::RUSR.union(Mode::WUSR))
             .map_err(|e| FileError::Io("the recording's file could not be made", e.into()))?;
         let mut made = Self {
             file: File::from(file),
