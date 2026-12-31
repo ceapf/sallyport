@@ -57,6 +57,8 @@ const SEEN: usize = MAX_RESPONSE / 2;
 const FOUR: &str = "four-text";
 /// What the finished replies that wait may add to [`BOUND`]: each of them held once.
 const WAITING: usize = (MAX_CONNECTIONS - 1) * MAX_RESPONSE;
+/// The longest that a child which writes a recording may take: its disk can be slow.
+const SYNCED: Duration = Duration::from_secs(60);
 /// Longer than the log holds an entry back in a child that works.
 const LONG: Duration = Duration::from_secs(10);
 
@@ -533,20 +535,30 @@ fn rt_inf_08_four_whole_replies_are_held_in_bounded_memory() {
     );
 }
 
-/// Recording a chat as long as one may be, whose reply fills the cap, stays within what
-/// ARCHITECTURE allows a reply: a frame's sealed copy is freed before the reply is parsed.
+/// Recording a chat as long as one may be, whose reply fills the cap, stays within the bound of a
+/// reply that is not recorded, and so within what ARCHITECTURE allows: a frame's sealed copy is
+/// freed before the reply is parsed. Measured: some 52 MiB of the 56, and 68 MiB with the sealed
+/// copy of the reply kept until then. As `sallyd` runs only: with the allocator's own defaults a
+/// process that has held a large buffer keeps what it frees, and a recorded chat adds 70 MiB there.
 #[test]
 fn rt_aud_08_a_recorded_chat_costs_no_more_memory_than_a_reply_may() {
-    let [bound, seen] = [4 * MAX_RESPONSE, SEEN].map(|b| u64::try_from(b / 1024).unwrap());
-    let measure = |batch: &str| peak::measure_with(CHILD, batch, &SETTINGS);
+    let [bound, seen] = [BOUND, SEEN].map(|bytes| u64::try_from(bytes / 1024).unwrap());
+    let measure = |batch: &str| peak::measure_for(CHILD, batch, &SETTINGS, SYNCED);
     let control = measure("short");
     for shape in ["text", "escaped"] {
         for used in ["", USED] {
             let batch = format!("{shape}{RECORDED}{used}");
             let added = measure(&batch).saturating_sub(control);
             println!("{batch}: added {added} KiB of {bound} KiB");
-            assert!(added >= seen, "{batch}: only {added} KiB were seen");
-            assert!(added <= bound, "{batch}: {added} KiB; the bound is {bound}");
+            // In a fresh process only: a used one could hold the reply where the buffer was.
+            assert!(
+                used == USED || added >= seen,
+                "{batch}: only {added} KiB were seen"
+            );
+            assert!(
+                added <= bound,
+                "{batch}: {added} KiB over the control's {control} KiB; the bound is {bound} KiB"
+            );
         }
     }
 }

@@ -256,6 +256,14 @@ async fn nothing_prints_a_key() {
     assert!(!printed.contains("7, 7"), "{printed}");
 }
 
+/// The key's place is wiped when it is dropped: this does not build with a type there that is not.
+#[test]
+fn a_dropped_key_is_wiped() {
+    fn wiped_when_dropped<T: zeroize::ZeroizeOnDrop>(_: &T) {}
+    let start = start();
+    wiped_when_dropped(&*start.key.0);
+}
+
 /// `sallyd` writes recordings and never opens one: no source of the product names the half that
 /// does. Control: the tests here do, and the same search finds them.
 #[test]
