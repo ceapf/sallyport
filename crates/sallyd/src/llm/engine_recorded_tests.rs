@@ -144,6 +144,28 @@ async fn both_frames_are_the_exact_bytes() {
     assert_eq!(told(&chat), Some(want));
 }
 
+/// The `llm.response` of a recorded chat names that chat's frames. Control: that of a chat which
+/// has none in the file does not, on the same server.
+#[tokio::test]
+async fn a_chats_entry_names_its_own_frames() {
+    let mut r = rig("entry").await;
+    let recorded = chat("hi");
+    let asking = r.ask(&recorded);
+    let (mut conn, _) = r.asked().await;
+    conn.write_all(whole("ok").as_bytes()).await.unwrap();
+    soon(asking).await.unwrap().unwrap();
+    let frames = told(&recorded);
+    assert!(frames.is_some());
+    let (sink, record) = recorder("s-1");
+    let server = super::super::chat::Door::socket(record);
+    for (chat, frames) in [(&recorded, frames), (&chat("not recorded"), None)] {
+        let entry = server.of(chat).response(Some(200), json!({}));
+        assert!(server.append(entry).await);
+        let said = sink.last("llm.response");
+        assert_eq!(said.get("recorded").cloned(), frames, "{said}");
+    }
+}
+
 /// The recording adds nothing and takes nothing away: the engine is sent the same bytes, head
 /// included, and the asker gets the same reply, as with a backend that records nothing.
 #[tokio::test]
