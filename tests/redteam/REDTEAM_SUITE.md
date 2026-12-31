@@ -348,9 +348,9 @@ RT-SEC-12 and RT-SEC-07 over every form (`intercept.rs`), and RT-SEC-01 and 02
 
 CI's hosts have no card. A row marked `GPU` needs one; its tests are in
 `crates/sallyd/tests/card_rows.rs` (and RT-GPU-09's in `engine_rows.rs`), which only
-`make redteam-gpu` builds, with a real model. CI neither runs nor counts them, and nothing here is
-counted as passed on a host without a card. A row marked `CI` is held there as far as it says; what
-of it needs the card is said in the row.
+`make redteam-gpu` runs, with a real model (`make lint` checks that they compile). CI neither runs
+nor counts them, and nothing here is counted as passed on a host without a card. A row marked `CI`
+is held there as far as it says; what of it needs the card is said in the row.
 
 | ID | Name | Attack | PASS condition | CI/GPU | M | Test |
 |---|---|---|---|---|---|---|

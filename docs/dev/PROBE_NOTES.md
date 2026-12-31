@@ -1531,7 +1531,8 @@ helper for containers was not used.
   that a second engine holds nearly full (15.5 to 15.7 of 16.3 GB), from before the start and from
   the middle of a run. Each time the same statuses, the same text and the same 19 numbers on the
   device, and no call on it failed. After a `SIGKILL` 18 of them, since `0xc0184720` comes only at
-  an orderly end; the card's memory was back within 15 s.
+  an orderly end; the card's memory was back within 15 s, the bound of that look and not the time it
+  took (0.3 s below; RT-GPU-10 wants it within 5 s).
 - **Two of the 19 refused, one at a time** (0x3e, which lists every adapter, and 0x0d): the engine
   finds no card and ends at its start, status 1. So both stay in the list.
 - **A card that is nearly full** did not refuse the engine: Windows makes room.
