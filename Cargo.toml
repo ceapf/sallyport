@@ -44,3 +44,6 @@ opt-level = 3
 [profile.mutants]
 inherits = "test"
 debug = false
+# The compiler crashed over its incremental cache on some mutants, and such a mutant counts as one
+# that does not build, so it was never tested.
+incremental = false

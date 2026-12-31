@@ -568,6 +568,27 @@ fn the_mutants_config_holds_only_the_known_keys() {
     assert_eq!(keys, ["exclude_re", "profile", "test_tool"]);
 }
 
+/// The profile that every mutant is built with has the incremental cache off: a mutant on which
+/// the compiler crashes over that cache is counted as one that does not build, and is not tested.
+/// `CARGO_INCREMENTAL` and `CARGO_PROFILE_MUTANTS_INCREMENTAL` win over the profile, so neither
+/// stands where the mutation runs are started.
+#[test]
+fn a_mutant_is_built_without_the_incremental_cache() {
+    let config: toml::Value = toml::from_str(&config_text()).unwrap();
+    let name = config["profile"].as_str().expect("a profile's name");
+    let text = std::fs::read_to_string(root().join("Cargo.toml")).unwrap();
+    let cargo: toml::Value = toml::from_str(&text).unwrap();
+    let cache = cargo["profile"][name].get("incremental");
+    assert_eq!(cache.and_then(toml::Value::as_bool), Some(false));
+    for file in ["Makefile", ".github/workflows/nightly.yml"] {
+        let text = std::fs::read_to_string(root().join(file)).unwrap();
+        assert!(
+            !text.contains("INCREMENTAL"),
+            "{file} overrides the profile's incremental cache"
+        );
+    }
+}
+
 /// Block comments nest, so the tail of an outer one stays blank (its `|` adds no operand,
 /// its `{` opens no body) and `/*/` does not close one.
 #[test]
