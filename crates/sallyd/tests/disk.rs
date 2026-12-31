@@ -829,7 +829,15 @@ fn rt_ag_09_no_unpause_thaws_what_the_floor_froze() {
         drop(between);
         let hog = Fill::at(x.f.root.join("hog"));
         hog.down_to(floor + PACED_ROOM);
-        until("a held measurement", || gates.noted("pause held") > 0).await;
+        until("a held measurement", || {
+            // Then something else filled this disk past the floor, and the freeze is the floor's.
+            assert!(
+                !scope.asked(),
+                "the floor acted before a held measurement was seen"
+            );
+            gates.noted("pause held") > 0
+        })
+        .await;
         assert!(scope.frozen() && !scope.asked(), "control: podman's pause");
         let unpaused = gates.noted("unpause done");
 
