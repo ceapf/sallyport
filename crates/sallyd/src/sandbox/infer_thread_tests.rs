@@ -441,9 +441,16 @@ async fn a_held_thread_is_counted_until_it_ends() {
     open.send(()).unwrap();
     r.counted.ended().await;
     assert_eq!(sessions.threads_left(), 0);
-    let log = r.counted.log();
+    // The thread writes its line after it is counted no more.
     let told = "an infer.sock thread that its instance had left behind has ended";
-    assert!(log.contains(told) && log.contains("s-1"), "{log}");
+    let said = async {
+        while !r.counted.log().contains(told) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let said = tokio::time::timeout(LONG, said).await;
+    let log = r.counted.log();
+    assert!(said.is_ok() && log.contains("s-1"), "{log}");
 }
 
 /// A panic on the thread is one crash, named after the socket; whoever asks is told that the
