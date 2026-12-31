@@ -1523,6 +1523,18 @@ helper for containers was not used.
   with 25: the same three answers, byte for byte, as without it. Calls that the driver knows and
   answers with 14 when they carry no argument (`LX_DXQUERYCLOCKCALIBRATION`, `LX_DXENUMADAPTERS2`)
   get 38 under it. A listed number with the upper 32 bits set still passes, as in the kernel.
+- **The same filter over longer work** (2026-12-31, the device by the `--mount` above, 8
+  processors, a memory limit of 3.7 GiB, chats streamed with tools; each run without the filter and
+  with it): a chat to the end of a context of 8192 and one to the end of 32,768; a prompt longer
+  than the context (400), a schema of an unknown type (500) and a chat after both; a client that
+  leaves after 40 pieces, and a chat after it; two chats with ten idle minutes between them; a card
+  that a second engine holds nearly full (15.5 to 15.7 of 16.3 GB), from before the start and from
+  the middle of a run. Each time the same statuses, the same text and the same 19 numbers on the
+  device, and no call on it failed. After a `SIGKILL` 18 of them, since `0xc0184720` comes only at
+  an orderly end; the card's memory was back within 15 s.
+- **Two of the 19 refused, one at a time** (0x3e, which lists every adapter, and 0x0d): the engine
+  finds no card and ends at its start, status 1. So both stay in the list.
+- **A card that is nearly full** did not refuse the engine: Windows makes room.
 - **What the driver's libraries look for and did not find in the image:** `/.nv/` (settings and a
   compute cache, below `HOME`, which is `/`),
   `/etc/nvidia/nvidia-application-profiles-rc` and `.d`,
