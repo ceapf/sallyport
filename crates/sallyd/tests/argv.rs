@@ -1756,8 +1756,9 @@ fn barred_options(command: &[String]) -> Vec<&str> {
 /// command ARCHITECTURE §3.3 shows, with this launch's context and threads put in. No option
 /// that serves other models, writes slots to disk or turns the web interface on is among them.
 /// RT-GPU-14: the command on the graphics card is this one with the words that place the model
-/// there, by hand too. Control, in-test: the same scan finds each such option once it is spliced in, alone or with
-/// its value in the same word.
+/// there, by hand too.
+/// Control, in-test: the same scan finds each such option once it is spliced in, alone or with its
+/// value in the same word.
 #[test]
 fn rt_sup_03_the_engines_command_is_the_one_written_by_hand() {
     const BY_HAND: &str = "llama-server --host /run/sallyport/infer.sock \

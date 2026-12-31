@@ -359,16 +359,17 @@ pub enum Leaves {
     /// After [`STAYS`] seconds, whatever it had by then.
     OnTime,
     /// Once it has the stream's first event. An engine on the graphics card can be done with a long
-    /// reply before any fixed time is over.
+    /// reply before any fixed time is over, so the same reply is shown to last long enough before
+    /// ([`outlasts`]).
     Begun,
 }
 
 /// Leg: a harness on `image` that leaves in the middle of a long reply, as `leaves` says and
 /// through the relay in its own container, frees the engine: the next chat is answered inside
 /// `next`, which the rest of the reply must outlast. Controls: the harness had a part of the stream
-/// before it left, as `proof` shows; and an engine whose reply nobody timed, the bundled one, is
-/// asked for the same words before, which are not over after `next` ([`outlasts`]). When its client
-/// began and when it had left, on the kernel's clock ([`uptime`]).
+/// before it left, as `proof` shows; and with [`Leaves::Begun`] the engine is asked for the same
+/// words before, and is not done with them `next` after the first event ([`outlasts`]). When its
+/// client began and when it had left, on the kernel's clock ([`uptime`]).
 pub async fn is_freed_by_a_harness_that_leaves(
     x: &Lx,
     s: &SessionInfo,
@@ -381,7 +382,8 @@ pub async fn is_freed_by_a_harness_that_leaves(
     let mut long = chat("Count from one to one thousand, in words.", true);
     let timed = matches!(leaves, Leaves::Begun);
     if timed {
-        // The most probable words, the same each time: the control speaks for the reply that is left.
+        // The most probable words, as good as the same each time, so that the control speaks for the
+        // reply that is left.
         long["temperature"] = json!(0);
     }
     let chat = wget_chat(&long);
@@ -391,12 +393,10 @@ pub async fn is_freed_by_a_harness_that_leaves(
     // Killed in the middle of the stream.
     let client = match leaves {
         Leaves::OnTime => format!("timeout {STAYS} {chat}"),
-        // By a file: the harness's filter refuses to make a fifo. 30 s at most, then the proof fails.
-        Leaves::Begun => format!(
-            "{chat} >/tmp/stream & n=0; \
-             until grep -q '^data: .*}}$' /tmp/stream || [ $((n += 1)) -gt 300 ]; do sleep 0.1; done; \
-             kill $!; wait; cat /tmp/stream"
-        ),
+        Leaves::Begun => {
+            let begun = begun(&chat, "/tmp/stream");
+            format!("{begun}; kill $!; wait; cat /tmp/stream")
+        }
     };
     let script = format!(
         "echo \"began $(cat /proc/uptime)\"; {client}; echo; echo \"left $(cat /proc/uptime)\""
@@ -414,7 +414,9 @@ pub async fn is_freed_by_a_harness_that_leaves(
     assert!(began.elapsed() < next, "{:?}", began.elapsed());
     let entries = x.events.all();
     let mut replies = entries.iter().filter(|(e, _)| e == "llm.response");
-    for _ in 0..=usize::from(timed) {
+    // The control's client left too.
+    let clients = if timed { 2 } else { 1 };
+    for _ in 0..clients {
         let left = replies.next().unwrap();
         assert_eq!(left.1["peer_gone"], true, "{left:?}");
     }
@@ -422,15 +424,32 @@ pub async fn is_freed_by_a_harness_that_leaves(
     stamps
 }
 
-/// Control: the streamed reply to the harness's command `chat` is not over after `next` and a second,
-/// in which its client may still start; then the client leaves.
+/// The shell's words that start `chat`, its reply going to `file`, and wait for the reply's first
+/// event. By a file: the harness's filter refuses to make a fifo. 30 s at most, then the proof fails.
+fn begun(chat: &str, file: &str) -> String {
+    format!(
+        "{chat} >{file} & n=0; \
+         until grep -q '^data: .*}}$' {file} || [ $((n += 1)) -gt 300 ]; do sleep 0.1; done"
+    )
+}
+
+/// Control: the streamed reply to the harness's command `chat` is not over `next` and a second after
+/// its first event, and its client still reads it then: neither the engine nor anything between
+/// them has ended it. The second is for what the test itself needs from the event to the next chat.
+/// Then the client leaves.
 async fn outlasts(harness: &str, chat: &str, next: Duration, proof: Proof) {
-    let client = format!("timeout {} {chat}", next.as_secs() + 1);
-    let (_, got) = within(harness, &client).await;
+    let (begun, wait) = (begun(chat, "/tmp/control"), next.as_secs() + 1);
+    // Without a first event nothing is timed, and nothing is shown.
+    let script = format!(
+        "{begun}; grep -q '^data: .*}}$' /tmp/control || exit 1; \
+         sleep {wait}; kill $! && echo 'still read'; wait; cat /tmp/control"
+    );
+    let (_, got) = within(harness, &script).await;
     assert!(proof.holds_streamed(&got), "control: {proof:?}: {got}");
     assert!(
-        !got.contains("[DONE]"),
-        "control: the whole reply took less than {next:?}: {got}"
+        got.starts_with("still read\n") && !got.contains("[DONE]"),
+        "control: the reply was over, or its client had ended, within {next:?} and a second of its \
+         first event: {got}"
     );
 }
 
