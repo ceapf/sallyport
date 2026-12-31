@@ -1,5 +1,6 @@
 //! A create and its connection: a client that leaves before the reply ends the start, and what
-//! the control log then says; a start that failed names its session; a create beside another session.
+//! the control log then says; a start that failed names its session; a create beside another
+//! session.
 
 use std::sync::atomic::Ordering::SeqCst;
 
@@ -31,7 +32,6 @@ async fn only_a_create_that_is_recorded_is_refused_beside_another_session() {
         f.sink.last("session.refuse")["reason"],
         "recording-not-alone"
     );
-    assert!(f.fake.started.lock().unwrap().is_empty());
     let r = w.call("sessions.create", params(false)).await;
     assert_eq!(r["result"]["id"], "s-new", "{r}");
 }

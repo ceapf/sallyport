@@ -374,9 +374,13 @@ fn rt_aud_08_a_recorded_session_lives_alone() {
         assert_eq!(why, "stop-failed", "control: {r}");
         assert_eq!(c.reg.list().len(), 1, "control: it is listed");
         // Not `refused`: the removal's tries may write entries of their own meanwhile.
+        let before = folders(&c);
         let r = w.call("sessions.create", plain.clone()).await;
         let why = &r["error"]["data"]["reason"];
         assert_eq!(why, "recorded-session-live", "{r}");
+        let told = all(&c, "session.refuse").pop().unwrap();
+        assert_eq!(told["reason"], "recorded-session-live", "{told}");
+        assert_eq!(folders(&c), before);
         std::fs::remove_file(dir.join("stuck")).unwrap();
         let gone = || c.reg.list().is_empty();
         until_done(&c.x, "the recorded session's end", gone).await;
