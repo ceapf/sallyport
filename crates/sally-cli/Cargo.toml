@@ -28,9 +28,10 @@ sally-core = { path = "../sally-core", version = "0.1.0" }
 # The control socket's wire types, shared with sallyd.
 sally-proto = { path = "../sally-proto", version = "0.1.0" }
 # `net`: SO_PEERCRED, the socket's owner checked before a byte is sent; `termios`: tcflush of
-# typed-ahead input before each approval answer; `process`: the own uid;
+# typed-ahead input before each approval answer; `event`: a wait for the end of a paste before that
+# answer and at the prompt for a secret; `process`: the own uid;
 # `fs`: `sally doctor`'s statfs of /sys/fs/cgroup; `rand`: getrandom(2) for a session's key.
-rustix = { version = "1.1.6", default-features = false, features = ["fs", "net", "process", "rand", "std", "termios"] }
+rustix = { version = "1.1.6", default-features = false, features = ["event", "fs", "net", "process", "rand", "std", "termios"] }
 # `sally secrets set`: the plaintext value is wiped from the CLI's buffers;
 # already in the tree through sally-core.
 zeroize = { version = "1.9.1", default-features = false, features = ["alloc"] }
@@ -40,9 +41,8 @@ thiserror = "2.0.21"
 
 [dev-dependencies]
 # `pty`: a pseudo-terminal pair, so the no-echo prompt of `secrets set` is tested on a real
-# terminal; `event`: a wait on that terminal that ends (features of the crate above, not a new
-# dependency).
-rustix = { version = "1.1.6", default-features = false, features = ["event", "pty", "termios"] }
+# terminal (a feature of the crate above, not a new dependency).
+rustix = { version = "1.1.6", default-features = false, features = ["pty", "termios"] }
 # RT-AUD-01 through the binary: a log that rotates needs a clock set by hand, and the audit
 # writer's `Clock` returns a jiff `Timestamp` (already in the tree through sally-core).
 jiff = { version = "0.2.42", default-features = false, features = ["std"] }

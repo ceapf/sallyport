@@ -563,6 +563,11 @@ storage read first, state re-checked before and after each call), unless it says
   smaller ones). (kernel 6.18, Dec 2026; pinned by
   `the_rest_of_a_pasted_block_longer_than_the_line_buffer_is_discarded` and
   `a_long_paste_before_the_prompt_is_not_the_value`)
+- A paste that is read with `poll` and `tcflush` in turn, line mode off, has no gap of 1 ms: the
+  longest was 0.67 ms, of 64 KiB (ten times) and 1 MiB (five times), in one write and in pieces of
+  4096, 1000 and 64 bytes, and 0.18 ms through tmux 3.4. A wait of 100 ms is more than a hundred
+  times that. In line mode `poll` tells of input only once a line has ended. (kernel 6.18, Dec 2026;
+  pinned by `a_long_stretch_without_a_newline_is_discarded_to_its_end`)
 
 - In a `--network=none` sandbox: TCP/UDP to public addresses → ENETUNREACH; raw sockets → EPERM;
   ICMP ping sockets → EACCES at creation (`ping_group_range`); inference role → ENOSYS (seccomp).

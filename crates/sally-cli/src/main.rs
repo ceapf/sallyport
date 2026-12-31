@@ -240,7 +240,7 @@ enum AuditCmd {
 enum SecretsCmd {
     /// Store a secret. The value comes from stdin, or from a prompt that does not echo (up to
     /// 4094 bytes; longer values on stdin). Ctrl-C cancels the prompt; if the terminal is ever
-    /// left without echo, `stty echo isig` brings it back, and Ctrl-C with it.
+    /// left without echo, `stty echo isig icanon` brings it back, and Ctrl-C with it.
     Set {
         /// The name: 1-64 characters of A-Z, 0-9 and _, starting with a letter.
         name: String,

@@ -235,7 +235,7 @@ fn block_or_refusal(
 /// ([`Tty::draw`]), and takes the answer ([`answered_yes`]). A terminal that is too narrow for
 /// marked rows would break them itself, just above the question: nothing is shown there, and the
 /// launch is refused on `err`. So it is where the terminal could not be set for the drawing or put
-/// back after it, or did not take all of it: nothing is read then.
+/// back after it, or did not take all of it, and where input kept coming: nothing is read then.
 fn ask(lines: &[String], terminal: &mut Tty<'_>, err: &mut dyn Write) -> Result<(), u8> {
     let size = (terminal.size)();
     check_width(size, err)?;
@@ -252,7 +252,16 @@ fn ask(lines: &[String], terminal: &mut Tty<'_>, err: &mut dyn Write) -> Result<
         return started(answered_yes(terminal), err);
     };
     let what = match at {
-        Drawn::Nothing | Drawn::Whole => "could not be set for the question, or set back",
+        Drawn::Nothing => "could not be set for the question",
+        Drawn::Whole => {
+            // In one write: what is still typed shows again by now, and would stand in it.
+            let said = format!(
+                "sally: the terminal could not be made ready for the answer: {e}; not started; \
+                 what was typed or pasted may reach the shell\n"
+            );
+            let _ = err.write_all(said.as_bytes());
+            return Err(EXIT_REFUSED);
+        }
         Drawn::Begun => "did not take what the launch grants",
         Drawn::Block => return started(false, err),
     };
@@ -268,7 +277,7 @@ enum Drawn {
     Begun,
     /// The block, without the whole question.
     Block,
-    /// All of it: the terminal could not be set back.
+    /// All of it: the input could not be discarded to its end, or the terminal not set back.
     Whole,
 }
 
@@ -455,8 +464,8 @@ pub fn digest(text: &str) -> Digest {
 
 /// Reads the answer to [`QUESTION`], which stands on `t`: `true` only for a line that is exactly
 /// `yes` after trimming. The end of input, a failed read and a line over [`MAX_ANSWER`] bytes are
-/// `false`. After any answer but `yes`, what is left of the input is discarded, so a refused paste
-/// does not reach the shell after `sally` exits.
+/// `false`. After any answer but `yes`, what has arrived of the input is discarded, so a refused paste
+/// does not reach the shell after `sally` exits, but for what is still on its way of a long one.
 fn answered_yes(t: &mut Tty<'_>) -> bool {
     let mut line = Vec::new();
     let read = (&mut *t.input)

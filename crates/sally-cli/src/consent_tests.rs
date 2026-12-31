@@ -116,8 +116,12 @@ fn a_launch_is_refused_on_a_terminal_that_cannot_be_set() {
         };
         assert_eq!(on_screen(&output), shown);
         assert_eq!(flushes.get(), usize::from(quiet_works));
-        let says = "sally: the terminal could not be set for the question, or set back: tcsetattr \
-                    failed; not started\n";
+        let says = if quiet_works {
+            "sally: the terminal could not be made ready for the answer: tcsetattr failed; not \
+             started; what was typed or pasted may reach the shell\n"
+        } else {
+            "sally: the terminal could not be set for the question: tcsetattr failed; not started\n"
+        };
         assert_eq!(String::from_utf8(err).unwrap(), says);
     }
 }

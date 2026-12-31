@@ -1128,7 +1128,8 @@ fn a_prompt_is_denied_on_a_terminal_that_cannot_be_quiet() {
     assert_eq!(f.decides().len(), 1);
     assert_eq!(f.decides()[0]["decision"], "deny");
     let shown = String::from_utf8(output).unwrap();
-    assert_eq!(shown, "\nno terminal input: denied p1\n");
+    let why = "the terminal: tcsetattr failed; what was typed or pasted may reach the shell";
+    assert_eq!(shown, format!("\n{why}\n\nno terminal input: denied p1\n"));
 }
 
 /// The steps of a drawing, in their order, and which of them are left out behind one that fails: a
@@ -1401,9 +1402,8 @@ fn shown_until_questions(
 /// `on_terminal` discards the terminal's input before each read. Two prompts;
 /// `deny` answers the first, and an `approve` typed in the same write waits in the terminal
 /// until the second is asked. Without the discard the second prompt is approved; with it, the
-/// terminal's hang-up denies it. The first `deny` is typed a while after its question shows, so
-/// it is not discarded by that question's own flush (on a starved machine it could be, and the
-/// test then fails; it never passes falsely). The pty is in canonical mode, where a read returns
+/// terminal's hang-up denies it. The first `deny` is typed once the signal keys are on again, so
+/// behind that question's own flush. The pty is in canonical mode, where a read returns
 /// at most one line, so this does not guard the one-byte reads. It shows that something discards;
 /// that the last discard before the read does is shown by `tests/quiet.rs` and
 /// `a_real_terminal_is_quiet_until_the_flush`.
@@ -1428,8 +1428,13 @@ fn on_a_real_terminal_input_typed_ahead_of_a_question_is_discarded() {
     });
     let mut shown = Vec::new();
     shown_until_questions(&mut controller, &mut shown, 1);
-    // The read waits behind the question's flush: type after it.
-    std::thread::sleep(Duration::from_millis(300));
+    // The read waits behind the question's flush, which turns the signal keys on again: type then.
+    let end = std::time::Instant::now() + RUN_WAIT;
+    let modes = || rustix::termios::tcgetattr(&controller).unwrap().local_modes;
+    while !modes().contains(LocalModes::ISIG) {
+        assert!(std::time::Instant::now() < end, "the answer is not read");
+        std::thread::sleep(Duration::from_millis(5));
+    }
     controller.write_all(b"deny\napprove\n").unwrap();
     let text = shown_until_questions(&mut controller, &mut shown, 2);
     assert!(text.contains("deny: p1"), "{text}");

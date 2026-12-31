@@ -5,6 +5,8 @@
 
 mod common;
 
+use std::io::Write as _;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use common::terminal::{Home, OnTerminal, QUESTION, WAIT};
@@ -94,8 +96,8 @@ fn at_the_question(t: &OnTerminal, asks: &Asks) {
 }
 
 /// A paste that is longer than the kernel's line buffer (4095 bytes), made while the question is
-/// drawn, with a line behind it that would be the answer: none of it is shown or read. Without the
-/// discard of what waits behind the buffer that line answers the question.
+/// drawn, with a line behind it that would be the answer: none of it is shown or read. A discard that
+/// empties the buffer alone would leave that line.
 #[test]
 fn a_long_paste_while_a_question_is_drawn_does_not_answer_it() {
     let h = Home::new("quiet-p");
@@ -116,6 +118,166 @@ fn a_long_paste_while_a_question_is_drawn_does_not_answer_it() {
             sent(&f, asks.sends);
         }
     }
+}
+
+/// Pastes 64 KiB of lines that hold the answer of `asks`, in pieces of `piece` bytes, from a thread
+/// of its own: the terminal has no room for all of it before `sally` discards.
+fn paste(t: &OnTerminal, asks: &Asks, piece: usize) -> std::thread::JoinHandle<()> {
+    let mut controller = t.controller();
+    let text = format!("{:>64}", asks.answer).repeat(1024);
+    std::thread::spawn(move || {
+        for part in text.as_bytes().chunks(piece) {
+            controller.write_all(part).unwrap();
+        }
+    })
+}
+
+/// A paste that is longer than the terminal has room for is discarded to its end: none of its lines,
+/// each of which would be the answer, is taken as one. For a launch it is made as `sally` starts, and
+/// for `sally approve` while no prompt is there; either way it waits for the next question, and goes
+/// on arriving once that one discards. The question then takes the answer that is typed at it.
+#[test]
+fn a_paste_longer_than_the_terminal_holds_does_not_answer_a_question() {
+    let h = Home::new("quiet-l");
+    let [launch, screen] = both(&h, 'l');
+    for piece in [65_536, 1000] {
+        let f = daemon(&launch.tag);
+        let mut t = OnTerminal::spawn(&f, &h, &launch.args, "", Some(80));
+        let pasted = paste(&t, &launch, piece);
+        not_answered(&f, &mut t, &launch, pasted, piece);
+
+        let f = later(&screen.tag);
+        let mut t = OnTerminal::spawn(&f, &h, &screen.args, "", Some(80));
+        sent(&f, "approvals.watch");
+        let pasted = paste(&t, &screen, piece);
+        not_answered(&f, &mut t, &screen, pasted, piece);
+    }
+}
+
+/// The question of `asks` stands, unanswered by `pasted`, and takes an answer.
+fn not_answered(
+    f: &Fake,
+    t: &mut OnTerminal,
+    asks: &Asks,
+    pasted: std::thread::JoinHandle<()>,
+    piece: usize,
+) {
+    let at = format!("{}, {piece}", asks.tag);
+    at_the_question(t, asks);
+    std::thread::sleep(Duration::from_millis(300));
+    let screen = t.shows("");
+    assert!(screen.ends_with(asks.question), "{at}: {screen:?}");
+    assert!(!f.methods().iter().any(|m| m == asks.sends), "{at}");
+    assert!(pasted.is_finished(), "{at}: not discarded to its end");
+    pasted.join().unwrap();
+    t.answer(asks.answer);
+    sent(f, asks.sends);
+}
+
+/// Input that goes on without a pause is no answer, though each line of it would be one: after 5 s
+/// the launch is refused and the prompt denied, the reason is said, and the terminal is as it was.
+/// On a busy machine the typing itself may pause for as long as `sally` waits, and then a line of it
+/// is an answer by right: such a run shows nothing and is made again, twice at most.
+#[test]
+fn input_that_never_pauses_is_no_answer() {
+    let h = Home::new("quiet-n");
+    let mut wrong = Vec::new();
+    // Letters of no other test: they name the fake's folder.
+    for test in ['n', 'r', 's'] {
+        wrong = never_pauses(&h, test);
+        // 100 ms is the wait; a little less, since the pause is measured from the typing side.
+        let paused = |(_, pause): &(String, Duration)| *pause >= Duration::from_millis(90);
+        if wrong.is_empty() || !wrong.iter().all(paused) {
+            break;
+        }
+        eprintln!("the typing paused, run '{test}' shows nothing: {wrong:#?}");
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Both questions with input that never pauses: what each run did wrong, with the longest pause that
+/// its typing made.
+fn never_pauses(h: &Home, test: char) -> Vec<(String, Duration)> {
+    let asks = both(h, test);
+    let runs = asks.map(|asks| {
+        let f = daemon(&asks.tag);
+        let t = OnTerminal::spawn_on_err(&f, h, &asks.args, "", 100);
+        let longest = type_on(t.controller(), asks.answer);
+        (asks, f, t, longest)
+    });
+    let said = [
+        "sally: the terminal could not be made ready for the answer: input kept coming; not \
+         started; what was typed or pasted may reach the shell",
+        "the terminal: input kept coming; what was typed or pasted may reach the shell",
+    ];
+    let mut wrong = Vec::new();
+    for ((asks, f, mut t, longest), said) in runs.into_iter().zip(said) {
+        let end = Instant::now() + WAIT;
+        while t.runs() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let pause = *longest.lock().unwrap();
+        let (ended, on) = (!t.runs(), t.modes().contains(ON));
+        // What is typed shows again once the terminal is as it was, so between `sally`'s writes.
+        let typed = asks.answer.replace('\n', "\r\n");
+        let screen = if ended { t.whole_screen() } else { t.shows("") };
+        let screen = screen.replace(&typed, "");
+        let requests = f.requests.lock().unwrap().clone();
+        let sent: Vec<_> = requests
+            .iter()
+            .filter(|r| r["method"] == asks.sends)
+            .map(|r| r["params"]["decision"].clone())
+            .collect();
+        let right = if asks.sends == "approvals.decide" {
+            sent == [json!("deny")] && screen.contains("no terminal input: denied p1")
+        } else {
+            sent.is_empty()
+        };
+        if !(ended && on && right && screen.contains(said)) {
+            let what = format!("{}: {ended}, {on}, sent {sent:?}: {screen:?}", asks.tag);
+            wrong.push((what, pause));
+        }
+    }
+    wrong
+}
+
+/// Types `line` again and again, a millisecond apart: little enough to find `sally`'s own lines
+/// among the echo. The longest time so far from one to the next. Nobody waits for the thread: it may
+/// still wait for room when the test ends.
+fn type_on(mut controller: std::fs::File, line: &'static str) -> Arc<Mutex<Duration>> {
+    let longest: Arc<Mutex<Duration>> = Arc::default();
+    let seen = Arc::clone(&longest);
+    let mut last = Instant::now();
+    std::thread::spawn(move || {
+        while controller.write_all(line.as_bytes()).is_ok() {
+            let mut longest = seen.lock().unwrap();
+            *longest = (*longest).max(last.elapsed());
+            last = Instant::now();
+            drop(longest);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    });
+    longest
+}
+
+/// A fake whose one prompt comes half a second after `sally approve` began to watch.
+fn later(tag: &str) -> Fake {
+    Fake::writing(tag, |req, w| {
+        let watch = req["method"] == "approvals.watch";
+        let none = json!({"prompts": [], "complete": true, "total": 0});
+        let reply = result(req, if watch { none } else { json!({}) });
+        w.write_all(reply.as_bytes()).unwrap();
+        if watch {
+            let mut w = w.try_clone().unwrap();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(500));
+                let p = json!({"id": "p1", "session": "s-1", "call": 3, "digest": "d-p1",
+                               "truncated": false, "action": "run [\"ls\"]"});
+                let note = json!({"jsonrpc": "2.0", "method": "approval.requested", "params": p});
+                w.write_all(format!("{note}\n").as_bytes()).unwrap();
+            });
+        }
+    })
 }
 
 /// The terminal is held while the screen is drawn: the letters, the line that would be the answer,

@@ -51,8 +51,9 @@ pub struct Tty<'a> {
     /// Turns echo and the signal keys off until the next `flush`; called before each question is
     /// drawn ([`Tty::draw`]). When it fails, nothing is drawn.
     pub quiet: &'a mut dyn FnMut() -> std::io::Result<()>,
-    /// Discards typed-ahead input and then ends what `quiet` did; called before each read. When it
-    /// fails, nothing is read: the input could be an answer typed before the question.
+    /// Discards typed-ahead input, until none has come for a while if `quiet` was called, and then
+    /// ends what that did; called before each read. When it fails, nothing is read: the input could
+    /// be an answer typed before the question.
     pub flush: &'a mut dyn FnMut() -> std::io::Result<()>,
     /// The terminal's size, read before a prompt's first screen and after every line typed.
     pub size: &'a mut dyn FnMut() -> Size,
@@ -62,9 +63,9 @@ impl Tty<'_> {
     /// Draws a question and what stands above it with `write`, whole, before its answer is read:
     /// echo and the signal keys off, all of it written, the input discarded, then both as they were.
     /// So no key typed meanwhile is shown among the lines or read as the answer, and a Ctrl-C is
-    /// thrown away with the rest. A key typed after the discard is kept unseen, which is safe: the
-    /// whole question was given to the terminal by then. TODO(#662): what is still on its way of a
-    /// paste comes then too, and can be an answer.
+    /// thrown away with the rest, and so is a paste that is still arriving, to its end. A key typed
+    /// after the discard is kept unseen, which is safe: the whole question was given to the terminal
+    /// by then.
     ///
     /// # Errors
     /// The first step that failed; nothing may be read then. The settings are put back after a
@@ -552,12 +553,9 @@ pub fn asking<T>(tty: &std::fs::File, with: impl FnOnce(&mut Tty<'_>) -> T) -> O
         *drawing.borrow_mut() = Some(set);
         Ok(())
     };
-    let mut flush = || {
-        let done = match drawing.take() {
-            Some(quiet) => quiet.back(),
-            None => tcflush(tty, QueueSelector::IFlush),
-        };
-        done.map_err(Into::into)
+    let mut flush = || match drawing.take() {
+        Some(quiet) => quiet.back(),
+        None => tcflush(tty, QueueSelector::IFlush).map_err(Into::into),
     };
     let mut size = || terminal_size(tty);
     Some(with(&mut Tty {
@@ -746,10 +744,19 @@ fn ask(c: &mut Client, tty: &mut Tty<'_>, q: &mut Queue, p: &Prompt) -> Result<O
         let read = tty
             .draw(|out| out.write_all(screen.as_bytes()))
             .and_then(|()| tty.input.read_line(&mut line));
-        if !matches!(read, Ok(n) if n > 0) {
-            // The terminal is gone, could not be set for the screen, did not take it, or holds what
-            // may have been typed before the question: the prompt on screen is denied.
-            return no_input(c, tty, p).map(Some);
+        // The terminal is gone, could not be set for the screen, did not take it, or holds what may
+        // have been typed before the question: the prompt on screen is denied.
+        match read {
+            Ok(n) if n > 0 => {}
+            Ok(_) => return no_input(c, tty, p).map(Some),
+            Err(e) => {
+                let e = clean::line(&e.to_string()).text;
+                // In one write: what is still typed shows again by now, and would stand in it.
+                let said =
+                    format!("\nthe terminal: {e}; what was typed or pasted may reach the shell\n");
+                let _ = tty.output.write_all(said.as_bytes());
+                return no_input(c, tty, p).map(Some);
+            }
         }
         while let Some(n) = c.try_note()? {
             q.note(&n, tty.output);

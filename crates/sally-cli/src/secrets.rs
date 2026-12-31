@@ -4,14 +4,21 @@
 //! A value never comes from argv or the environment (SI-3). Piped stdin is one bounded read
 //! with one trailing newline removed; a terminal gets a prompt with echo off, restored on every
 //! return, Ctrl-C included: it cancels the prompt instead of killing the process. A signal
-//! from outside the terminal (SIGTERM, SIGHUP) still ends it with echo and the signal keys off;
-//! `stty echo isig` turns them back on. The value is read before the lock is taken, so no lock is
-//! held across a prompt. Messages never name the secret or show its value.
+//! from outside the terminal (SIGTERM, SIGHUP) still ends it with echo and the signal keys off, and
+//! line editing too while input is discarded; `stty echo isig icanon` turns them back on. The value
+//! is read before the lock is taken, so no lock is held across a prompt. Messages never name the
+//! secret or show its value.
 
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::path::Path;
+use std::time::{Duration, Instant};
 
-use rustix::termios::{OptionalActions, QueueSelector, Termios, tcflush, tcgetattr, tcsetattr};
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::io::Errno;
+use rustix::termios::{
+    LocalModes, OptionalActions, QueueSelector, SpecialCodeIndex, Termios, tcflush, tcgetattr,
+    tcsetattr,
+};
 use sally_core::secrets::{MAX_VALUE_BYTES, SecretStore, SecretsError, SetOutcome, is_secret_name};
 use zeroize::Zeroizing;
 
@@ -64,6 +71,12 @@ pub enum ValueError {
     /// The terminal could not be set up or read; nothing was read with echo on.
     #[error("the terminal: {0}")]
     Terminal(String),
+    /// What was typed or pasted could not be discarded to its end, before the prompt or after it.
+    #[error(
+        "the terminal: {0}; no value was taken, and the rest of what was typed or pasted may reach \
+         the shell"
+    )]
+    Unquiet(String),
     /// Reading stdin failed.
     #[error("stdin: {0}")]
     Read(String),
@@ -84,7 +97,7 @@ impl ValueError {
     #[must_use]
     pub fn exit_code(&self) -> u8 {
         match self {
-            Self::Terminal(_) | Self::Read(_) => EXIT_FAILED,
+            Self::Terminal(_) | Self::Unquiet(_) | Self::Read(_) => EXIT_FAILED,
             Self::TooLong
             | Self::NotUtf8
             | Self::Empty
@@ -170,12 +183,80 @@ fn discard_and_set(tty: &std::fs::File, settings: &Termios) -> rustix::io::Resul
     tcsetattr(tty, OptionalActions::Flush, settings).and(discarded)
 }
 
+/// How a drain waits.
+#[derive(Debug, Clone, Copy)]
+struct Drain {
+    /// With nothing typed for this long, a paste has ended. Measured: under 1 ms pass between two
+    /// parts of one, 64 KiB or 1 MiB, also through a terminal multiplexer (PROBE_NOTES).
+    quiet: Duration,
+    /// Input that goes on for this long is an error.
+    most: Duration,
+}
+
+const DRAIN: Drain = Drain {
+    quiet: Duration::from_millis(100),
+    most: Duration::from_secs(5),
+};
+
+/// Discards the input of `tty` until none has come for a while, so to the end of a paste that is
+/// still arriving, and gives it `settings`, which it gets after an error too. Nothing is read.
+/// Meanwhile echo and the signal keys are off, and so is line mode: with it the terminal would tell
+/// of a paste without a newline only at its end.
+fn drain_and_set(tty: &std::fs::File, settings: &Termios, times: Drain) -> io::Result<()> {
+    let drained = drain(tty, times);
+    // No `?` here either ([`discard_and_set`]).
+    let set = discard_and_set(tty, settings);
+    drained.and(set.map_err(Into::into))
+}
+
+fn drain(tty: &std::fs::File, times: Drain) -> io::Result<()> {
+    let mut raw = tcgetattr(tty)?;
+    let off = LocalModes::ECHO.union(LocalModes::ISIG.union(LocalModes::ICANON));
+    raw.local_modes.remove(off);
+    // One byte is input, at once.
+    raw.special_codes[SpecialCodeIndex::VMIN] = 1;
+    raw.special_codes[SpecialCodeIndex::VTIME] = 0;
+    tcsetattr(tty, OptionalActions::Now, &raw)?;
+    let began = Instant::now();
+    until_quiet(
+        times,
+        || began.elapsed(),
+        |time| {
+            let time = Timespec::try_from(time).map_err(|_| Errno::INVAL)?;
+            let mut asked = [PollFd::new(tty, PollFlags::IN)];
+            Ok(poll(&mut asked, Some(&time))? > 0)
+        },
+        || tcflush(tty, QueueSelector::IFlush),
+    )
+}
+
+/// Asks `comes` whether something comes within the time given, and calls `discard` if so, until
+/// nothing does. A wait that a signal cut short begins again; `since` goes on counting.
+fn until_quiet(
+    times: Drain,
+    since: impl Fn() -> Duration,
+    mut comes: impl FnMut(Duration) -> Result<bool, Errno>,
+    mut discard: impl FnMut() -> Result<(), Errno>,
+) -> io::Result<()> {
+    while since() < times.most {
+        match comes(times.quiet) {
+            Ok(true) => discard()?,
+            Ok(false) => return Ok(()),
+            Err(Errno::INTR) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(io::Error::other("input kept coming"))
+}
+
 /// A terminal with other settings for a while: [`Quiet::back`], or letting go of it, puts back those
 /// it had. That is tried once.
 pub(crate) struct Quiet<'a> {
     tty: &'a std::fs::File,
     /// The settings read just before the change; `None` once putting them back was tried.
     saved: Option<Termios>,
+    /// The settings that it has now.
+    quiet: Termios,
 }
 
 impl<'a> Quiet<'a> {
@@ -194,38 +275,47 @@ impl<'a> Quiet<'a> {
         let changed = Self {
             tty,
             saved: Some(saved),
+            quiet,
         };
-        discard_and_set(tty, &quiet)?;
+        discard_and_set(tty, &changed.quiet)?;
         Ok(changed)
     }
 
-    /// Discards the unread input, then puts the settings back: nothing that was typed meanwhile is
-    /// shown or read. An error of either says that some of it may still come.
-    pub(crate) fn back(mut self) -> rustix::io::Result<()> {
-        self.restore()
+    /// Discards the input until none has come for a while; the terminal keeps its changed settings.
+    fn drained(&self, times: Drain) -> io::Result<()> {
+        drain_and_set(self.tty, &self.quiet, times)
     }
 
-    fn restore(&mut self) -> rustix::io::Result<()> {
+    /// Discards the input until none has come for a while, then puts the settings back: nothing
+    /// that was typed meanwhile, or pasted and still arriving, is shown or read. An error says that
+    /// some of it may still come.
+    pub(crate) fn back(self) -> io::Result<()> {
+        self.back_within(DRAIN)
+    }
+
+    fn back_within(mut self, times: Drain) -> io::Result<()> {
         match self.saved.take() {
-            Some(saved) => discard_and_set(self.tty, &saved),
+            Some(saved) => drain_and_set(self.tty, &saved, times),
             None => Ok(()),
         }
     }
 }
 
+/// The way out of a panic, or behind an error: what has arrived is discarded, with no wait.
 impl Drop for Quiet<'_> {
     fn drop(&mut self) {
-        let _ = self.restore();
+        if let Some(saved) = self.saved.take() {
+            let _ = discard_and_set(self.tty, &saved);
+        }
     }
 }
 
 /// One line from the terminal `tty` with echo off, after `prompt` on `err`. Line editing stays
 /// on. The terminal's interrupt character (Ctrl-C) ends the line as a cancel instead of a
-/// signal, so echo comes back after it too. On every return the saved settings are restored and
-/// unread input is discarded, all that has arrived by then: so the rest of a multi-line paste does
-/// not reach the shell. TODO(#661): what the terminal program sends after that does, of a paste that
-/// comes in pieces or is longer than the kernel has room for (some 11 KiB). If the terminal cannot
-/// be set up, nothing is read.
+/// signal, so echo comes back after it too. On every return the saved settings are restored and the
+/// input is discarded until none has come for a while: the rest of a paste of several lines does not
+/// reach the shell, unless it pauses for longer than that. Input that never pauses is an error, and
+/// no value then. If the terminal cannot be set up, nothing is read.
 ///
 /// # Errors
 /// [`ValueError`].
@@ -234,11 +324,17 @@ pub fn read_terminal(
     prompt: &str,
     err: &mut dyn Write,
 ) -> Result<Zeroizing<String>, ValueError> {
-    use rustix::termios::{LocalModes, SpecialCodeIndex};
+    read_terminal_within(tty, prompt, err, DRAIN)
+}
+
+fn read_terminal_within(
+    tty: &std::fs::File,
+    prompt: &str,
+    err: &mut dyn Write,
+    times: Drain,
+) -> Result<Zeroizing<String>, ValueError> {
     let mut cancel = None;
-    // Input that has arrived before the prompt (already shown with echo on) is discarded, not taken
-    // as the value (as glibc's getpass).
-    let _quiet = Quiet::set(tty, |modes| {
+    let quiet = Quiet::set(tty, |modes| {
         modes.local_modes.remove(LocalModes::ECHO);
         // 0 is `_POSIX_VDISABLE` on Linux: no interrupt character, so signals stay as they are.
         cancel = Some(modes.special_codes[SpecialCodeIndex::VINTR]).filter(|c| *c != 0);
@@ -248,11 +344,17 @@ pub fn read_terminal(
         }
     })
     .map_err(|e| ValueError::Terminal(e.to_string()))?;
+    let unquiet = |e: io::Error| ValueError::Unquiet(e.to_string());
+    // Input typed before the prompt (already shown with echo on), or pasted and still arriving, is
+    // discarded, not taken as the value (as glibc's getpass). Before the prompt is written, since
+    // a person types as soon as it shows.
+    quiet.drained(times).map_err(unquiet)?;
     let _ = write!(err, "{prompt}");
     let _ = err.flush();
     let mut reader = tty;
     let value = read_line(&mut reader, cancel);
     let _ = writeln!(err);
+    quiet.back_within(times).map_err(unquiet)?;
     value
 }
 

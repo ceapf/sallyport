@@ -440,6 +440,252 @@ fn the_rest_of_a_pasted_block_longer_than_the_line_buffer_is_discarded() {
     }
 }
 
+/// 64 KiB, more than a pseudo-terminal holds, of lines of 64 bytes.
+fn long_paste() -> Vec<u8> {
+    format!("{}\n", "k".repeat(63)).repeat(1024).into_bytes()
+}
+
+/// Writes `text` to `controller` in pieces of `piece` bytes from a thread of its own, since the
+/// terminal takes only a part of it before something reads or discards.
+fn paste(
+    controller: &std::fs::File,
+    text: Vec<u8>,
+    piece: usize,
+) -> std::thread::JoinHandle<std::io::Result<()>> {
+    let mut controller = controller.try_clone().unwrap();
+    std::thread::spawn(move || {
+        text.chunks(piece)
+            .try_for_each(|part| controller.write_all(part))
+    })
+}
+
+/// Pastes `text` in pieces of `piece` bytes once the prompt is written. From a second thread: with
+/// a paste still in the terminal there is no room for it.
+struct PasteAfterPrompt<'a> {
+    controller: &'a std::fs::File,
+    text: Vec<u8>,
+    piece: usize,
+    pasted: Option<std::thread::JoinHandle<std::io::Result<()>>>,
+}
+
+impl Write for PasteAfterPrompt<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let (controller, text, piece) = (self.controller, &self.text, self.piece);
+        self.pasted
+            .get_or_insert_with(|| paste(controller, text.clone(), piece));
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A longer wait for quiet than `sally`'s own, for a test whose pasting thread may pause on a busy
+/// machine.
+const PATIENT: Drain = Drain {
+    quiet: std::time::Duration::from_millis(400),
+    ..DRAIN
+};
+
+/// A paste that is still arriving when `sally` starts is discarded to its end before the prompt is
+/// written: none of its lines is the value.
+#[test]
+fn a_paste_still_arriving_before_the_prompt_is_not_the_value() {
+    for piece in [65_536, 1000] {
+        let (controller, terminal) = pty();
+        let before = rustix::termios::tcgetattr(&terminal).unwrap();
+        let pasted = paste(&controller, long_paste(), piece);
+        let mut err = PasteAfterPrompt {
+            controller: &controller,
+            text: b"the-real-value\n".to_vec(),
+            piece,
+            pasted: None,
+        };
+        let got = read_terminal_within(&terminal, "value: ", &mut err, PATIENT);
+        assert_eq!(got.unwrap().as_str(), "the-real-value", "{piece}");
+        pasted.join().unwrap().unwrap();
+        let after = rustix::termios::tcgetattr(&terminal).unwrap();
+        assert_eq!(after.local_modes, before.local_modes, "{piece}");
+    }
+}
+
+/// Of a paste made at the prompt the first line is the value, and all the rest is discarded, also
+/// what the terminal had no room for: none of it is shown, and none is left for the shell.
+#[test]
+fn the_rest_of_a_paste_longer_than_the_terminal_holds_is_discarded() {
+    for piece in [65_536, 1000] {
+        let (controller, terminal) = pty();
+        let before = rustix::termios::tcgetattr(&terminal).unwrap();
+        let mut err = PasteAfterPrompt {
+            controller: &controller,
+            text: long_paste(),
+            piece,
+            pasted: None,
+        };
+        let got = read_terminal_within(&terminal, "value: ", &mut err, PATIENT);
+        assert_eq!(got.unwrap().as_str(), "k".repeat(63), "{piece}");
+        // Whatever is still to come would be here by then.
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let left = rustix::io::ioctl_fionread(&terminal).unwrap();
+        assert_eq!(left, 0, "{piece}: left for the shell");
+        err.pasted.unwrap().join().unwrap().unwrap();
+        // The controller has something to read only if the terminal showed something.
+        let shown = rustix::io::ioctl_fionread(&controller).unwrap();
+        assert_eq!(shown, 0, "{piece}: shown");
+        let after = rustix::termios::tcgetattr(&terminal).unwrap();
+        assert_eq!(after.local_modes, before.local_modes, "{piece}");
+    }
+}
+
+/// For the tests that type for longer than the longest wait. The wait for quiet is longer still: on a
+/// busy machine the typing may pause.
+const SHORT: Drain = Drain {
+    quiet: std::time::Duration::from_secs(1),
+    most: std::time::Duration::from_millis(400),
+};
+
+/// A stretch without a newline that takes longer to arrive than the wait, and a line behind it: all
+/// of it is discarded. With line mode left on, the terminal would tell of nothing until that line
+/// ends, and it would be read as the answer. The same with the signal keys left on, which the
+/// stretch is made of here, and on a terminal set to tell of no less than 255 bytes at once.
+#[test]
+fn a_long_stretch_without_a_newline_is_discarded_to_its_end() {
+    use rustix::termios::{tcgetattr, tcsetattr};
+    let (mut controller, terminal) = pty();
+    let mut before = tcgetattr(&terminal).unwrap();
+    before.special_codes[SpecialCodeIndex::VMIN] = 255;
+    let suspend = before.special_codes[SpecialCodeIndex::VSUSP];
+    assert_ne!(suspend, 0);
+    tcsetattr(&terminal, OptionalActions::Now, &before).unwrap();
+    let quiet = Quiet::set(&terminal, |m| m.local_modes.remove(LocalModes::ECHO)).unwrap();
+    let typing = std::thread::spawn(move || {
+        for _ in 0..24 {
+            controller.write_all(&[suspend; 3]).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        controller.write_all(b"\nyes\n").unwrap();
+        controller
+    });
+    quiet.back_within(PATIENT).unwrap();
+    let left = rustix::io::ioctl_fionread(&terminal).unwrap();
+    assert!(typing.is_finished(), "it did not wait for the end");
+    let controller = typing.join().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    let after = rustix::io::ioctl_fionread(&terminal).unwrap();
+    assert_eq!((left, after), (0, 0));
+    assert_eq!(rustix::io::ioctl_fionread(&controller).unwrap(), 0, "shown");
+    let modes = rustix::termios::tcgetattr(&terminal).unwrap().local_modes;
+    assert_eq!(modes, before.local_modes);
+}
+
+/// A terminal that is let go of, as on the way out of a panic, has its settings back at once, and
+/// all that has arrived is discarded, also what waits behind a full line buffer.
+#[test]
+fn letting_go_of_a_quiet_terminal_discards_all_that_has_arrived() {
+    let (mut controller, terminal) = pty();
+    let before = rustix::termios::tcgetattr(&terminal).unwrap();
+    let waits = || rustix::io::ioctl_fionread(&terminal).unwrap();
+    let quiet = Quiet::set(&terminal, |m| m.local_modes.remove(LocalModes::ECHO)).unwrap();
+    let early = format!("{}early\n", "\n".repeat(6000));
+    controller.write_all(early.as_bytes()).unwrap();
+    let began = std::time::Instant::now();
+    while waits() < 4095 {
+        assert!(began.elapsed().as_secs() < 10, "nothing was typed");
+    }
+    drop(quiet);
+    // What waited behind the buffer would come a moment later, by a worker of the kernel's.
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert_eq!(waits(), 0);
+    let after = rustix::termios::tcgetattr(&terminal).unwrap();
+    assert_eq!(after.local_modes, before.local_modes);
+}
+
+/// Input that never stops, before the prompt and at it: an error after the longest wait, the
+/// settings are back, and there is no value; before the prompt, that is not even written.
+#[test]
+fn input_that_never_stops_is_an_error_and_no_value() {
+    /// Begins to type without an end once the prompt is written.
+    struct TypeOnAfterPrompt<'a>(&'a mut Option<std::fs::File>, Vec<u8>);
+    impl Write for TypeOnAfterPrompt<'_> {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if let Some(controller) = self.0.take() {
+                type_on(controller);
+            }
+            self.1.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    /// Nobody waits for it: it may still wait for room when the test ends.
+    fn type_on(mut controller: std::fs::File) {
+        std::thread::spawn(move || while controller.write_all(b"a line\n").is_ok() {});
+    }
+    for at_the_prompt in [false, true] {
+        let (controller, terminal) = pty();
+        let before = rustix::termios::tcgetattr(&terminal).unwrap();
+        let mut later = Some(controller);
+        if !at_the_prompt {
+            type_on(later.take().unwrap());
+        }
+        let mut err = TypeOnAfterPrompt(&mut later, Vec::new());
+        let began = std::time::Instant::now();
+        let got = read_terminal_within(&terminal, "value: ", &mut err, SHORT);
+        let took = began.elapsed();
+        assert_eq!(
+            got,
+            Err(ValueError::Unquiet("input kept coming".to_owned()))
+        );
+        assert!(took >= SHORT.most && took < DRAIN.most, "{took:?}");
+        assert_eq!(err.1.is_empty(), !at_the_prompt);
+        let modes = rustix::termios::tcgetattr(&terminal).unwrap().local_modes;
+        assert_eq!(modes, before.local_modes, "{at_the_prompt}");
+    }
+    let said = ValueError::Unquiet("input kept coming".to_owned());
+    assert_eq!(said.exit_code(), crate::EXIT_FAILED);
+    assert!(said.to_string().contains("may reach the shell"), "{said}");
+}
+
+/// What the wait for quiet does with each outcome: a signal in it is no quiet, an error ends it, and
+/// the time goes on counting through all of them.
+#[test]
+fn the_wait_for_quiet_goes_by_what_came() {
+    use std::cell::{Cell, RefCell};
+    let step = SHORT.most / 4;
+    let run = |script: &[Result<bool, Errno>], discard: Result<(), Errno>| {
+        let (at, discards) = (Cell::new(0), Cell::new(0));
+        let asked = RefCell::new(Vec::new());
+        let got = until_quiet(
+            SHORT,
+            || step * at.get(),
+            |time| {
+                asked.borrow_mut().push(time);
+                let n = at.replace(at.get() + 1);
+                script[n as usize]
+            },
+            || {
+                discards.set(discards.get() + 1);
+                discard
+            },
+        );
+        assert!(asked.borrow().iter().all(|t| *t == SHORT.quiet));
+        (got.map_err(|e| e.to_string()), at.get(), discards.get())
+    };
+    let io = |e: Errno| std::io::Error::from(e).to_string();
+    let kept = || Err("input kept coming".to_owned());
+    let intr = Err(Errno::INTR);
+    assert_eq!(run(&[Ok(false)], Ok(())), (Ok(()), 1, 0));
+    assert_eq!(run(&[Ok(true), Ok(false)], Ok(())), (Ok(()), 2, 1));
+    assert_eq!(run(&[intr, Ok(true), Ok(false)], Ok(())), (Ok(()), 3, 1));
+    assert_eq!(run(&[Ok(true); 5], Ok(())), (kept(), 4, 4));
+    assert_eq!(run(&[intr; 5], Ok(())), (kept(), 4, 0));
+    let failed = (Err(io(Errno::NOMEM)), 1, 0);
+    assert_eq!(run(&[Err(Errno::NOMEM)], Ok(())), failed);
+    let failed = (Err(io(Errno::IO)), 1, 1);
+    assert_eq!(run(&[Ok(true)], Err(Errno::IO)), failed);
+}
+
 /// Probed: the kernel keeps 4095 bytes of a longer line, so 4094 is the most
 /// the prompt accepts; longer is refused, never stored cut.
 #[test]

@@ -236,8 +236,8 @@ that text; at launch, the CLI's own validation is a refusing gate (for `sally ma
   otherwise): the hash names the text, not the folders. `~` expands against `HOME` as given,
   so where `HOME`'s own path goes through a link, a `~` host cannot launch by hash (#255). With
   no flag, on a terminal (stdin is one and `/dev/tty` opens) the consent is `yes` typed after
-  the question, with typed-ahead input discarded (what is still on its way of a paste comes
-  after the discard: THREAT_MODEL section 6, open, #662); echo is off while the block and the question are
+  the question, with typed-ahead input discarded until none has come for 100 ms, a paste that is
+  still arriving to its end (what a paste can still do: THREAT_MODEL section 6); echo is off while the block and the question are
   drawn, so nothing typed then shows among the lines, and it is as it was for the answer; a
   terminal that tells a width of fewer than 40 columns is refused before the block is shown
   (exit 1), as it would break the marked rows itself; one whose echo cannot be turned off and

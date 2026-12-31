@@ -213,6 +213,12 @@ impl OnTerminal {
         open.open(name.to_str().unwrap()).unwrap()
     }
 
+    /// The end that types, for a thread that types more than the terminal has room for.
+    #[allow(dead_code)] // Not every test binary that includes this module types that much.
+    pub fn controller(&self) -> std::fs::File {
+        self.controller.try_clone().unwrap()
+    }
+
     /// `program`, whose last word is the binary, with `args`.
     fn run(
         f: &Fake,
@@ -358,6 +364,17 @@ impl OnTerminal {
         }
     }
 
+    /// What the terminal showed, for a run that has ended: everything it wrote is on the screen once
+    /// the copier has seen the terminal close (bounded: a copier still running after the wait leaves
+    /// the screen as read).
+    pub fn whole_screen(&self) -> String {
+        let end = Instant::now() + WAIT;
+        while !self.reader.is_finished() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        self.screen()
+    }
+
     /// The exit code and stderr, once the run ends.
     pub fn end(self) -> (Option<i32>, String) {
         let (code, err, _) = self.end_seen();
@@ -375,13 +392,7 @@ impl OnTerminal {
             );
             std::thread::sleep(Duration::from_millis(20));
         }
-        // Everything the run wrote is on the screen once the copier has seen the terminal
-        // close (bounded: a copier still running after the wait leaves the screen as read).
-        let end = Instant::now() + WAIT;
-        while !self.reader.is_finished() && Instant::now() < end {
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        let screen = self.screen();
+        let screen = self.whole_screen();
         let o = self.child.0.take().unwrap().wait_with_output().unwrap();
         (o.status.code(), stderr(&o), screen)
     }
