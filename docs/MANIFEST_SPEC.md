@@ -224,7 +224,9 @@ that text; at launch, the CLI's own validation is a refusing gate (for `sally ma
   own (ARCHITECTURE section 4.1).
   Elsewhere each line is whole. A terminal made narrower afterwards, one of fewer than 40 columns
   that does not tell its size, one of fewer than 6 columns that nothing is asked on, and a pipe
-  that ends on a terminal break the lines without the mark.
+  that ends on a terminal break the lines without the mark. So can something that another program
+  writes there while the block is being written, and a key typed just before the block can still
+  stand on the row of its first line.
 - **Consent.** Every launch from a manifest needs it, whatever its warnings. A given
   `--accept-manifest <sha256>` is the consent, on a terminal too, in place of a typed `yes`: it
   must be the SHA-256 of the exact text read. A malformed value fails (exit 2) before anything
@@ -234,9 +236,12 @@ that text; at launch, the CLI's own validation is a refusing gate (for `sally ma
   otherwise): the hash names the text, not the folders. `~` expands against `HOME` as given,
   so where `HOME`'s own path goes through a link, a `~` host cannot launch by hash (#255). With
   no flag, on a terminal (stdin is one and `/dev/tty` opens) the consent is `yes` typed after
-  the question, with typed-ahead input discarded; a terminal that tells a width of fewer than 40
-  columns is refused before the block is shown (exit 1), as it would break the marked rows
-  itself; one that does not take the block and the question whole is refused too, and nothing is
+  the question, with typed-ahead input discarded (what is still on its way of a paste comes
+  after the discard: THREAT_MODEL section 6, open, #662); echo is off while the block and the question are
+  drawn, so nothing typed then shows among the lines, and it is as it was for the answer; a
+  terminal that tells a width of fewer than 40 columns is refused before the block is shown
+  (exit 1), as it would break the marked rows itself; one whose echo cannot be turned off and
+  back, or that does not take the block and the question whole, is refused too, and nothing is
   read from it (exit 1); off a terminal a launch with no flag is refused (exit 1). So a text changed after review (by a session that can write the folder that
   holds it, through this manifest's mounts or another's) launches only with consent given for that
   text; the consent is then the only defence, so a `yes` given without re-reading the

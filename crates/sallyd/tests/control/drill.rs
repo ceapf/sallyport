@@ -89,6 +89,7 @@ fn drilled(image: ImageRef, tag: &str, typed: &str) -> (Vec<Verdict>, bool, Stri
     let mut terminal = Tty {
         input: &mut input,
         output: &mut shown,
+        quiet: &mut || Ok(()),
         flush: &mut || Ok(()),
         size: &mut || Size {
             columns: 100,

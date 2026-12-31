@@ -20,10 +20,11 @@
 //!    every mount host must be written as the folder it resolved to (1 otherwise): the hash
 //!    names the text, not the folders. No launch output prints the hash of what was read.
 //! 6. With no flag, on a terminal (stdin is one and `/dev/tty` opens) the consent is exactly
-//!    `yes` typed after the question, with typed-ahead input discarded (if it cannot be, nothing
-//!    is read: 1). A terminal that is narrower than the marked rows need is not asked on (1), and
-//!    shows no block; one that does not take the block and the question whole is not read from (1).
-//!    Off a terminal, a launch with no flag is refused (1).
+//!    `yes` typed after the question. Block and question are drawn with echo and the signal keys
+//!    off, and typed-ahead input is discarded (if one of these fails, nothing is read: 1). A
+//!    terminal that is narrower than the marked rows need is not asked on (1), and shows no block;
+//!    one that does not take the block and the question whole is not read from (1). Off a terminal,
+//!    a launch with no flag is refused (1).
 //!
 //! `sally run` ([`crate::agent`]) starts a model of the library too. Between steps 3 and 4 it asks
 //! `sallyd` which model that is; the block names it, and the consent covers it: a given
@@ -177,17 +178,15 @@ pub(crate) fn consent(
 ) -> Result<(), u8> {
     let holds = "the manifest's summary holds text that cannot be shown";
     let lines = block_or_refusal(&read.valid, besides, holds, err)?;
-    // The terminal is used only when a question follows: with no flag.
-    let mut terminal = terminal.filter(|_| accept.is_none());
-    match terminal.as_mut() {
-        Some(t) => show_to_ask(&lines, t, err)?,
-        None => {
-            let size = err.terminal();
-            let _ = own_lines(err, size, &lines);
-        }
-    }
     let matches = accept.map(|given| *given == what.value(&read.text));
-    match decide(terminal.is_some(), matches) {
+    let verdict = decide(terminal.is_some(), matches);
+    // The terminal is used only when a question follows: with no flag.
+    if let (Verdict::Ask, Some(t)) = (verdict, terminal) {
+        return ask(&lines, t, err);
+    }
+    let size = err.terminal();
+    let _ = own_lines(err, size, &lines);
+    match verdict {
         // TODO(#255): sallyd resolves the hosts again after this check, `~` follows this
         // process's HOME, a folder replaced at the same path is not seen here, and sallyd reads
         // its own config.toml at its start. HOME is taken as given: where its own path goes
@@ -200,13 +199,13 @@ pub(crate) fn consent(
                 EXIT_REFUSED
             })
         }
-        Verdict::Ask => started(terminal.is_some_and(asked_yes), err),
         Verdict::Mismatch => {
             let why = accept.map_or("", |given| what.mismatch(given, &read.text));
             let _ = writeln!(err, "sally: {why}");
             Err(EXIT_REFUSED)
         }
-        Verdict::NeedsFlag => {
+        // Without a terminal nothing can be asked.
+        Verdict::NeedsFlag | Verdict::Ask => {
             let (value, review) = what.review();
             let _ = writeln!(
                 err,
@@ -232,19 +231,45 @@ fn block_or_refusal(
     })
 }
 
-/// Shows the block's `lines` on `terminal`, where the question follows. One that is too narrow for
+/// Shows the block's `lines` on `terminal` with [`QUESTION`] below them, drawn as one
+/// ([`Tty::draw`]), and takes the answer ([`answered_yes`]). A terminal that is too narrow for
 /// marked rows would break them itself, just above the question: nothing is shown there, and the
-/// launch is refused on `err`. So is one whose block the terminal did not take whole.
-fn show_to_ask(lines: &[String], terminal: &mut Tty<'_>, err: &mut dyn Write) -> Result<(), u8> {
+/// launch is refused on `err`. So it is where the terminal could not be set for the drawing or put
+/// back after it, or did not take all of it: nothing is read then.
+fn ask(lines: &[String], terminal: &mut Tty<'_>, err: &mut dyn Write) -> Result<(), u8> {
     let size = (terminal.size)();
     check_width(size, err)?;
-    own_lines(terminal.output, Some(size), lines).map_err(|e| {
-        let _ = writeln!(
-            err,
-            "sally: the terminal did not take what the launch grants: {e}; not started"
-        );
-        EXIT_REFUSED
-    })
+    let mut at = Drawn::Nothing;
+    let drawn = terminal.draw(|out| {
+        at = Drawn::Begun;
+        own_lines(out, Some(size), lines)?;
+        at = Drawn::Block;
+        write!(out, "{QUESTION}")?;
+        at = Drawn::Whole;
+        Ok(())
+    });
+    let Err(e) = drawn else {
+        return started(answered_yes(terminal), err);
+    };
+    let what = match at {
+        Drawn::Nothing | Drawn::Whole => "could not be set for the question, or set back",
+        Drawn::Begun => "did not take what the launch grants",
+        Drawn::Block => return started(false, err),
+    };
+    let _ = writeln!(err, "sally: the terminal {what}: {e}; not started");
+    Err(EXIT_REFUSED)
+}
+
+/// How much of a launch's question was drawn when a step of it failed.
+enum Drawn {
+    /// The terminal could not be set for it.
+    Nothing,
+    /// A part of the block at most.
+    Begun,
+    /// The block, without the whole question.
+    Block,
+    /// All of it: the terminal could not be set back.
+    Whole,
 }
 
 /// `yes`: whether the question was answered so; any other answer is a refusal, and says so.
@@ -276,8 +301,7 @@ pub fn own_launch(
     let (v, _) = validated_text(text, files, err)?;
     let holds = "this launch names what cannot be shown";
     let lines = block_or_refusal(&v, besides, holds, err)?;
-    show_to_ask(&lines, terminal, err)?;
-    started(asked_yes(terminal), err)
+    ask(&lines, terminal, err)
 }
 
 /// What a launch does once its block is shown ([`decide`]).
@@ -429,21 +453,15 @@ pub fn digest(text: &str) -> Digest {
     h.finish()
 }
 
-/// Asks [`QUESTION`] on `t`, typed-ahead input discarded first: `true` only for a line that is
-/// exactly `yes` after trimming. A question that `t` does not take and typed-ahead input that
-/// cannot be discarded (nothing is read then), the end of input, a failed read and a line over
-/// [`MAX_ANSWER`] bytes are `false`. After any answer but `yes`, what is left of the input is
-/// discarded too, so a refused paste does not reach the shell after `sally` exits.
-pub fn asked_yes(t: &mut Tty<'_>) -> bool {
+/// Reads the answer to [`QUESTION`], which stands on `t`: `true` only for a line that is exactly
+/// `yes` after trimming. The end of input, a failed read and a line over [`MAX_ANSWER`] bytes are
+/// `false`. After any answer but `yes`, what is left of the input is discarded, so a refused paste
+/// does not reach the shell after `sally` exits.
+fn answered_yes(t: &mut Tty<'_>) -> bool {
     let mut line = Vec::new();
-    let read = write!(t.output, "{QUESTION}")
-        .and_then(|()| t.output.flush())
-        .and_then(|()| (t.flush)())
-        .and_then(|()| {
-            (&mut *t.input)
-                .take(MAX_ANSWER.saturating_add(1))
-                .read_until(b'\n', &mut line)
-        });
+    let read = (&mut *t.input)
+        .take(MAX_ANSWER.saturating_add(1))
+        .read_until(b'\n', &mut line);
     let yes = match read {
         Ok(_) if line.ends_with(b"\n") => String::from_utf8(line).is_ok_and(|s| s.trim() == "yes"),
         _ => false,

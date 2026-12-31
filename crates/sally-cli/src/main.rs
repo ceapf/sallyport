@@ -3,12 +3,12 @@
 #![forbid(unsafe_code)]
 
 use std::ffi::OsString;
-use std::io::{BufReader, Write as _};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
-use sally_cli::approve::{Size, Tty, on_terminal, terminal_size};
+use sally_cli::approve::{Size, Tty, asking, on_terminal, terminal_size};
 use sally_cli::client::{Client, Error, socket_path};
 use sally_cli::commands::{self, Out, failed};
 use sally_cli::given::Given;
@@ -240,7 +240,7 @@ enum AuditCmd {
 enum SecretsCmd {
     /// Store a secret. The value comes from stdin, or from a prompt that does not echo (up to
     /// 4094 bytes; longer values on stdin). Ctrl-C cancels the prompt; if the terminal is ever
-    /// left without echo, `stty echo` turns it back on.
+    /// left without echo, `stty echo isig` brings it back, and Ctrl-C with it.
     Set {
         /// The name: 1-64 characters of A-Z, 0-9 and _, starting with a letter.
         name: String,
@@ -726,26 +726,6 @@ fn no_question(err: &mut dyn std::io::Write) -> u8 {
         "sally: the terminal (/dev/tty) could not be opened for the question"
     );
     EXIT_FAILED
-}
-
-/// `with` given `tty` to ask on; `None` when it cannot be opened for both ways.
-fn asking<T>(tty: &std::fs::File, with: impl FnOnce(&mut Tty<'_>) -> T) -> Option<T> {
-    let (Ok(r), Ok(mut w)) = (tty.try_clone(), tty.try_clone()) else {
-        return None;
-    };
-    // One byte at a time, as `approve` reads: nothing typed ahead waits where tcflush cannot
-    // reach it.
-    let mut input = BufReader::with_capacity(1, r);
-    let mut flush = || {
-        rustix::termios::tcflush(tty, rustix::termios::QueueSelector::IFlush).map_err(Into::into)
-    };
-    let mut size = || terminal_size(tty);
-    Some(with(&mut Tty {
-        input: &mut input,
-        output: &mut w,
-        flush: &mut flush,
-        size: &mut size,
-    }))
 }
 
 /// The launch gate for the manifest named `manifest` ([`consent::launch_text`]): the text to send,

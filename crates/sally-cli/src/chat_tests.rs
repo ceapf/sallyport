@@ -168,6 +168,7 @@ fn ran_on(mut fake: Fake, model: &str, typed: &str, on: &On) -> Ran {
             terminal: &mut Tty {
                 input: &mut input,
                 output: &mut tty,
+                quiet: &mut || Ok(()),
                 flush: &mut || Ok(()),
                 size: &mut asking,
             },

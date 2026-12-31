@@ -2,7 +2,8 @@
 //! terminal (`/dev/tty`, never stdin or stdout, so nothing piped in can answer).
 //!
 //! - Answers are whole words: `approve`, `deny`, `deny-all`; anything else asks again.
-//! - Typed-ahead input is discarded before each question (`flush`, tcflush in the binary).
+//! - Echo and the signal keys are off while a screen and its question are drawn ([`Tty::draw`]), and
+//!   typed-ahead input is discarded before each read (`quiet` and `flush`).
 //! - An answer is bound to the prompt on screen when the read began (its id and digest); if
 //!   that prompt closed meanwhile, the line is discarded, never applied to the next one.
 //! - A prompt is laid out here ([`layout`], RT-AG-04): the CLI's lines at the left edge, every
@@ -27,15 +28,18 @@
 //! - The connection ending (sallyd stopped, or dropped this approver for falling behind) is
 //!   told in one line, and `sally` exits non-zero: the prompts still pending are denied.
 
+use std::cell::RefCell;
 use std::collections::{HashSet, VecDeque};
 use std::io::{BufRead, Write};
 
+use rustix::termios::{LocalModes, QueueSelector, tcflush};
 use sally_proto::{Closed, Flood, Prompt, Prompts, method, notification};
 use serde_json::{Value, json};
 
 use crate::client::{Client, Error};
 use crate::commands::failed;
 use crate::marked::Sink;
+use crate::secrets::Quiet;
 use crate::{EXIT_FAILED, EXIT_REFUSED, clean};
 
 /// The terminal: where prompts are shown and answers read.
@@ -44,11 +48,36 @@ pub struct Tty<'a> {
     pub input: &'a mut dyn BufRead,
     /// Prompts and questions.
     pub output: &'a mut dyn Write,
-    /// Discards typed-ahead input; called before each read. When it fails, nothing is read:
-    /// the input could be an answer typed before the question.
+    /// Turns echo and the signal keys off until the next `flush`; called before each question is
+    /// drawn ([`Tty::draw`]). When it fails, nothing is drawn.
+    pub quiet: &'a mut dyn FnMut() -> std::io::Result<()>,
+    /// Discards typed-ahead input and then ends what `quiet` did; called before each read. When it
+    /// fails, nothing is read: the input could be an answer typed before the question.
     pub flush: &'a mut dyn FnMut() -> std::io::Result<()>,
     /// The terminal's size, read before a prompt's first screen and after every line typed.
     pub size: &'a mut dyn FnMut() -> Size,
+}
+
+impl Tty<'_> {
+    /// Draws a question and what stands above it with `write`, whole, before its answer is read:
+    /// echo and the signal keys off, all of it written, the input discarded, then both as they were.
+    /// So no key typed meanwhile is shown among the lines or read as the answer, and a Ctrl-C is
+    /// thrown away with the rest. A key typed after the discard is kept unseen, which is safe: the
+    /// whole question was given to the terminal by then. TODO(#662): what is still on its way of a
+    /// paste comes then too, and can be an answer.
+    ///
+    /// # Errors
+    /// The first step that failed; nothing may be read then. The settings are put back after a
+    /// failed write too.
+    pub(crate) fn draw(
+        &mut self,
+        write: impl FnOnce(&mut dyn Write) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        (self.quiet)()?;
+        let written = write(self.output).and_then(|()| self.output.flush());
+        let back = (self.flush)();
+        written.and(back)
+    }
 }
 
 /// A terminal's size; 0 for either means it is not known.
@@ -495,27 +524,49 @@ impl Queue {
     }
 }
 
-/// Runs the approver on the terminal `tty` (`/dev/tty`) until it closes or the connection
-/// ends: the terminal's input is discarded (tcflush) before each read, and answers are read one
-/// byte at a time, so a read never takes input past the answer's newline and nothing typed
-/// ahead waits in a buffer that tcflush cannot reach. (A terminal in canonical mode hands out
-/// at most one line per read anyway; the one-byte reads keep that true in any mode.)
+/// Runs the approver on the terminal `tty` (`/dev/tty`) until it closes or the connection ends
+/// ([`asking`]).
 pub fn on_terminal(tty: &std::fs::File, c: &mut Client, err: &mut dyn Sink) -> u8 {
+    asking(tty, |t| approve(c, t, err)).unwrap_or(EXIT_FAILED)
+}
+
+/// `with` given `tty` (`/dev/tty`) to ask on; `None` when it cannot be opened for both ways.
+/// Answers are read one byte at a time, so a read never takes input past the answer's newline and
+/// nothing typed ahead waits in a buffer that a discard cannot reach. (A terminal in canonical mode
+/// hands out at most one line per read anyway; the one-byte reads keep that true in any mode.)
+pub fn asking<T>(tty: &std::fs::File, with: impl FnOnce(&mut Tty<'_>) -> T) -> Option<T> {
     let (Ok(r), Ok(mut w)) = (tty.try_clone(), tty.try_clone()) else {
-        return EXIT_FAILED;
+        return None;
     };
     let mut input = std::io::BufReader::with_capacity(1, r);
+    // Holds the terminal's own settings while a question is drawn. Let go of on the way out of a
+    // panic too, which puts them back.
+    let drawing = RefCell::new(None);
+    let mut quiet = || {
+        if drawing.borrow().is_some() {
+            // Quiet already: read now, the settings to put back would be the quiet ones.
+            return Ok(());
+        }
+        let off = LocalModes::ECHO.union(LocalModes::ECHONL.union(LocalModes::ISIG));
+        let set = Quiet::set(tty, |modes| modes.local_modes.remove(off))?;
+        *drawing.borrow_mut() = Some(set);
+        Ok(())
+    };
     let mut flush = || {
-        rustix::termios::tcflush(tty, rustix::termios::QueueSelector::IFlush).map_err(Into::into)
+        let done = match drawing.take() {
+            Some(quiet) => quiet.back(),
+            None => tcflush(tty, QueueSelector::IFlush),
+        };
+        done.map_err(Into::into)
     };
     let mut size = || terminal_size(tty);
-    let mut t = Tty {
+    Some(with(&mut Tty {
         input: &mut input,
         output: &mut w,
+        quiet: &mut quiet,
         flush: &mut flush,
         size: &mut size,
-    };
-    approve(c, &mut t, err)
+    }))
 }
 
 /// `fd`'s terminal size; 0 by 0 (not known) when it cannot be read.
@@ -691,13 +742,13 @@ fn ask(c: &mut Client, tty: &mut Tty<'_>, q: &mut Queue, p: &Prompt) -> Result<O
             "approve, deny or deny-all? "
         };
         let mut line = String::new();
-        let read = write!(tty.output, "{}{question}", now.screen(p))
-            .and_then(|()| tty.output.flush())
-            .and_then(|()| (tty.flush)())
+        let screen = format!("{}{question}", now.screen(p));
+        let read = tty
+            .draw(|out| out.write_all(screen.as_bytes()))
             .and_then(|()| tty.input.read_line(&mut line));
         if !matches!(read, Ok(n) if n > 0) {
-            // The terminal is gone, did not take the screen, or holds what may have been typed
-            // before the question: the prompt on screen is denied.
+            // The terminal is gone, could not be set for the screen, did not take it, or holds what
+            // may have been typed before the question: the prompt on screen is denied.
             return no_input(c, tty, p).map(Some);
         }
         while let Some(n) = c.try_note()? {

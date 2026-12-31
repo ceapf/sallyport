@@ -4,14 +4,14 @@
 //! A value never comes from argv or the environment (SI-3). Piped stdin is one bounded read
 //! with one trailing newline removed; a terminal gets a prompt with echo off, restored on every
 //! return, Ctrl-C included: it cancels the prompt instead of killing the process. A signal
-//! from outside the terminal (SIGTERM, SIGHUP) still ends it with echo off; `stty echo` turns
-//! it back on. The value is read before the lock is taken, so no lock is
+//! from outside the terminal (SIGTERM, SIGHUP) still ends it with echo and the signal keys off;
+//! `stty echo isig` turns them back on. The value is read before the lock is taken, so no lock is
 //! held across a prompt. Messages never name the secret or show its value.
 
 use std::io::{Read, Write};
 use std::path::Path;
 
-use rustix::termios::{OptionalActions, QueueSelector, Termios, tcflush, tcsetattr};
+use rustix::termios::{OptionalActions, QueueSelector, Termios, tcflush, tcgetattr, tcsetattr};
 use sally_core::secrets::{MAX_VALUE_BYTES, SecretStore, SecretsError, SetOutcome, is_secret_name};
 use zeroize::Zeroizing;
 
@@ -165,8 +165,58 @@ fn finish(mut buf: Zeroizing<Vec<u8>>) -> Result<Zeroizing<String>, ValueError> 
 /// not be discarded. The call that sets them empties the line buffer alone, which holds 4095 bytes:
 /// what waits behind a full one would come after it, as if typed then. So all is discarded first.
 fn discard_and_set(tty: &std::fs::File, settings: &Termios) -> rustix::io::Result<()> {
+    // No `?` here: a terminal left without echo is worse than an error told one call later.
     let discarded = tcflush(tty, QueueSelector::IFlush);
     tcsetattr(tty, OptionalActions::Flush, settings).and(discarded)
+}
+
+/// A terminal with other settings for a while: [`Quiet::back`], or letting go of it, puts back those
+/// it had. That is tried once.
+pub(crate) struct Quiet<'a> {
+    tty: &'a std::fs::File,
+    /// The settings read just before the change; `None` once putting them back was tried.
+    saved: Option<Termios>,
+}
+
+impl<'a> Quiet<'a> {
+    /// `tty` with its settings changed by `change`, its unread input discarded.
+    pub(crate) fn set(
+        tty: &'a std::fs::File,
+        change: impl FnOnce(&mut Termios),
+    ) -> rustix::io::Result<Self> {
+        // In the background the kernel stops the process at this call, which changes no setting:
+        // what is read next is what the terminal has once the process is in front.
+        tcflush(tty, QueueSelector::IFlush)?;
+        let saved = tcgetattr(tty)?;
+        let mut quiet = saved.clone();
+        change(&mut quiet);
+        // Before the change: a discard that fails may leave the terminal changed.
+        let changed = Self {
+            tty,
+            saved: Some(saved),
+        };
+        discard_and_set(tty, &quiet)?;
+        Ok(changed)
+    }
+
+    /// Discards the unread input, then puts the settings back: nothing that was typed meanwhile is
+    /// shown or read. An error of either says that some of it may still come.
+    pub(crate) fn back(mut self) -> rustix::io::Result<()> {
+        self.restore()
+    }
+
+    fn restore(&mut self) -> rustix::io::Result<()> {
+        match self.saved.take() {
+            Some(saved) => discard_and_set(self.tty, &saved),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Drop for Quiet<'_> {
+    fn drop(&mut self) {
+        let _ = self.restore();
+    }
 }
 
 /// One line from the terminal `tty` with echo off, after `prompt` on `err`. Line editing stays
@@ -184,28 +234,20 @@ pub fn read_terminal(
     prompt: &str,
     err: &mut dyn Write,
 ) -> Result<Zeroizing<String>, ValueError> {
-    use rustix::termios::{LocalModes, SpecialCodeIndex, tcgetattr};
-    struct Restore<'a>(&'a std::fs::File, rustix::termios::Termios);
-    impl Drop for Restore<'_> {
-        fn drop(&mut self) {
-            let _ = discard_and_set(self.0, &self.1);
-        }
-    }
-    let term = |e: rustix::io::Errno| ValueError::Terminal(e.to_string());
-    let saved = tcgetattr(tty).map_err(term)?;
-    let mut quiet = saved.clone();
-    quiet.local_modes.remove(LocalModes::ECHO);
-    // 0 is `_POSIX_VDISABLE` on Linux: no interrupt character, so signals stay as they are.
-    let cancel = Some(saved.special_codes[SpecialCodeIndex::VINTR]).filter(|c| *c != 0);
-    if let Some(c) = cancel {
-        quiet.local_modes.remove(LocalModes::ISIG);
-        quiet.special_codes[SpecialCodeIndex::VEOL] = c;
-    }
-    // Before the change: a discard that fails may leave the terminal changed.
-    let _restore = Restore(tty, saved);
+    use rustix::termios::{LocalModes, SpecialCodeIndex};
+    let mut cancel = None;
     // Input that has arrived before the prompt (already shown with echo on) is discarded, not taken
     // as the value (as glibc's getpass).
-    discard_and_set(tty, &quiet).map_err(term)?;
+    let _quiet = Quiet::set(tty, |modes| {
+        modes.local_modes.remove(LocalModes::ECHO);
+        // 0 is `_POSIX_VDISABLE` on Linux: no interrupt character, so signals stay as they are.
+        cancel = Some(modes.special_codes[SpecialCodeIndex::VINTR]).filter(|c| *c != 0);
+        if let Some(c) = cancel {
+            modes.local_modes.remove(LocalModes::ISIG);
+            modes.special_codes[SpecialCodeIndex::VEOL] = c;
+        }
+    })
+    .map_err(|e| ValueError::Terminal(e.to_string()))?;
     let _ = write!(err, "{prompt}");
     let _ = err.flush();
     let mut reader = tty;

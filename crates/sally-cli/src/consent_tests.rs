@@ -53,7 +53,7 @@ fn ask(typed: &[u8]) -> (bool, String, usize) {
 }
 
 /// [`ask`] on a terminal whose typed-ahead input can be discarded (`flush_ok`) or not; also how
-/// many bytes of `typed` were read.
+/// many bytes of `typed` were read. The question has no block above it.
 fn ask_flushing(typed: &[u8], flush_ok: bool) -> (bool, String, usize, u64) {
     let mut input = Cursor::new(typed.to_vec());
     let mut output = Vec::new();
@@ -71,18 +71,55 @@ fn ask_flushing(typed: &[u8], flush_ok: bool) -> (bool, String, usize, u64) {
         let mut t = Tty {
             input: &mut input,
             output: &mut output,
+            quiet: &mut || Ok(()),
             flush: &mut flush,
             size: &mut size,
         };
-        asked_yes(&mut t)
+        super::ask(&[], &mut t, &mut Vec::new()).is_ok()
     };
     let read = input.position();
-    (
-        answer,
-        String::from_utf8(output).unwrap(),
-        flushes.get(),
-        read,
-    )
+    (answer, on_screen(&output), flushes.get(), read)
+}
+
+/// A launch whose terminal cannot turn echo and the signal keys off, or cannot be set back, is
+/// refused with the reason, and does not read the `yes` that is there. In the first case it shows
+/// nothing of its block.
+#[test]
+fn a_launch_is_refused_on_a_terminal_that_cannot_be_set() {
+    let set = |works: bool| {
+        if works {
+            return Ok(());
+        }
+        Err(std::io::Error::other("tcsetattr failed"))
+    };
+    for quiet_works in [false, true] {
+        let mut input = Cursor::new(b"yes\n".to_vec());
+        let (mut output, mut err, flushes) = (Vec::new(), Vec::new(), Cell::new(0));
+        let came = {
+            let mut t = Tty {
+                input: &mut input,
+                output: &mut output,
+                quiet: &mut || set(quiet_works),
+                flush: &mut || {
+                    flushes.set(flushes.get() + 1);
+                    set(false)
+                },
+                size: &mut no_size,
+            };
+            super::ask(&["a line".to_owned()], &mut t, &mut err)
+        };
+        assert_eq!((came, input.position()), (Err(EXIT_REFUSED), 0));
+        let shown = if quiet_works {
+            format!("a line\n{QUESTION}")
+        } else {
+            String::new()
+        };
+        assert_eq!(on_screen(&output), shown);
+        assert_eq!(flushes.get(), usize::from(quiet_works));
+        let says = "sally: the terminal could not be set for the question, or set back: tcsetattr \
+                    failed; not started\n";
+        assert_eq!(String::from_utf8(err).unwrap(), says);
+    }
 }
 
 #[test]
@@ -498,6 +535,7 @@ fn launch_on_wide(
         let mut t = Tty {
             input: &mut input,
             output: &mut output,
+            quiet: &mut || Ok(()),
             flush: &mut flush,
             size: &mut size,
         };
@@ -569,10 +607,15 @@ fn a_launch_that_the_terminal_does_not_show_whole_is_refused() {
                 config: &config,
             };
             let mut input = Cursor::new(b"yes\n".to_vec());
+            let mut puts_back = 0;
             let mut terminal = Tty {
                 input: &mut input,
                 output: &mut Full(space),
-                flush: &mut || Ok(()),
+                quiet: &mut || Ok(()),
+                flush: &mut || {
+                    puts_back += 1;
+                    Ok(())
+                },
                 size: &mut no_size,
             };
             let mut err = Vec::new();
@@ -595,6 +638,7 @@ fn a_launch_that_the_terminal_does_not_show_whole_is_refused() {
             assert_eq!(err.lines().count(), usize::from(says.is_some()), "{at}");
             let read = if says.is_none() { 4 } else { 0 };
             assert_eq!(input.position(), read, "{at}");
+            assert_eq!(puts_back, 1, "the settings, once: {at}");
         }
     }
 }
