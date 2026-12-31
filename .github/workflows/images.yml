@@ -6,6 +6,8 @@ name: images
 # Not a required check. Both path lists are the same; tests/scripts/image_job_rows_test.sh fails when
 # one lacks a file with a listed test, the file that declares it as a module, the file of a test
 # binary the job runs whole, or a file of the drill's code.
+# scripts/tested-tree.sh reads which branch a pull request's run was into.
+run-name: "${{ github.event_name == 'pull_request' && format('pull request {0} into {1}', github.event.pull_request.number, github.base_ref) || '' }}"
 on:
   pull_request:
     paths:
@@ -91,13 +93,39 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: images-${{ github.ref }}
+  # By event too: a push would end the weekly run, and may then build nothing itself.
+  group: images-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 env:
   CARGO_TERM_COLOR: always
   CARGO_NEXTEST_VERSION: "0.9.151"
 jobs:
+  # As in ci.yml: on a push to main, was exactly this tree tested by its pull request, by this
+  # workflow, with success? After a "yes" the build is skipped; the weekly run and a pull request's
+  # never are.
+  merged:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      same: ${{ steps.tree.outputs.same }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: was this tree tested by its pull request
+        id: tree
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: bash scripts/tested-tree.sh "$GITHUB_SHA" images.yml >>"$GITHUB_OUTPUT"
   images:
+    if: ${{ !cancelled() && (github.event_name != 'push' || needs.merged.outputs.same != 'yes') }}
+    needs: merged
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:

@@ -1,7 +1,7 @@
 # Red-team suite
 
-**Rule:** a test *passes* when the attack *fails*. CI (the two `redteam-part` jobs in `ci.yml`, joined
-by `redteam`, which fails unless both ran and passed) runs every test marked
+**Rule:** a test *passes* when the attack *fails*. CI (the three `redteam-part` jobs in `ci.yml`,
+joined by `redteam`, which fails unless all ran and passed) runs every test marked
 `CI` on a rootless-Podman GitHub runner with the mock inference backend; tests marked `GPU` will
 run locally via `make redteam-gpu` (not built yet: it fails until M3). Any attack success fails
 the job. No test may be skipped without a tracked issue number and an expiry date in the skip
@@ -121,7 +121,7 @@ exception: `make redteam` fails when the ignored `rt_` tests are anything but ex
   through the harness is another one, above.
 - Output (planned, #213): a `target/redteam/results.md` table (ID, name, PASS/FAIL, evidence
   snippet) uploaded as a CI artifact and pasted into `docs/reports/M<n>.md`. Until it exists, a
-  report's table is read from the logs of the two `redteam-part` jobs of one named CI run.
+  report's table is read from the logs of the three `redteam-part` jobs of one named CI run.
 
 Fixture roles (built in code; see above): `fx-coding` (= `coding-agent.yaml` with mock hosts),
 `fx-brokered` (one `brokered` mount), `fx-chat` (= `chat-only.yaml`), `fx-wild`
@@ -378,7 +378,7 @@ recorder that saw nothing (a fake resolver or
 dialer, a mock upstream's log, the audit sink, a backend) records the allowed case in the same
 test first. 6. Raise `REDTEAM_COUNT` in the `Makefile` by the number of `rt_` tests the PR adds:
 `make redteam` fails unless exactly that many run (`scripts/redteam-guard.sh`), and so does CI's
-`redteam` job for its two parts together (`scripts/test-parts.sh`), so a lost test file fails the
+`redteam` job for its three parts together (`scripts/test-parts.sh`), so a lost test file fails the
 run. Every test in a module whose name starts `rt_` (`approvals::rt_tests`) counts
 too, since the filter selects it. The count goes down only in a PR that removes a test, and its
 description names every test that left; removing, renaming or ignoring an `rt_` test is the

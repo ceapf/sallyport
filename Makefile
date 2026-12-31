@@ -2,7 +2,7 @@
 CARGO ?= cargo --locked
 MUSL  := x86_64-unknown-linux-musl
 
-.PHONY: lint fmt clippy fuzz-check deny forbid-unsafe test test-scripts test-harness nextest nextest-rest coverage mutants mutants-wide-core mutants-wide-sallyd mutants-wide-shim mutants-wide-cli mutants-wide-keys mutants-paths zizmor shim shim-check images images-install fuzz fuzz-part fuzz-both redteam redteam-lists redteam-part redteam-both engine-rows engine-rows-lint loaded-repeat redteam-gpu e2e-gpu doctor
+.PHONY: lint fmt clippy fuzz-check deny forbid-unsafe test test-scripts test-harness nextest nextest-rest coverage mutants mutants-wide-core mutants-wide-sallyd mutants-wide-shim mutants-wide-cli mutants-wide-keys mutants-paths zizmor shim shim-check images images-install fuzz fuzz-part fuzz-joined redteam redteam-lists redteam-part redteam-joined engine-rows engine-rows-lint loaded-repeat redteam-gpu e2e-gpu doctor
 
 lint: fmt clippy engine-rows-lint fuzz-check forbid-unsafe deny mutants-paths
 
@@ -58,12 +58,12 @@ test: test-scripts shim-check
 # Shell-script tests (doctor's --redact filter, the commit trailer check, the check that a change
 # to an image raises its contract number or says why not, the mutation and coverage gates, the
 # mutation lists' path and reach checks, the nightly's shard matrix, the test-run sweep, the CI
-# disk check, CI's install of cargo-nextest, the red-team guard, the checks that CI's divided test
-# runs lose no test and its divided fuzz run no target, the loaded repeat's verdicts, the image
-# build's Containerfile check and pins reader, its fetcher, its context checks and lock install,
-# its engine build, its checks of the inference image, and the image job's rows), and the check
-# that the red-team tests, the suite document and the threat model name each other
-# (scripts/suite_names.py, python3 >= 3.12).
+# disk check, CI's install of cargo-nextest and cargo-fuzz, the red-team guard, the checks that CI's
+# divided test runs lose no test and its divided fuzz run no target, the question whether a merge's
+# tree was tested already, the loaded repeat's verdicts, the image build's Containerfile check and
+# pins reader, its fetcher, its context checks and lock install, its engine build, its checks of the
+# inference image, and the image job's rows), and the check that the red-team tests, the suite
+# document and the threat model name each other (scripts/suite_names.py, python3 >= 3.12).
 test-scripts:
 	bash tests/scripts/redact_test.sh
 	bash tests/scripts/check_trailers_test.sh
@@ -76,10 +76,11 @@ test-scripts:
 	bash tests/scripts/test_run_test.sh
 	bash tests/scripts/disk_lock_test.sh
 	bash tests/scripts/disk_check_test.sh
-	bash tests/scripts/install_nextest_test.sh
+	bash tests/scripts/install_release_test.sh
 	bash tests/scripts/redteam_guard_test.sh
 	bash tests/scripts/test_parts_test.sh
 	bash tests/scripts/fuzz_parts_test.sh
+	bash tests/scripts/tested_tree_test.sh
 	bash tests/scripts/loaded_repeat_test.sh
 	bash tests/scripts/image_check_test.sh
 	bash tests/scripts/image_fetch_test.sh
@@ -314,10 +315,10 @@ mutants-paths:
 zizmor:
 	zizmor --min-severity low .github/workflows
 
-# Fuzz smoke: 60 s per target (needs nightly + cargo-fuzz; CI pins both). The targets are those of
-# fuzz/Cargo.toml, every second one in each of two parts (scripts/fuzz-parts.sh). CI runs the parts
-# in two jobs, each with `fuzz-part`; `fuzz-both`, its last job, takes what they ran (RESULT, RAN_1
-# and RAN_2 in its environment) and fails unless both succeeded and every target ran once.
+# Fuzz smoke: 60 s per target, on x86-64 Linux (needs nightly + cargo-fuzz; CI pins both). They are those of
+# fuzz/Cargo.toml, every third one in each of three parts (scripts/fuzz-parts.sh). CI runs the parts
+# in three jobs, each with `fuzz-part`; `fuzz-joined`, its last job, takes what they ran (RESULT and
+# RAN_1 to RAN_3 in its environment) and fails unless all succeeded and every target ran once.
 FUZZ_SECS ?= 60
 CARGO_FUZZ_TOOLCHAIN ?= +nightly
 FUZZ_RAN := target/fuzz-ran
@@ -326,13 +327,14 @@ fuzz:
 	@mkdir -p target
 	$(FUZZ_PART) 1 $(FUZZ_RAN)
 	$(FUZZ_PART) 2 $(FUZZ_RAN)
+	$(FUZZ_PART) 3 $(FUZZ_RAN)
 
 fuzz-part:
 	@mkdir -p target
 	$(FUZZ_PART) $(PART) $(FUZZ_RAN)
 
-fuzz-both:
-	@bash scripts/fuzz-parts.sh both
+fuzz-joined:
+	@bash scripts/fuzz-parts.sh joined
 
 # Static shim for the workspace and harness images (images/build.sh copies it into each build
 # context).
@@ -414,21 +416,21 @@ redteam: redteam-lists
 	  $(TEST_RUN) $(CARGO) nextest run --workspace --no-tests=fail --run-ignored only -E '$(REDTEAM_WSL_FILTER)'; \
 	else echo "redteam: not WSL: $(REDTEAM_WSL_TEST) skipped (ignored), not passed"; fi
 
-# CI's red team in two parts, PART=1 and PART=2, by nextest's own partition: the tests are dealt out
-# in turn over all test files. Each part must run its own list, and says in `ran` what it ran;
-# `redteam-both`, CI's last job, takes the two (RESULT, RAN_1 and RAN_2 in its environment) and
-# fails unless both parts succeeded and ran REDTEAM_COUNT tests together (scripts/test-parts.sh).
+# CI's red team in three parts, PART=1 to PART=3, by nextest's own partition: the tests are dealt
+# out in turn over all test files. Each part must run its own list, and says in `ran` what it ran;
+# `redteam-joined`, CI's last job, takes the three (RESULT and RAN_1 to RAN_3 in its environment) and
+# fails unless all parts succeeded and ran REDTEAM_COUNT tests together (scripts/test-parts.sh).
 REDTEAM_REPORT := target/nextest/redteam-part/junit.xml
 redteam-part: redteam-lists
-	@case '$(PART)' in 1|2) ;; *) echo "redteam-part: PART must be 1 or 2"; exit 1 ;; esac
-	$(LIST) -E '$(REDTEAM_FILTER)' --partition slice:$(PART)/2 >$(REDTEAM_LISTS)/part
+	@case '$(PART)' in 1|2|3) ;; *) echo "redteam-part: PART must be 1, 2 or 3"; exit 1 ;; esac
+	$(LIST) -E '$(REDTEAM_FILTER)' --partition slice:$(PART)/3 >$(REDTEAM_LISTS)/part
 	rm -f $(REDTEAM_REPORT) $(REDTEAM_LISTS)/ran
-	$(TEST_RUN) $(CARGO) nextest run --profile redteam-part --workspace --no-fail-fast --no-tests=fail -E '$(REDTEAM_FILTER)' --partition slice:$(PART)/2
+	$(TEST_RUN) $(CARGO) nextest run --profile redteam-part --workspace --no-fail-fast --no-tests=fail -E '$(REDTEAM_FILTER)' --partition slice:$(PART)/3
 	bash scripts/test-parts.sh ran $(REDTEAM_LISTS)/part $(REDTEAM_REPORT) >$(REDTEAM_LISTS)/ran
 	@echo "redteam-part: $(REDTEAM_WSL_TEST) skipped (ignored), not passed: only make redteam runs it, on WSL"
 
-redteam-both:
-	@bash scripts/test-parts.sh both $(REDTEAM_COUNT)
+redteam-joined:
+	@bash scripts/test-parts.sh joined $(REDTEAM_COUNT)
 
 # What the stand-in engine stands for, asked of the bundled inference image and a real model:
 # MODEL is its SHA-256 in the user's library, as `sally models list` shows it. By hand only, one
