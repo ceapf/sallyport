@@ -1789,23 +1789,41 @@ fn an_engine_that_is_not_started_offline_is_refused() {
 }
 
 /// The engine's command is the fixed one for its launch's context and CPU limit, token for
-/// token: each token changed or left out, and any added, is refused. So `-ngl` above 0, another
-/// `-c` (0 included), other thread counts, the prompt cache, the context checkpoints, other
-/// batch sizes or a cache type never pass. Control: the builder's argv passes.
+/// token: each token changed or left out, and any added, is refused. So, for the processor's,
+/// `-ngl` above 0, and for either another `-c` (0 included), other thread counts, the prompt
+/// cache, the context checkpoints, other batch sizes or a cache type never pass. The engine on the
+/// graphics card is held to its own command in the same way: without `--device CUDA0` it would go
+/// on with the processor when it finds no card. Control: each builder's argv passes.
 #[test]
 fn an_engine_command_one_token_away_is_refused() {
     let f = Fx::new();
     let (a, ia) = inference_base(&f);
-    check_argv(&a, &ia).unwrap();
+    no_token_of_the_engines_command_may_differ(&a, &ia);
+
+    let (a, ia) = card_base(&f);
+    no_token_of_the_engines_command_may_differ(&a, &ia);
+    let at = a.iter().position(|x| x == "CUDA0").unwrap();
+    assert_eq!(a[at - 1], "--device", "{a:?}");
+    let mut without = a.clone();
+    without.drain(at - 1..=at);
+    let e = check_argv(&without, &ia).unwrap_err().to_string();
+    assert!(e.contains("command must be the fixed one"), "{e}");
+}
+
+/// [`an_engine_command_one_token_away_is_refused`] for one engine's argv and its policy.
+fn no_token_of_the_engines_command_may_differ(a: &[String], ia: &Allowed) {
+    let a = a.to_vec();
+    check_argv(&a, ia).unwrap();
+    let kind = ia.engine.as_ref().unwrap().kind;
     let at = a.iter().position(|x| x == "llama-server").unwrap();
     let refused_under = |b: &[String], policy: &Allowed, what: &str| {
         let r = check_argv(b, policy);
         assert!(
             matches!(&r, Err(ArgvError::Forbidden(m)) if m.starts_with("the Inference command must be")),
-            "{what}: {r:?}"
+            "{kind:?}, {what}: {r:?}"
         );
     };
-    let refused = |b: &[String], what: &str| refused_under(b, &ia, what);
+    let refused = |b: &[String], what: &str| refused_under(b, ia, what);
     for i in at..a.len() {
         let mut left_out = a.clone();
         let gone = left_out.remove(i);
