@@ -1,5 +1,5 @@
-//! A session's running floor: starts the two threads of `floor.rs` and turns a breach into its
-//! `session.resource_limit` entry.
+//! A session's running floor (RT-AG-09): starts the two threads of `floor.rs` and turns a breach
+//! into its `session.resource_limit` entry.
 //!
 //! It runs from before `podman start` until the container is confirmed gone: a launch holds it
 //! while it can still fail, the watchdog from then on. The entry is handed to the session's writer
