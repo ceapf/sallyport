@@ -99,6 +99,13 @@ check "a card's fetch that fails is one ($err)" '[ "$rc" -ne 0 ] && [[ "$err" ==
 for f in images.lock engine/record engine-gpu/record; do
   check "it leaves no $f" '[ ! -e "$out/$f" ] && [ -e "$out/$f.previous" ]'
 done
+# An input of images/pins that fails ends it too, before anything of the card's is asked for.
+echo wheel >"$tmp/broken"
+fetched fetch_card
+check "a fetch that fails before the card's is one ($err)" \
+  '[ "$rc" -ne 0 ] && [[ "$err" == *wheel* ]]'
+check "and nothing of the card's was asked for: $(cat "$tmp/calls")" \
+  '! grep -q cuda-nvcc "$tmp/calls"'
 echo none >"$tmp/broken"
 
 sed 's/^\(file cmake .*\) 5 /\1 6 /' "$pins-gpu" >"$tmp/changed"

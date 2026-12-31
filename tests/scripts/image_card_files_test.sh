@@ -5,9 +5,9 @@
 # Held against it, as text: the libraries that images/engine-gpu/compile.sh takes out, and of
 # images/inference-gpu the COPY lines, the list of paths with their folders and modes (files), and
 # the files whose needs are listed (libs), with the one loader that they name and every library that
-# they need: it is in the image, or it is the driver's libcuda.so.1. Also the image's ENV lines against its list of variables (env), and its one LABEL
-# line against CARD_LABEL and CARD_KIND. Each kind of difference alone is refused, in copies. Runs
-# via `make test-scripts`.
+# they need: it is in the image, or it is the driver's libcuda.so.1. Also the image's ENV lines
+# against its list of variables (env), and its one LABEL line against CARD_LABEL and CARD_KIND. Each
+# kind of difference alone is refused, in copies. Runs via `make test-scripts`.
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/../.." && pwd)"

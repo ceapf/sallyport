@@ -1369,7 +1369,7 @@ fn rt_sup_08_a_bundled_image_of_another_contract_is_refused_for_every_role() {
 /// RT-SUP-08: a manifest that names an image by a digest of `images.lock`, here the one of its
 /// inference entry, gets the same check; one that names an image the lock does not is not
 /// checked, since it brings its own entry. The two launchers differ in their lock only. (That
-/// each of the three entries counts is a unit test's.)
+/// each of the four entries counts is a unit test's.)
 #[test]
 fn rt_sup_08_a_manifest_that_names_a_bundled_digest_is_checked_like_the_default() {
     let (dir, _cleanup) = scratch("contract-named");

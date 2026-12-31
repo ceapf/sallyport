@@ -207,8 +207,8 @@ launch is refused `image-mismatch`, whose text says what to run. Checked are an 
 role's bundled default, an inference image, and any image of which `images.lock` names a digest,
 whatever name, role and digest it has in the manifest (podman can list two for one image). An
 image that a manifest names is not checked when the lock names none of its digests: it brings its
-own entry. Both labels are the word of whoever built the image. They find a mix-up, not a forged
-image.
+own entry. All three labels are the word of whoever built the image. They find a mix-up, not a
+forged image.
 
 The number goes up in two cases: when what `sallyd` expects of an image changes, and when a security
 fix changes what goes into an image. It is one number for all bundled images. After the second case

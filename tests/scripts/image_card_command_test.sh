@@ -89,12 +89,13 @@ $both" ]'
 
 # Each of the two folders alone has too little room, by a df that knows one of them as full: the one
 # that the build writes to, which may be on another disk than the checkout and is made first, and
-# sallyd's.
+# sallyd's. A df that gives no number is no answer, so it is not room enough either.
 CARD_ROOM_BYTES=1000
+low=999
 df() {
   [ -d "${!#}" ] || return 1
   echo Avail
-  if [ "${!#}" = "$(cat "$tmp/full")" ]; then echo 999; else echo 1000; fi
+  if [ "${!#}" = "$(cat "$tmp/full")" ]; then echo "$low"; else echo 1000; fi
 }
 rm -rf "$repo/target/images"
 for full in "$repo/target/images" "$tmp/data/sallyport"; do
@@ -107,6 +108,10 @@ for full in "$repo/target/images" "$tmp/data/sallyport"; do
   run all
   check "the processor's build asks for no such room ($said)" '[ "$rc" -eq 0 ]'
 done
+low=-
+run gpu
+check "a df without a number is refused before any step ($said)" \
+  '[ "$rc" -ne 0 ] && [ -z "$steps" ] && [[ "$said" == *"free at $full,"*"has - bytes"* ]]'
 echo none >"$tmp/full"
 run gpu
 check "room enough at both is enough ($said)" '[ "$rc" -eq 0 ]'

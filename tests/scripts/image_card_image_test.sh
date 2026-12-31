@@ -183,9 +183,9 @@ engine_commit=$commit
 inference-gpu=$prefix-inference-gpu@$card_digest" ]'
 check "the record holds the hash of the engine, the loader and every library" \
   '[ "$(grep -c "^context inference-gpu " "$out/images.fetched")" = $((2 + ${#CARD_LIBS[@]})) ] &&
-   for f in llama-server "${CARD_LIBS[@]}"; do
+   (for f in llama-server "${CARD_LIBS[@]}"; do
      grep -Fxq "output $f $(_sha "$out/engine-gpu/$f")" "$out/images.fetched" || exit 1
-   done'
+   done)'
 check "the record names each input once, the card's too: $(grep '^file ' "$out/images.fetched")" \
   '[ "$(grep "^file " "$out/images.fetched")" = "file cmake $some https://files.example/cmake
 file cuda-nvcc $some https://files.example/cuda-nvcc" ]'
@@ -193,6 +193,30 @@ rc=0
 images inference || rc=$?
 check "the processor's image alone builds, and neither lock nor record names the card's ($err)" \
   '[ "$rc" -eq 0 ] && ! grep -q "gpu\|cuda" "$out/images.lock" "$out/images.fetched"'
+# Each image's key goes by its own file of pins. keys: the two contexts' folders after a build from
+# nothing, the processor's first; a folder's name ends in the key.
+keys() {
+  reset
+  images inference inference-gpu || return 1
+  (cd "$out/context" && echo inference-*)
+}
+before="$(keys)" || true
+check "two contexts, one for each image: $before" \
+  '[[ "$before" =~ ^inference-[0-9a-f]+\ inference-gpu-[0-9a-f]+$ ]]'
+for file in "$pins-gpu" "$pins"; do
+  cp "$file" "$tmp/kept"
+  printf '# another line\n' >>"$file"
+  after="$(keys)" || true
+  cp "$tmp/kept" "$file"
+  if [ "$file" = "$pins" ]; then
+    check "a line in images/pins changes the processor's key alone: $before, $after" \
+      '[ "${after% *}" != "${before% *}" ] && [ "${after#* }" = "${before#* }" ]'
+  else
+    check "a line in images/pins-gpu changes the card's key alone: $before, $after" \
+      '[ "${after% *}" = "${before% *}" ] && [ "${after#* }" != "${before#* }" ]'
+  fi
+done
+reset
 # The hashes that the context's own check gave are what is compared, not the files once more.
 held="$(for f in llama-server "${CARD_LIBS[@]}"; do echo "$f $(_sha "$out/engine-gpu/$f")"; done)"
 check "the control: the hashes of the record pass" \

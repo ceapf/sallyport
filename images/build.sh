@@ -77,10 +77,12 @@
 #
 # Output: target/images/. Nothing is deleted there; fetch and the install unlink only their own
 # temporary file, and podman_tools removes the fresh HOME it made for one call (outside this
-# folder). A fetch or a build that starts first moves an earlier images.lock to
-# images.lock.previous and the records images.fetched and engine/record (for the card's image
-# engine-gpu/record too) to their .previous names (retire_lock: renames, never a delete), so a
-# fetch or build that fails leaves no images.lock for the install to copy and no record. A run
+# folder). A fetch that is interrupted leaves its unfinished file, `.<name>.part.*`, in
+# image-inputs, up to 944 MB for the card's image: nothing reads it, and you may delete it. A fetch
+# or a build that starts first moves an earlier images.lock to images.lock.previous and the records
+# images.fetched and engine/record (for the card's image engine-gpu/record too) to their .previous
+# names (retire_lock: renames, never a delete), so a fetch or build that fails leaves no
+# images.lock for the install to copy and no record. A run
 # stopped before either starts (a failed shim or helper build in `make images`, no build helper, and
 # for `gpu` no state directory or too little room) moves nothing: the earlier lock stays. Each
 # context goes into a directory named by its key and is reused only when identical; a differing one
