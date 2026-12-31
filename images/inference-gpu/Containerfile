@@ -1,7 +1,7 @@
 # The engine image for the graphics card: the engine that images/engine-gpu compiles, the loader and
 # the C libraries that it or a file of the driver names, and nothing else. No shell, no file of the
 # driver, no configuration file. images/build.sh compares every path, every byte, what each file
-# would load and the labels. No launch uses this image.
+# would load and the labels.
 #
 # No step can set a mode here: 0755 is the build context's, for all of them.
 FROM scratch
