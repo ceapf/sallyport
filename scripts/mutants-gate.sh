@@ -42,7 +42,9 @@ timeouts="$(cat "$out/timeout.txt")"
 # A mutant some test ran against lands in caught, missed or timeout.txt; an unviable one never
 # built, so no test ran against it. With no mutant at all, cargo-mutants 27.1.0 still writes the
 # four lists, empty (output.rs:148-158), and returns before the baseline (lab.rs:46-49), after
-# rotating any earlier output away (main.rs:616); re-read those on a version bump.
+# rotating any earlier output away (main.rs:616). Not so with an --in-diff that holds no mutant: it
+# exits 0 before that (main.rs:596-608), so scripts/mutants_diff.py takes the earlier output away
+# itself. Re-read those on a version bump.
 tested="$(cat "$out"/caught.txt "$out"/missed.txt "$out"/timeout.txt 2>/dev/null || true)"
 unviable="$(grep -c '' "$out/unviable.txt" 2>/dev/null || true)"
 

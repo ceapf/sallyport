@@ -45,6 +45,7 @@ gone, and a changed text under crates/ that is not UTF-8. The exit code is 1 if 
 import glob
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -212,12 +213,13 @@ def end_of(lines: list[str], number: int) -> int:
     for index in range(number + 1, len(lines)):
         line = lines[index]
         # rustfmt puts the module's own closing brace alone at the start of a line. A raw text over
-        # several lines may hold such a line too. So may an ordinary one, which is not seen here.
+        # several lines may hold such a line too. So may an ordinary one, or a comment in `/*`: the
+        # module ends too early here then, and a change of tests behind that line counts as code.
         if not closing and line.rstrip() == "}":
             return index
         if closing or not COMMENT_OR_BLANK.match(line):
             closing = open_text(line, closing)
-    # Not found: what follows counts as tests, and a change there runs the file whole.
+    # Not found: what follows counts as tests, and a change there as a change of the tests.
     return len(lines) - 1
 
 
@@ -474,6 +476,10 @@ def run(step: Step, diff: Path) -> tuple[bool, Path]:
     command.append(f"MUTANTS_OUT={out}")
     if not step.whole:
         command.append(f"MUTANTS_IN_DIFF={diff}")
+    # With a diff that holds no mutant cargo-mutants ends with 0 and touches no output, so the gate
+    # would judge an earlier run.
+    if (earlier := out / "mutants.out").exists():
+        shutil.rmtree(earlier)
     out.mkdir(parents=True, exist_ok=True)
     return subprocess.run(command, check=False, env=environment()).returncode == 0, out
 
