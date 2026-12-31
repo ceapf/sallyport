@@ -189,8 +189,8 @@ fn the_reader_refuses_an_arm_of_another_form() {
     read_arms("fn code(&self) {\nSelf::A => {\n\"a\"\n}\n    }");
 }
 
-/// An import or a promote that failed while its file was stored reads as the error it holds, once: its text is that
-/// error's, and it names no source a chain would print again.
+/// An import or a promote that failed while its file was stored reads as the error it holds, once:
+/// its text is that error's, and it names no source a chain would print again.
 #[test]
 fn a_failed_store_reads_as_its_reason_once() {
     let e = LibraryError::NotStored(digest(), Box::new(LibraryError::BlobChanged));

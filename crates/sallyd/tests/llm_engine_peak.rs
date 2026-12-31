@@ -1,9 +1,10 @@
 //! RT-INF-08's memory clause: what one whole reply of an inference engine costs the broker, and
-//! what the replies of all a session's chats at once do (ARCHITECTURE §4.4). Each shape is a reply just under the reply cap, taken through the whole
-//! path (server, backend, a stand-in engine) in a child process of its own (`common::peak`,
-//! sally-core's), by its peak resident memory: no allocator, no `unsafe`. The stand-in makes
-//! its bytes as they are read and the harness's side drops what it reads, so all that a child
-//! holds beyond the control, which answers a short reply on the same path, is the broker's.
+//! what the replies of all a session's chats at once do (ARCHITECTURE §4.4). Each shape is a reply
+//! just under the reply cap, taken through the whole path (server, backend, a stand-in engine) in a
+//! child process of its own (`common::peak`, sally-core's), by its peak resident memory: no
+//! allocator, no `unsafe`. The stand-in makes its bytes as they are read and the harness's side
+//! drops what it reads, so all that a child holds beyond the control, which answers a short reply on
+//! the same path, is the broker's.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 #[allow(dead_code)]

@@ -2009,7 +2009,12 @@ sequenceDiagram
     else ok
         LIB->>D: the gate: audit model.import (not written: nothing changes, no reply)
         LIB->>LIB: chmod 0444, link → blobs/sha256/<hex> (the linked inode must be the verified one), insert row, unlink the partial
-        D-->>U: the stored model's row
+        alt that fails, with model.import written
+            D->>D: audit model.refuse(reason, digest)
+            D-->>U: error with reason
+        else stored
+            D-->>U: the stored model's row
+        end
     end
 ```
 
@@ -2311,13 +2316,13 @@ second try: `sandbox.*` (`sandbox.stop` always among them), the watchdog's
 egress closes (#95, `session-stopped` for a tunnel still open). `session.closed` follows them, and
 nothing of the session follows it (RT-AUD-03), except a next start's `session.unaudited_stop`
 (below) and entries of the session's proxy still outstanding at teardown (TODO(#156)): an append
-that still waited or ran when the egress stop's second bound ran out (an oplog line says how many). `EgressHandle::shutdown` gives the connections 5 s to end by
-themselves, aborts what is left, then waits up to 5 s more until that has ended and what was asked
-for is written, a dropped body's `egress.response` included (#72); a log slowed by many tunnels at
-once can take longer. Beside that second wait, the thread that has the clients of `net.sock` gets
-1 s to end (§7, "The thread of `net.sock`"), and beside both the floor's reader does (§3.5). An
-egress handle that is only dropped waits for
-nothing. Such an entry holds the sandbox's own request text (host, target), redacted with the
+that still waited or ran when the egress stop's second bound ran out (an oplog line says how many).
+`EgressHandle::shutdown` gives the connections 5 s to end by themselves, aborts what is left, then
+waits up to 5 s more until that has ended and what was asked for is written, a dropped body's
+`egress.response` included (#72); a log slowed by many tunnels at once can take longer. Beside that
+second wait, the thread that has the clients of `net.sock` gets 1 s to end (§7, "The thread of
+`net.sock`"), and beside both the floor's reader does (§3.5). An egress handle that is only dropped
+waits for nothing. Such an entry holds the sandbox's own request text (host, target), redacted with the
 session's own forms whenever it lands (the session's egress sink attaches them to each entry and
 the writer masks with them; RT-SEC-07), plus counts and secret names. A panic reported after the
 seal is an oplog line only.
