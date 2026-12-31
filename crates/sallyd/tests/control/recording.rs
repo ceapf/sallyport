@@ -331,12 +331,13 @@ fn rt_aud_08_the_log_names_the_key_that_is_configured_at_the_create() {
 }
 
 /// A recorded session is the only one: it does not start beside another, which is said before a
-/// look for its model, and nothing starts beside it. Control: in-test, each of the two starts once
-/// the other has gone.
+/// look for its model and at its key, and nothing starts beside it, also after a stop that could
+/// not remove its containers. Control: in-test, each of the two starts once the other has gone.
 #[test]
 fn rt_aud_08_a_recorded_session_lives_alone() {
+    let (dir, _cleanup) = scratch("alone");
     rt().block_on(async {
-        let c = engines("valid");
+        let c = engines_over(&dir, stuck);
         let mut w = c.connect();
         let model = stored(&c, &mut w, &gguf("alone")).await;
         owned_by(&c, OWNER[0]);
@@ -349,6 +350,9 @@ fn rt_aud_08_a_recorded_session_lives_alone() {
         let none = json!({"kind": "library", "digest": digest, "templates": digest});
         let absent = recorded(&none, OWNER[0]);
         refused(&c, &mut w, absent, "recording-not-alone").await;
+        // This key is not the configured one.
+        let other = recorded(&model, OWNER[1]);
+        refused(&c, &mut w, other, "recording-not-alone").await;
         // The start looks again, for one that came meanwhile.
         let before = c.x.events.all().len();
         let is = started(&c).await;
@@ -362,7 +366,20 @@ fn rt_aud_08_a_recorded_session_lives_alone() {
         let id = created(&mut w, p.clone()).await;
         refused(&c, &mut w, plain.clone(), "recorded-session-live").await;
         refused(&c, &mut w, p, "recorded-session-live").await;
-        stopped(&mut w, &id).await;
+
+        // A stop that cannot remove its containers leaves it listed, and alone.
+        std::fs::write(dir.join("stuck"), b"").unwrap();
+        let r = w.call("sessions.stop", json!({"id": id})).await;
+        let why = &r["error"]["data"]["reason"];
+        assert_eq!(why, "stop-failed", "control: {r}");
+        assert_eq!(c.reg.list().len(), 1, "control: it is listed");
+        // Not `refused`: the removal's tries may write entries of their own meanwhile.
+        let r = w.call("sessions.create", plain.clone()).await;
+        let why = &r["error"]["data"]["reason"];
+        assert_eq!(why, "recorded-session-live", "{r}");
+        std::fs::remove_file(dir.join("stuck")).unwrap();
+        let gone = || c.reg.list().is_empty();
+        until_done(&c.x, "the recorded session's end", gone).await;
         let last = created(&mut w, plain).await;
         stopped(&mut w, &last).await;
         c.x.assert_no_crash();
@@ -398,6 +415,12 @@ fn engines_over(dir: &Path, body: impl FnOnce(&str, &str) -> String) -> Cx {
     )
 }
 
+/// For [`engines_over`]: podman starts, kills and removes no container while `stuck` is in its
+/// folder `at`.
+fn stuck(at: &str, _real: &str) -> String {
+    format!("if [ -e '{at}/stuck' ]; then case \"$v\" in start|kill|rm) exit 125 ;; esac; fi")
+}
+
 /// A folder of the test `name` for [`engines_over`], removed when the guard drops.
 fn scratch(name: &str) -> (PathBuf, RemoveOnDrop) {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
@@ -412,11 +435,7 @@ fn scratch(name: &str) -> (PathBuf, RemoveOnDrop) {
 fn rt_aud_08_a_recorded_session_does_not_start_beside_what_a_failed_start_left() {
     let (dir, _cleanup) = scratch("left");
     rt().block_on(async {
-        let c = engines_over(&dir, |at, _| {
-            format!(
-                "if [ -e '{at}/stuck' ]; then case \"$v\" in start|kill|rm) exit 125 ;; esac; fi"
-            )
-        });
+        let c = engines_over(&dir, stuck);
         let mut w = c.connect();
         let model = stored(&c, &mut w, &gguf("left-behind")).await;
         owned_by(&c, OWNER[0]);
