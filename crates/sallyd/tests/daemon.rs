@@ -2251,7 +2251,11 @@ fn the_daemon_checks_the_contract_of_an_image_its_lock_names() {
         );
         out
     };
-    assert_eq!(outcomes(&[&named]), [None], "control: no lock, no check");
+    assert_eq!(
+        outcomes(&[&named]),
+        [None],
+        "control: no lock, no label needed"
+    );
     let data = env.root.join("data/sallyport");
     std::fs::create_dir_all(&data).unwrap();
     let lock = data.join("images.lock");

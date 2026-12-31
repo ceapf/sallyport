@@ -235,23 +235,24 @@ the processor's image must not have. Its network inputs stand in a file of their
 
 Every bundled image must also carry this `sallyd`'s contract number, exactly, in its label
 `sallyport.contract` (`images/contract`, `sally_core::image_contract::IMAGE_CONTRACT`), else the
-launch is refused `image-mismatch`, whose text says what to run. Checked are an image taken as a
-role's bundled default, an inference image, and any image of which `images.lock` names a digest,
-whatever name, role and digest it has in the manifest (podman can list two for one image). An
-image that a manifest names is not checked when the lock names none of its digests: it brings its
-own entry. All three labels are the word of whoever built the image. They find a mix-up, not a
-forged image.
+launch is refused `image-mismatch`, whose text says what to run, or that `sallyd` is the older of the
+two. Bundled are an image taken as a role's default, an inference image, and any image of which
+`images.lock` names a digest, whatever name, role and digest it has in the manifest (podman can list
+two for one image). Any other image that a manifest names needs no such label, since it brings its
+own entry; one that has the label is held to the same number, because it is most likely a bundled
+image that the lock no longer names, or one that starts from such an image. All three labels are the word of whoever built the image.
+They find a mix-up, not a forged image.
 
 The number goes up in two cases: when what `sallyd` expects of an image changes, and when a security
 fix changes what goes into an image. It is one number for all bundled images. After the second case
-too, `sallyd` refuses the images built before it, wherever it checks the label (above), until the
-user has rebuilt and installed them and started `sallyd` again. From then on `images.lock` names the
-new images only, and the old ones are still in the store: a manifest that names an old one by its
-digest launches it without the fix and without a message (#632). Such a manifest must name the new
-digest, or no image. CI holds a pull request that changes what goes into an image, or the part of the
-build's podman helper that only the image build uses, until it raises the number or its description
-says why no security fix is in it (`scripts/image-contract.sh`, whose header names what it does not
-watch).
+too, `sallyd` refuses the images built before it until the user has rebuilt and installed them and
+started `sallyd` again. From then on `images.lock` names the new images only, and the old ones are
+still in the store. A manifest that names an old one by its digest is still refused, and must name
+the new digest, or no image. Not refused is an old image without the label: one from before there was
+a label, or one of the user's that took files from an old bundled image and starts from another. CI
+holds a pull request that changes what goes into an image, or the part of the build's podman helper
+that only the image build uses, until it raises the number or its description says why no security fix
+is in it (`scripts/image-contract.sh`, whose header names what it does not watch).
 
 ### 3.2 `podman create` argv: common prologue (normative)
 Built by the pure `sallyd::sandbox::{workspace,harness,inference}_argv` (one container per role,
@@ -698,7 +699,7 @@ has removed it, below).
    strings; anything else is refused). Otherwise the launch is refused `digest-mismatch`; a podman
    error is refused as `podman`. The check exists for the clear reason only: enforcement is the
    digest reference plus `--pull=never` at `podman create`, so nothing depends on the gap between
-   the two. A bundled image's contract label is read there too, by digest (§3.1):
+   the two. The image's contract label is read there too, by digest (§3.1):
    `image-mismatch`, also when the image's config cannot be read or is over 64 KiB.
 5. **Argv** (§3.2), then, with `network.mode: proxy` only, the **egress listener** (Task 8):
    `sessions/<id>/workspace/net.sock` is bound 0600 (through `/proc/self/fd` of the opened

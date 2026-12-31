@@ -421,7 +421,8 @@ pub struct LauncherParts {
     /// creates, and the only one its orphan sweeps remove.
     pub installation: Installation,
     /// What `images.lock` names, the same value the session registry takes its default images
-    /// from: an image whose digest is in it must carry this `sallyd`'s contract number.
+    /// from: an image whose digest is in it must carry this `sallyd`'s contract number; any other
+    /// that a manifest names may have none, but no other number.
     pub bundled: Bundled,
     /// The daemon's crash reporter: a failed launch's cleanup retried in its own task, and the
     /// stop of a container whose handle was dropped (task `sandbox.stop`), report a panic
