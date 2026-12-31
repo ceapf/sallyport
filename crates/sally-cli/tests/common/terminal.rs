@@ -72,10 +72,33 @@ fn pty() -> (std::fs::File, std::fs::File) {
     (std::fs::File::from(controller), terminal)
 }
 
+/// A run that is ended when it is dropped: a test that fails while the run waits for an answer would
+/// leave it on its terminal for good. `None` once [`OnTerminal::end_seen`] has taken it.
+struct Run(Option<Child>);
+
+impl Run {
+    fn child(&mut self) -> &mut Child {
+        self.0.as_mut().unwrap()
+    }
+
+    fn id(&self) -> u32 {
+        self.0.as_ref().unwrap().id()
+    }
+}
+
+impl Drop for Run {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
 /// A run of the binary whose stdin is a terminal that is also its controlling terminal
 /// (`setsid --ctty`), with `ahead` already waiting in the terminal's input before it starts.
 pub struct OnTerminal {
-    child: Child,
+    child: Run,
     controller: std::fs::File,
     screen: Arc<Mutex<Vec<u8>>>,
     /// Copies the terminal's output into `screen`; it ends once the run's end closes the
@@ -164,7 +187,7 @@ impl OnTerminal {
             }
         });
         Self {
-            child,
+            child: Run(Some(child)),
             controller,
             screen,
             reader: copier,
@@ -206,6 +229,12 @@ impl OnTerminal {
         [words.next().unwrap(), words.next().unwrap()]
     }
 
+    /// The run's folder in `/proc`, there for as long as nobody has waited for the run.
+    #[allow(dead_code)] // Not every test binary that includes this module looks there.
+    pub fn proc(&self) -> PathBuf {
+        PathBuf::from(format!("/proc/{}", self.child.id()))
+    }
+
     pub fn answer(&mut self, line: &str) {
         self.controller.write_all(line.as_bytes()).unwrap();
     }
@@ -219,11 +248,12 @@ impl OnTerminal {
     /// [`end`](Self::end), and what the terminal showed by then.
     pub fn end_seen(mut self) -> (Option<i32>, String, String) {
         let end = Instant::now() + WAIT;
-        while self.child.try_wait().unwrap().is_none() {
-            if Instant::now() >= end {
-                let _ = self.child.kill();
-                panic!("the run did not end: {:?}", self.screen());
-            }
+        while self.child.child().try_wait().unwrap().is_none() {
+            assert!(
+                Instant::now() < end,
+                "the run did not end: {:?}",
+                self.screen()
+            );
             std::thread::sleep(Duration::from_millis(20));
         }
         // Everything the run wrote is on the screen once the copier has seen the terminal
@@ -233,7 +263,7 @@ impl OnTerminal {
             std::thread::sleep(Duration::from_millis(20));
         }
         let screen = self.screen();
-        let o = self.child.wait_with_output().unwrap();
+        let o = self.child.0.take().unwrap().wait_with_output().unwrap();
         (o.status.code(), stderr(&o), screen)
     }
 }

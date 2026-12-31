@@ -647,6 +647,21 @@ fn on_terminal(
     OnTerminal::spawn(f, h, &l.args(manifest, extra), ahead, None)
 }
 
+/// A test that fails while its run waits at the question ends that run with it: nothing would
+/// answer the run, so it would stay for good. Control: until then it is there.
+#[test]
+fn a_run_on_a_terminal_ends_with_the_test_that_gives_up_on_it() {
+    let h = Home::new("gives-up");
+    let f = daemon("gives-up", || {});
+    let m = h.write("m.yaml", HEAD);
+    let t = on_terminal(&f, &h, Launch::Start, &m, &[], "");
+    t.asked();
+    let run = t.proc();
+    assert!(run.exists(), "control");
+    drop(t);
+    assert!(!run.exists(), "the run is still there");
+}
+
 fn on_a_terminal_needs_a_typed_yes_or_the_hash(l: Launch, tag: &str) {
     let h = Home::new(tag);
     let f = daemon(tag, || {});
