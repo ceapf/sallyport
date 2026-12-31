@@ -1457,6 +1457,11 @@ By listing only; no program of the card was run (2026-12-29, WSL2, kernel 6.18).
   by this table. What they load by themselves while running is not in it.
 - `/usr/lib/wsl/drivers` is a 9p mount, `ro,nosuid,nodev`. `/usr/lib/wsl/lib` is an overlay,
   `rw,nosuid,nodev`, with an upper folder of its own.
+- A read of `libcuda.so.1.1` on the 9p mount (`msize=65536`) failed once with `ENOMEM`
+  (2026-12-31, kernel 6.18). The kernel's log at that moment:
+  `page allocation failure: order:4, mode:GFP_NOFS|__GFP_COMP`, in `p9_tag_alloc`: it wanted 64 KiB
+  in one piece. 46 GB were available, nearly all of it file cache. The next launch, 90 s later,
+  read every file. Not measured: how long it lasts, and whether smaller reads avoid it.
 - The folders above the files are root's: `/`, `/usr`, `/usr/lib`, `/usr/lib/wsl` and
   `/usr/lib/wsl/lib` of mode 755, `/usr/lib/wsl/drivers` and every folder in it 555. It has 969
   entries, 848 of them folders and none a link, and a user can look into each of them.

@@ -44,6 +44,7 @@
 //!
 //! | What | Reason |
 //! |---|---|
+//! | the kernel had no memory to read one of the five files, also after ten waits (`MEMORY_WAITS`) | `gpu-driver` |
 //! | the look has not ended within its limit, whatever became of the container | `gpu-driver` |
 //! | an earlier look has not ended yet; this one does not begin | `gpu-driver` |
 //!
@@ -93,6 +94,15 @@ const MAX_NAME: usize = 128;
 const MAX_SHOWN: usize = 8;
 /// How much is read of a file at a time.
 const CHUNK: usize = 1_048_576;
+/// How long is waited after a read that the kernel had no memory for. Chosen, not measured.
+const MEMORY_WAIT: Duration = Duration::from_millis(200);
+/// How many such reads of one file are waited for; one more refuses it. Chosen, not measured.
+const MEMORY_WAITS: usize = 10;
+/// All the waits for all the files leave half of a look's limit to the reading.
+const _: () = assert!(
+    2 * ((LIB_FILES.len() + DRIVER_FILES.len()) * MEMORY_WAITS) as u128 * MEMORY_WAIT.as_millis()
+        <= LOOK_LIMIT.as_millis()
+);
 /// How many bytes of a listing are read at a time: many entries of the longest name.
 const LISTING: usize = 32_768;
 /// The mode bits that let someone other than the owner change a file or folder.
@@ -108,6 +118,12 @@ pub enum CardError {
     /// The driver's folder, a folder above it or one of the files is not as it must be.
     #[error("gpu: restart WSL after an update of the graphics driver: {0}")]
     Driver(String),
+    /// The kernel had no memory to read one of the files, also after the last wait.
+    #[error(
+        "gpu: the kernel had no memory to read the graphics driver's files: try again, and restart \
+         WSL if it stays so: {0}"
+    )]
+    Memory(String),
     /// A look at the driver's files took longer than this limit.
     #[error(
         "gpu: the graphics driver's files were not read within {} s: try again, and restart WSL if \
@@ -132,7 +148,7 @@ impl CardError {
     pub const fn reason(&self) -> &'static str {
         match self {
             Self::Unsupported(_) => "gpu-unsupported",
-            Self::Driver(_) | Self::Late(_) | Self::Unended => "gpu-driver",
+            Self::Driver(_) | Self::Memory(_) | Self::Late(_) | Self::Unended => "gpu-driver",
             // The reason of every other thing in a container that is not what was pinned.
             Self::Container(_) => "mount-mismatch",
         }
@@ -329,8 +345,9 @@ impl Card {
     ///
     /// # Errors
     /// [`CardError::Unsupported`] for the device, [`CardError::Driver`] for the first file that is
-    /// another one, has other content, or cannot be read; [`CardError::Container`] if the
-    /// container's root cannot be opened, or no longer when one of these is found.
+    /// another one, has other content, or cannot be read, [`CardError::Memory`] if that is for want
+    /// of the kernel's memory; [`CardError::Container`] if the container's root cannot be opened,
+    /// or no longer when one of these is found.
     pub fn check_in_container(&self, _: &Looking, proc_dir: impl AsFd) -> Result<(), CardError> {
         self.check_at(proc_dir, Path::new(DEVICE))
     }
@@ -367,7 +384,7 @@ impl DriverFile {
         open(ENTRY)?;
         let (fd, st) = open(OFlags::NONBLOCK)?;
         let size = file_size(&st).map_err(|e| refused(&e))?;
-        let digest = hash(std::fs::File::from(fd), size).map_err(|e| refused(&e))?;
+        let digest = hash(std::fs::File::from(fd), size).map_err(|e| e.of(&inside(&self.path)))?;
         if digest == self.digest {
             Ok(())
         } else {
@@ -675,7 +692,8 @@ fn take(folder: &Step, name: &str, owners: &[u32]) -> Result<DriverFile, CardErr
     open(ENTRY)?;
     let (fd, st, size) = open(OFlags::NONBLOCK)?;
     owned(&st, owners).map_err(refused)?;
-    let digest = hash(std::fs::File::from(fd), size).map_err(|e| refused(&e))?;
+    let digest = hash(std::fs::File::from(fd), size);
+    let digest = digest.map_err(|e| e.of(&path.display().to_string()))?;
     Ok(DriverFile {
         dev: st.st_dev,
         ino: st.st_ino,
@@ -695,23 +713,55 @@ fn file_size(st: &Stat) -> Result<u64, String> {
     }
 }
 
+/// Why a file has no hash, in the kernel's words where it said something.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Unhashed {
+    /// The kernel had no memory for a read of it, once more than is waited for.
+    Memory(String),
+    /// Any other error, or another length.
+    Driver(String),
+}
+
+impl Unhashed {
+    /// The refusal of the file that `at` names.
+    fn of(self, at: &str) -> CardError {
+        match self {
+            Self::Memory(why) => CardError::Memory(format!("{at}: {why}")),
+            Self::Driver(why) => CardError::Driver(format!("{at}: {why}")),
+        }
+    }
+}
+
 /// The SHA-256 of `file`, which must hold exactly `size` bytes: at most one more is read, never
 /// the rest of a file that grows.
-fn hash(file: std::fs::File, size: u64) -> Result<Digest, String> {
+fn hash(file: impl std::io::Read, size: u64) -> Result<Digest, Unhashed> {
+    hash_waiting(file, size, MEMORY_WAIT)
+}
+
+/// [`hash`] with `wait` after a read that the kernel had no memory for. The `9p` mount wants its
+/// buffer in one piece, and there may be none at that moment on a computer with much memory
+/// available. Such a read has moved nothing on, so the next one reads at the same place.
+fn hash_waiting(file: impl std::io::Read, size: u64, wait: Duration) -> Result<Digest, Unhashed> {
     let mut file = file.take(size.saturating_add(1));
+    let mut waits = std::iter::repeat_n(wait, MEMORY_WAITS);
     let mut hasher = Hasher::default();
     let mut buf = vec![0; CHUNK];
     loop {
-        let n = file.read(&mut buf).map_err(|e| e.to_string())?;
-        if n == 0 {
-            break;
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => hasher.update(buf.get(..n).unwrap_or_default()),
+            Err(e) if Errno::from_io_error(&e) == Some(Errno::NOMEM) => {
+                let wait = waits.next();
+                std::thread::sleep(wait.ok_or_else(|| Unhashed::Memory(e.to_string()))?);
+            }
+            Err(e) => return Err(Unhashed::Driver(e.to_string())),
         }
-        hasher.update(buf.get(..n).unwrap_or_default());
     }
     if hasher.bytes() == size {
         Ok(hasher.finish())
     } else {
-        Err("another length when it was read than before".to_owned())
+        let why = "another length when it was read than before";
+        Err(Unhashed::Driver(why.to_owned()))
     }
 }
 

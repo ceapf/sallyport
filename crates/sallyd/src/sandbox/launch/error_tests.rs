@@ -199,6 +199,7 @@ fn a_card_that_cannot_be_used_refuses_with_its_own_reason() {
             "gpu-unsupported",
         ),
         (CardError::Driver(text()), "sandbox.refuse", "gpu-driver"),
+        (CardError::Memory(text()), "sandbox.refuse", "gpu-driver"),
         (
             CardError::Late(Duration::from_secs(3)),
             "sandbox.refuse",

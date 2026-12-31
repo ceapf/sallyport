@@ -426,6 +426,18 @@ all three. The list was measured and is a constant. `find_card` finds and checks
   read: its one thread stays, with what it holds open, until the read ends. A restart of WSL ends it;
   that ending `sallyd` does is not known. For as long every further launch on the card is refused
   `gpu-driver` at once and begins no look; an engine on the processor is not held up.
+- A read of these files can fail because the kernel has no memory for it at that moment, also on a
+  computer with much memory available (seen once, `docs/dev/PROBE_NOTES.md`). `sallyd` then waits
+  200 ms and reads on at the same place, at most ten times for one file and within the look's limit
+  (chosen, not measured). After that the launch is refused `gpu-driver`, and the text says to try
+  again. Only a read is repeated, no open and no listing; every other error is refused at once.
+- The engine loads the same files itself, through the same mounts, and can meet the same error,
+  which `sallyd` cannot repeat for it. An engine that cannot load them ends before it is ready, as
+  with a missing file (measured for that, not for this), and the start fails. Its text names the
+  card and its driver as a possible cause only when the engine ends before the running check (§3.5
+  step 8); after that it says that the engine did not get ready. One that ends once it was ready
+  ends its session `model-lost` (§5.4). Starting again is what to try; nothing goes on with the
+  processor.
 - The card's engine image may hold nothing at eight paths, where the engine, the loader or the
   driver's libraries would read it: the processor's two config files (below),
   `/etc/ld.so.preload`, `/etc/ld.so.cache`, `/.nv`, `/etc/nvidia`, `/usr/share/nvidia` and

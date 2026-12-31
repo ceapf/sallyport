@@ -266,6 +266,7 @@ impl LaunchError {
             | Self::Card(
                 CardError::Unsupported(_)
                 | CardError::Driver(_)
+                | CardError::Memory(_)
                 | CardError::Late(_)
                 | CardError::Unended,
             )

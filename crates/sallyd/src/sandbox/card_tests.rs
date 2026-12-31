@@ -140,6 +140,13 @@ fn each_refusal_has_its_reason_and_says_what_to_do_first() {
         e.to_string(),
         "gpu: restart WSL after an update of the graphics driver: x"
     );
+    let e = CardError::Memory("x".to_owned());
+    assert_eq!(e.reason(), "gpu-driver");
+    assert_eq!(
+        e.to_string(),
+        "gpu: the kernel had no memory to read the graphics driver's files: try again, and restart \
+         WSL if it stays so: x"
+    );
     let e = CardError::Late(Duration::from_secs(20));
     assert_eq!(e.reason(), "gpu-driver");
     assert_eq!(
@@ -571,13 +578,178 @@ fn a_file_that_grew_or_shrank_is_refused() {
     let size = text.len() as u64;
     let open = || std::fs::File::open(&file).unwrap();
     assert_eq!(hash(open(), size), Ok(sha(&text)));
-    let changed = Err("another length when it was read than before".to_owned());
+    let changed = another_length();
     assert_eq!(hash(open(), size - 1), changed);
     assert_eq!(hash(open(), size + 1), changed);
     use std::io::Seek as _;
     let mut held = open();
     assert_eq!(hash(held.try_clone().unwrap(), 10), changed);
     assert_eq!(held.stream_position().unwrap(), 11);
+}
+
+fn another_length() -> Result<Digest, Unhashed> {
+    let why = "another length when it was read than before";
+    Err(Unhashed::Driver(why.to_owned()))
+}
+
+/// A file whose reads go as `steps` say, one after the other: a part of its text, or an error. A
+/// read after the last step fails with `EBADF`, so no test reads on for ever.
+struct Reads {
+    steps: std::collections::VecDeque<Result<&'static str, Errno>>,
+    /// How many reads were asked for, and how many bytes they gave.
+    asked: usize,
+    given: usize,
+}
+
+fn reads(steps: &[Result<&'static str, Errno>]) -> Reads {
+    Reads {
+        steps: steps.iter().copied().collect(),
+        asked: 0,
+        given: 0,
+    }
+}
+
+impl std::io::Read for &mut Reads {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.asked += 1;
+        let text = self.steps.pop_front().unwrap_or(Err(Errno::BADF))?;
+        let (now, later) = text.split_at(text.len().min(buf.len()));
+        if !later.is_empty() {
+            self.steps.push_front(Ok(later));
+        }
+        buf[..now.len()].copy_from_slice(now.as_bytes());
+        self.given += now.len();
+        Ok(now.len())
+    }
+}
+
+/// The test's own wait, so that ten of them take no time.
+const NO_WAIT: Duration = Duration::ZERO;
+const NO_MEMORY: Result<&str, Errno> = Err(Errno::NOMEM);
+
+/// Ten reads of a file may find the kernel without memory, wherever in it they come: each is asked
+/// for again at the same place, and the hash is the whole file's.
+#[test]
+fn a_read_that_had_no_memory_is_asked_for_again_where_it_was() {
+    let no = NO_MEMORY;
+    let mut file = reads(&[
+        no,
+        no,
+        no,
+        Ok("the "),
+        no,
+        Ok("driver's "),
+        no,
+        no,
+        no,
+        no,
+        Ok("file"),
+        no,
+        no,
+        Ok(""),
+    ]);
+    let whole = "the driver's file";
+    let got = hash_waiting(&mut file, whole.len() as u64, NO_WAIT);
+    assert_eq!(got, Ok(sha(whole)));
+    assert_eq!((file.asked, file.given), (14, whole.len()));
+}
+
+/// The eleventh such read refuses the file, and there is no twelfth. The parts read in between do
+/// not begin the count again.
+#[test]
+fn the_eleventh_read_that_had_no_memory_refuses_the_file() {
+    let refused = Err(Unhashed::Memory(
+        "Cannot allocate memory (os error 12)".to_owned(),
+    ));
+    let mut file = reads(&[NO_MEMORY; 20]);
+    assert_eq!(hash_waiting(&mut file, 4, NO_WAIT), refused);
+    assert_eq!(file.asked, 11);
+
+    let mut steps = [NO_MEMORY; 20];
+    steps[5] = Ok("fi");
+    let mut file = reads(&steps);
+    assert_eq!(hash_waiting(&mut file, 4, NO_WAIT), refused);
+    assert_eq!((file.asked, file.given), (12, 2));
+}
+
+/// Every other error refuses the file at once, before and after a read that had no memory.
+#[test]
+fn any_other_error_of_a_read_is_not_asked_for_again() {
+    let refused = Err(Unhashed::Driver(
+        "Input/output error (os error 5)".to_owned(),
+    ));
+    let mut file = reads(&[Err(Errno::IO), Ok("file"), Ok("")]);
+    assert_eq!(hash_waiting(&mut file, 4, NO_WAIT), refused);
+    assert_eq!(file.asked, 1);
+    let mut file = reads(&[NO_MEMORY, Err(Errno::IO), Ok("file"), Ok("")]);
+    assert_eq!(hash_waiting(&mut file, 4, NO_WAIT), refused);
+    assert_eq!(file.asked, 2);
+
+    for other in [Errno::INTR, Errno::AGAIN, Errno::NOBUFS] {
+        let mut file = reads(&[Err(other), Ok("file"), Ok("")]);
+        let got = hash_waiting(&mut file, 4, NO_WAIT);
+        assert!(matches!(got, Err(Unhashed::Driver(_))), "{got:?}");
+        assert_eq!(file.asked, 1, "{other}");
+    }
+}
+
+/// A read that is asked for again changes nothing about the length: one byte fewer or more is
+/// refused, and never more than one byte too many is read.
+#[test]
+fn a_file_that_changed_while_the_kernel_had_no_memory_is_refused() {
+    let mut shorter = reads(&[NO_MEMORY, Ok("fil"), Ok("")]);
+    assert_eq!(hash_waiting(&mut shorter, 4, NO_WAIT), another_length());
+    let mut longer = reads(&[NO_MEMORY, Ok("files, and more"), Ok("")]);
+    assert_eq!(hash_waiting(&mut longer, 4, NO_WAIT), another_length());
+    assert_eq!(longer.given, 5);
+}
+
+/// What a launch calls waits before it asks again.
+#[test]
+fn a_launch_waits_before_it_asks_again() {
+    let mut file = reads(&[NO_MEMORY, Ok("file"), Ok("")]);
+    let begun = std::time::Instant::now();
+    assert_eq!(hash(&mut file, 4), Ok(sha("file")));
+    assert!(begun.elapsed() >= Duration::from_millis(200));
+    assert_eq!((MEMORY_WAIT.as_millis(), MEMORY_WAITS), (200, 10));
+}
+
+/// That the kernel had no memory is told from what is wrong with the file.
+#[test]
+fn a_file_without_a_hash_is_refused_for_what_it_was() {
+    let why = || "why".to_owned();
+    assert_eq!(
+        Unhashed::Memory(why()).of("/f"),
+        CardError::Memory("/f: why".to_owned())
+    );
+    assert_eq!(
+        Unhashed::Driver(why()).of("/f"),
+        CardError::Driver("/f: why".to_owned())
+    );
+}
+
+/// A file without a hash is refused by its path, on the host and in the container.
+/// `/proc/version` is a regular file of root's with a length of 0, and has text all the same.
+#[test]
+fn a_file_without_a_hash_is_refused_by_its_path() {
+    let path = PathBuf::from("/proc/version");
+    let why = "another length when it was read than before";
+    let proc = walk(Path::new("/proc")).unwrap().last;
+    let found = take(&proc, "version", &[0]);
+    assert_eq!(driver_said(found), format!("/proc/version: {why}"));
+
+    let st = std::fs::metadata(&path).unwrap();
+    let file = DriverFile {
+        dev: st.dev(),
+        ino: st.ino(),
+        digest: sha(""),
+        path,
+    };
+    let root = walk(Path::new("/")).unwrap().last.fd;
+    assert_eq!(
+        driver_said(file.same_in(&root)),
+        format!("/proc/version in the container: {why}")
+    );
 }
 
 /// The order: the device, the first mount, the second, then what is behind them.
