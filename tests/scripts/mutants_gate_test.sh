@@ -344,6 +344,35 @@ u2='src/u.rs:2:2: replace v -> bool with true'
 u3='src/u.rs:3:3: replace w -> bool with true'
 printf '%s\n' "$u2" "$u3" >>"$tmp/out/unviable.txt"
 untested_is "one crashed and two without a log" "$u1"$'\n'"$u2"$'\n'"$u3"
+# refused.txt says why the run as a whole was refused, for scripts/mutants_diff.py too: whatever is no
+# single mutant's own fault. It is empty when nothing is, also if a mutant was missed or never tested.
+# refused_is <label> <cargo-mutants exit> <want>: what the gate wrote, whatever an earlier run left.
+refused_is() {
+  echo stale >"$tmp/out/refused.txt"
+  gate_rc "$2" >/dev/null
+  if [ "$(cat "$tmp/out/refused.txt")" != "$3" ]; then
+    echo "FAIL: refused.txt, $1: '$(cat "$tmp/out/refused.txt")', want '$3'" >&2
+    fail=1
+  fi
+}
+fresh_out
+refused_is "a run that passes" 0 ""
+printf '%s\n' "$m1" >"$tmp/out/missed.txt"
+refused_is "a missed mutant" 2 ""
+unviable_out "$ice"
+refused_is "a crashed build" 0 ""
+unviable_out "$own_error"
+: >"$tmp/out/caught.txt"
+refused_is "no mutant that was tested" 0 ""
+fresh_out
+refused_is "exit 2, none missed" 2 "exit 2, but no missed mutant"
+refused_is "exit 3, no timeout" 3 "exit 3, but no timeout"
+printf '%s\n%s\n' "$clean_baseline" "$slow_plain" >"$tmp/out/log/baseline.log"
+refused_is "a slow baseline" 0 "a slow test in the baseline"
+printf '%s\n' "$m1" >"$tmp/out/missed.txt"
+refused_is "a slow baseline beside a missed mutant" 2 "a slow test in the baseline"
+rm "$tmp/out/log/baseline.log"
+refused_is "no baseline" 2 "no log of the baseline"
 fresh_out
 : >"$tmp/out/caught.txt"
 printf '%s\n' "$t1" >"$tmp/out/timeout.txt"

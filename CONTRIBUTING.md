@@ -128,8 +128,9 @@ One that times out has not run, which is not a failure: `scripts/test-run.sh` re
 at the end of the suite and exits 6 if it still cannot run. Before a merge a branch runs the
 mutants of its own change, `make mutants-diff` (`make mutants-diff-plan` prints what that is):
 the same lists, limits, lock and gate, one run after the other. A run takes up to six files of one
-list and at most 15 mutants, so that the lock is released in time, and each file is judged by its
-own results. A listed file runs whole if only its tests changed, if code of it changed but no line
+list, all whole or all by their change, and at most 15 mutants, which is meant to release the lock
+in time; a file with more has a run to itself. Each file is judged by its own results, and all are
+red in a run that the gate refused as a whole, as for a slow test of the unmutated run. A listed file runs whole if only its tests changed, if code of it changed but no line
 that has a mutant, if it is new in its list, or if no mutant of its change could be built, each by
 an error of its own (one whose build crashed or left no log makes its file red). Its tests are the module inside it, the test modules it declares, `<name>_tests.rs` beside
 it, and, if it has none of these, those of a listed module above it. If its code and its tests both

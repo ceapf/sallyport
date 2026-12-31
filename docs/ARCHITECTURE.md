@@ -3371,12 +3371,15 @@ and does not run: a file under `profiles/` that a listed file compiles in is one
 are what tests read and what every run is built by. A mutant in an unchanged line that a changed
 function no longer catches shows only in the nightly, which runs every list whole.
 
-A run takes several files of one list, which are built and tested without a mutant once for them
-all: six at most, and 15 mutants, so that it gives the disk lock back within the 20 minutes that the
-tests of the disk floor wait for it; a file with more has a run to itself. The gate asks of a run
-whether anything in it was tested, so one caught mutant would hide a file whose mutants all failed
-to build. Therefore each file is judged by its own results too: they have to be as many as the plan
-has mutants for it, and one of them has to have been tested.
+A run takes several files of one list, all whole or all by their change, which are built and tested
+without a mutant once for them all: six at most, and 15 mutants, which is meant to give the disk lock
+back within the 20 minutes that the tests of the disk floor wait for it; a file with more has a run
+to itself. The gate asks of a run whether anything in it was tested, so one caught mutant would hide
+a file whose mutants all failed to build. Therefore each file is judged by its own results too: they
+have to be as many as the plan has mutants for it, none of them missed, and one of them has to have
+been tested. What the gate refuses a run for as a whole (a slow test or no log of the unmutated run,
+an exit code that the lists do not bear out) it writes to `refused.txt`, and then every file of the
+run is red, also one with good results of its own.
 
 The nightly also runs `loaded-repeat` (#141): RT-AG-09's bombs binary, 10 repeats beside one
 `make test` pass (`make loaded-repeat`, `scripts/loaded-repeat.sh`). It reports and does not gate:
