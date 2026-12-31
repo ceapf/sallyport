@@ -158,7 +158,7 @@ impl Site {
             answer.take().unwrap()
         };
         // Not in the site's folder: a path too long for a socket is another error than none there.
-        let nowhere = std::env::temp_dir().join("sp-cli-nobody.sock");
+        let nowhere = std::path::PathBuf::from("/nonexistent/sallyd.sock");
         let mut left = fakes.iter();
         let mut connect = || Client::connect(left.next().map_or(&nowhere, |f| &f.path));
         let did = did(|o| {

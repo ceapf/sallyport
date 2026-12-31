@@ -251,7 +251,7 @@ pub struct Show<'a> {
     pub size: Option<SizeOf<'a>>,
 }
 
-/// Why nothing is shown when `sallyd` lists no session and does not hold none.
+/// Why nothing is shown when `sallyd` lists no session but holds one.
 const HELD: &str = "a session is starting, or a container of a start that failed could not be \
                     removed: try again, and if this stays, restart sallyd";
 
@@ -304,8 +304,8 @@ fn alone(
 }
 
 /// `sally recording show ID` and `sally recording show --file FILE`: the text of every frame, 0 when
-/// all of them were shown, 1 while a session is there, or for a recording, a private key's file or a
-/// passphrase that is of no use, and 2 when the recording, the log, that file or `sallyd` cannot be
+/// all of them were shown, 1 while a session is there or `sallyd` does not say how many it holds, or
+/// for a recording, a private key's file or a passphrase that is of no use, and 2 when the recording, the log, that file or `sallyd` cannot be
 /// read, `sally-keys` gives no answer, or the output takes no more.
 pub fn show(s: Show<'_>, o: &mut Out<'_>) -> u8 {
     code(shown(s, &mut *o.out), o.err)

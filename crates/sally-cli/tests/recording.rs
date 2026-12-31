@@ -431,10 +431,9 @@ fn rt_aud_08_a_changed_recording_is_refused_with_its_first_bad_frame() {
 }
 
 /// `sally recording show` opens and shows nothing while `sallyd` has a session, or holds one that it
-/// does not list: no passphrase is
-/// asked and `sally-keys` is not started. Without one it shows the text, of which nothing reaches
-/// the terminal but plain text on marked rows: no control character and no line that could be
-/// `sally`'s. Control: the text that was recorded has both.
+/// does not list: no passphrase is asked and `sally-keys` is not started. Without one it shows the
+/// text, of which nothing reaches the terminal but plain text on marked rows: no control character
+/// and no line that could be `sally`'s. Control: the text that was recorded has both.
 #[test]
 fn rt_aud_08_a_recording_is_shown_escaped_and_only_without_a_session() {
     const ANSWER: &str =
