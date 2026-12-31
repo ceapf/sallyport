@@ -186,7 +186,9 @@ MUTANTS_ENV := TMPDIR=$(MUTANTS_TMP) NEXTEST_PROFILE=mutants \
                CARGO_TARGET_$(MUTANTS_HOST)_RUNNER='prlimit --data=$(MUTANTS_DATA_CAP) --'
 # The gate fails on missed mutants; a timed-out mutant hangs a test, so it counts as detected and
 # goes to the job summary (maintainer ruling, #36; scripts/mutants-gate.sh). A run in which no
-# mutant was caught, missed or timed out fails too: it proves nothing.
+# mutant was caught, missed or timed out fails too: it proves nothing. So does one in which the
+# build of an unviable mutant crashed (the gate says what counts) or left no log: that mutant was
+# never tested.
 # MUTANTS_SHARD=k/n runs one round-robin shard, as for the wider scope below (the nightly shards
 # this job too); unset, the whole set runs. MUTANTS_OUT=<dir> moves mutants.out, as below; unset,
 # it stays in the root.

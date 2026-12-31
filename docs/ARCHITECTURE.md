@@ -3257,11 +3257,11 @@ to 17 s; the `redteam-part` and `coverage` jobs run them, and the `rust` job doe
 runs under `prlimit --data` (2 GiB, so at most 8 GiB across the 4 threads), so a mutant that
 allocates without end fails its own test instead of exhausting the runner; the gate lists those
 too (#82). A run in which no mutant was caught, missed or timed out fails the gate (an unviable
-mutant counts for nothing), and `make mutants-paths` (in `make lint` and the `rust` job) fails
-when an entry of a mutation list matches no Rust file or lies outside the package its run mutates,
-or a list is empty. Each mutation target first runs `scripts/mutants-reach.sh`, which fails unless
-cargo-mutants, asked with the run's own package and files, reaches exactly the files of the list
-(#193).
+mutant counts for nothing), and so does one in which the build of an unviable mutant crashed or left
+no log. `make mutants-paths` (in `make lint` and the `rust` job) fails when an entry of a mutation
+list matches no Rust file or lies outside the package its run mutates, or a list is empty. Each
+mutation target first runs `scripts/mutants-reach.sh`, which fails unless cargo-mutants, asked with
+the run's own package and files, reaches exactly the files of the list (#193).
 
 The nightly also runs `loaded-repeat` (#141): RT-AG-09's bombs binary, 10 repeats beside one
 `make test` pass (`make loaded-repeat`, `scripts/loaded-repeat.sh`). It reports and does not gate:
