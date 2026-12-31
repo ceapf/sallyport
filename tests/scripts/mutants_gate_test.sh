@@ -361,6 +361,8 @@ printf '%s\n' "$m1" >"$tmp/out/missed.txt"
 refused_is "a missed mutant" 2 ""
 unviable_out "$ice"
 refused_is "a crashed build" 0 ""
+rm "$tmp/out/log/u1.log"
+refused_is "a build without a log" 0 ""
 unviable_out "$own_error"
 : >"$tmp/out/caught.txt"
 refused_is "no mutant that was tested" 0 ""
@@ -373,6 +375,14 @@ printf '%s\n' "$m1" >"$tmp/out/missed.txt"
 refused_is "a slow baseline beside a missed mutant" 2 "a slow test in the baseline"
 rm "$tmp/out/log/baseline.log"
 refused_is "no baseline" 2 "no log of the baseline"
+# What could not be written says nothing: no file is left, rather than an empty one, which would say
+# that the run was not refused.
+rm "$tmp/out/refused.txt"
+ln -s /dev/full "$tmp/out/refused.tmp"
+if [ "$(gate_rc 2)" -ne 1 ] || [ -e "$tmp/out/refused.txt" ]; then
+  echo "FAIL: a refusal that could not be written left a refused.txt, or passed" >&2
+  fail=1
+fi
 fresh_out
 : >"$tmp/out/caught.txt"
 printf '%s\n' "$t1" >"$tmp/out/timeout.txt"

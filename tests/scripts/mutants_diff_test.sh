@@ -93,6 +93,7 @@ for file in $2; do
     first=
   done < <(cd "$repo" && cargo mutants --list --file "$file" ${4:+--in-diff "$4"})
 done
+[ -z "${NOLOG:-}" ] || rm log/baseline.log
 rc=0
 bash "$GATE" "$code" . || rc=$?
 # A gate that says nothing of builds that crashed.
@@ -598,6 +599,9 @@ for how in green unviable missed crashed; do
   SLOW=y ODD="$D/lib.rs $how" runs "a slow baseline, one file $how" 1 "$(together part.rs lib.rs)"
   reds "a slow baseline, one file $how" part.rs lib.rs
 done
+more part.rs lib.rs
+NOLOG=y ODD="$D/lib.rs missed" runs "no log of the baseline, one file missed" 1 "$(together part.rs lib.rs)"
+reds "no log of the baseline, one file missed" part.rs lib.rs
 for how in green missed; do
   more part.rs lib.rs
   UNSAID=y ODD="$D/lib.rs $how" runs "a gate that does not say, one file $how" 1 "$(together part.rs lib.rs)"

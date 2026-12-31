@@ -3379,7 +3379,8 @@ a file whose mutants all failed to build. Therefore each file is judged by its o
 have to be as many as the plan has mutants for it, none of them missed, and one of them has to have
 been tested. What the gate refuses a run for as a whole (a slow test or no log of the unmutated run,
 an exit code that the lists do not bear out) it writes to `refused.txt`, and then every file of the
-run is red, also one with good results of its own.
+run is red, also one with good results of its own. So it is without that file, as after a run that
+cargo-mutants did not end.
 
 The nightly also runs `loaded-repeat` (#141): RT-AG-09's bombs binary, 10 repeats beside one
 `make test` pass (`make loaded-repeat`, `scripts/loaded-repeat.sh`). It reports and does not gate:

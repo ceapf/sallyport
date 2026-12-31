@@ -9,7 +9,8 @@
 # out fails too: it proves nothing (a `--file` that matches nothing, a file with no mutant, or
 # only unviable mutants, which never built). And so does one with an unviable mutant whose build
 # crashed, or that has no log: it was never tested. The gate writes those to untested.txt in
-# <mutants.out dir>, and to refused.txt there why it refused the run as a whole, if it did.
+# <mutants.out dir>, and to refused.txt there why it refused the run as a whole, empty if it did not.
+# Where it ends early, because cargo-mutants failed or a list is missing, it leaves no refused.txt.
 # Tested by tests/scripts/mutants_gate_test.sh.
 set -euo pipefail
 
@@ -183,6 +184,8 @@ if [ -n "$tested" ]; then
   fi
 fi
 # For scripts/mutants_diff.py too, which judges each file of a run by its own results: in a run that
-# was refused as a whole none of them counts. Without this file it takes every run for refused.
-printf '%s' "$refused" >"$out/refused.txt"
+# was refused as a whole none of them counts. Without this file, as after each exit above, it takes
+# the run for refused. So the file is moved into place: a disk that is full leaves none.
+printf '%s' "$refused" >"$out/refused.tmp"
+mv "$out/refused.tmp" "$out/refused.txt"
 exit "$fail"
