@@ -46,44 +46,61 @@ else
 fi | sed "s|^|$file:1:1: |"
 EOF
 # What a mutation target does: notes its call, writes the lists and logs that RESULT names, and ends
-# with the gate, the real one. RED=<file> misses a mutant of that file alone.
+# with the gate, the real one. RED=<file> misses a mutant of that file alone. With the file UNREACHED
+# in it a target fails before anything runs, as the real ones do. AFTER=fails fails it after the gate.
 cat >"$tmp/bin/one-run" <<'EOF'
 #!/usr/bin/env bash
 echo "$1 $2 ${4:-whole}${5:+ shard $5}" >>"$CALLS"
+for file in $2; do [ "$file" != "${UNREACHED:-}" ] || exit 1; done
 # With a diff that holds no mutant cargo-mutants ends with 0 and touches no output.
 [ "${RESULT:-}" != nothing ] || { bash "$GATE" 0 "$3/mutants.out"; exit; }
+repo="$PWD"
 mkdir -p "$3/mutants.out/log"
 cd "$3/mutants.out"
 : >caught.txt; : >missed.txt; : >timeout.txt; : >unviable.txt
-printf '\n*** baseline\n' >log/baseline.log
-# One mutant that does not build, with what its build said.
+printf '\n*** baseline\n%s\n' "${SLOW:+        SLOW [> 10.000s] x}" >log/baseline.log
+# The mutant $1 does not build; its build said $2.
 unviable() {
-  echo u >unviable.txt
-  printf '\n*** u\n%s\nerror: command `cargo test` exited with code 101\n*** result: Failure(101)\n' "$1" >log/u.log
+  echo "$1" >>unviable.txt
+  log="log/$(wc -l <unviable.txt).log"
+  printf '\n*** %s\n%s\nerror: command `cargo test` exited with code 101\n*** result: Failure(101)\n' "$1" "$2" >"$log"
 }
 own='error[E0308]: mismatched types'
 code=0
-if [ "$2" = "${RED:-}" ]; then
-  echo m >missed.txt
-  code=2
-else
-  case "${RESULT:-green}" in
-    green) echo m >caught.txt ;;
-    unviable) unviable "$own"; [ -n "${4:-}" ] || echo m >caught.txt ;;
-    never) unviable "$own" ;;
-    # The change alone meets the crash; the whole file after it would pass.
-    crashed)
-      if [ -n "${4:-}" ]; then unviable 'error: internal compiler error: x'; else echo m >caught.txt; fi ;;
-    unlogged)
-      if [ -n "${4:-}" ]; then unviable "$own"; rm log/u.log; else echo m >caught.txt; fi ;;
-    empty) ;;
-    broken) code=1 ;;
-  esac
-fi
+for file in $2; do
+  how="${RESULT:-green}"
+  [ "$file" != "${RED:-}" ] || how=missed
+  [ "$file" != "${ODD%% *}" ] || how="${ODD#* }"
+  # With the whole file, not its change alone, these would pass.
+  [ -n "${4:-}" ] || case "$how" in unviable | crashed | unlogged) how=green ;; esac
+  first=y
+  while read -r mutant; do
+    case "$how" in
+      green) echo "$mutant" >>caught.txt ;;
+      missed) echo "$mutant" >>missed.txt; code=2 ;;
+      timeout) echo "$mutant" >>timeout.txt; [ "$code" -ne 0 ] || code=3 ;;
+      unviable | never | unsaid) unviable "$mutant" "$own" ;;
+      crashed) unviable "$mutant" 'error: internal compiler error: x' ;;
+      unlogged) unviable "$mutant" "$own"; rm "$log" ;;
+      # All but the first have a result.
+      short) [ -n "$first" ] || echo "$mutant" >>caught.txt ;;
+      empty) ;;
+      # One result more than the plan has mutants, or one that was missed beside as many as it has.
+      twice) printf '%s\n' "$mutant" "$mutant" >>caught.txt ;;
+      both) echo "$mutant" | tee -a caught.txt >>missed.txt; code=2 ;;
+      broken) code=1 ;;
+    esac
+    first=
+  done < <(cd "$repo" && cargo mutants --list --file "$file" ${4:+--in-diff "$4"})
+done
+[ -z "${NOLOG:-}" ] || rm log/baseline.log
 rc=0
 bash "$GATE" "$code" . || rc=$?
 # A gate that says nothing of builds that crashed.
-[ "${RESULT:-}" != unsaid ] || { unviable "$own"; rm -f untested.txt; rc=1; }
+[ "${RESULT:-}" != unsaid ] || rm -f untested.txt
+# One that does not say whether it refused the run as a whole.
+[ -z "${UNSAID:-}" ] || rm -f refused.txt
+[ "${AFTER:-}" != fails ] || rc=1
 exit "$rc"
 EOF
 chmod +x "$tmp/bin/cargo" "$tmp/bin/one-run"
@@ -426,7 +443,7 @@ for args in "--lists" "--list $base HEAD" "nosuchcommit"; do
   [ "$rc" -eq 2 ] || bad "arguments '$args': exit $rc, want 2"
 done
 
-# The runs: each file through the target of its own list, one at a time, the diff given or not.
+# The runs: each file through the target of its own list, one run after the other, the diff given or not.
 diff_file=target/mutants-diff/change.diff
 B="mutants $C/deny/b.rs $diff_file"
 P="mutants-wide-daemon $D/part.rs $diff_file"
@@ -474,7 +491,7 @@ for result in crashed unlogged unsaid; do
   echo 'fn n() {} // MUT' >>"$D/part.rs"
   RESULT="$result" runs "a build of the change that is $result" 1 "$P"
   grep -q "^$D/part.rs: 1 mutants, .*RED" "$tmp/out" || bad "$result: the file is not red: $(cat "$tmp/out")"
-  [ "$result" = unsaid ] || grep -qx u "$tmp/err" || bad "$result: the mutant is not named: $(cat "$tmp/err")"
+  [ "$result" = unsaid ] || grep -q "^$D/part.rs:1:1: " "$tmp/err" || bad "$result: the mutant is not named: $(cat "$tmp/err")"
 done
 echo 'fn n() {} // MUT' >>"$D/part.rs"
 RESULT=empty runs "a run that found no mutant" 1 "$P"
@@ -486,6 +503,120 @@ echo 'fn n() {} // MUT' >>"$D/part.rs"
 RESULT=nothing runs "a run that writes nothing after an earlier one" 1 "$P"
 echo 'fn n() {} // MUT' >>"$D/part.rs"
 RESULT=broken runs "a run that failed before its first mutant" 1 "$P"
+# Several files of one list and one kind share a run, and each is judged by its own results.
+# together <file of the daemon>...: the call that runs their changes.
+together() { printf 'mutants-wide-daemon'; printf " $D/%s" "$@"; printf ' %s' "$diff_file"; }
+more() { for f in "$@"; do echo 'fn n() {} // MUT' >>"$D/$f"; done; }
+# reds <label> <file of the daemon>...: these files are red, and no other.
+reds() {
+  local label="$1" want
+  shift
+  want="$(printf "$D/%s\n" "$@")"
+  [ "$(sed -n 's/^\([^ ]*\): .*, RED .*/\1/p' "$tmp/out")" = "$want" ] || bad "$label: not red alone: $want: $(cat "$tmp/out")"
+}
+more part.rs lib.rs bare.rs side.rs sub/mod.rs sub/x.rs sub/y.rs
+runs "seven files" 0 "$(together part.rs lib.rs bare.rs side.rs sub/mod.rs sub/x.rs)
+$(together sub/y.rs)"
+more part.rs lib.rs
+echo 'fn n() {} // MUT' | tee -a "$C/deny/a.rs" "$C/deny/b.rs" >/dev/null
+echo 'const N: u8 = 1;' | tee -a "$D/bare.rs" "$D/side.rs" >/dev/null
+runs "two lists and both kinds" 0 "mutants $C/deny/a.rs $C/deny/b.rs $diff_file
+$(together part.rs lib.rs)
+mutants-wide-daemon $D/bare.rs $D/side.rs whole"
+# A run ends within the time that the tests of the disk floor wait for its lock: at 15 mutants the
+# next begins, and a file with more has one to itself, wherever it stands.
+for _ in 1 2 3 4 5 6 7 8; do more part.rs lib.rs; done
+runs "sixteen mutants" 0 "$(together part.rs)
+$(together lib.rs)"
+for _ in 1 2 3 4 5 6 7; do more part.rs lib.rs; done
+more part.rs
+runs "fifteen mutants" 0 "$(together part.rs lib.rs)"
+for _ in 1 2 3 4 5 6 7 8; do more lib.rs lib.rs; done
+more part.rs bare.rs
+runs "a file above the limit" 0 "$(together part.rs bare.rs)
+$(together lib.rs)"
+# So has a file with just as many: those behind it go on with the run before.
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do more lib.rs; done
+more part.rs bare.rs
+runs "a file at the limit" 0 "$(together part.rs bare.rs)
+$(together lib.rs)"
+# The target of a file that cargo-mutants does not reach fails before anything runs: it takes no other
+# file with it, whether it stands before or behind them.
+for file in bare.rs sub/y.rs; do echo 'const N: u8 = 1;' >>"$D/$file"; done
+echo 'fn s() {}' >"$D/side.rs"
+UNREACHED="$D/side.rs" runs "a file that is not reached, among others" 1 "mutants-wide-daemon $D/bare.rs $D/sub/y.rs whole
+mutants-wide-daemon $D/side.rs whole"
+reds "a file that is not reached, among others" side.rs
+# One caught mutant does not stand in for another file, none of whose mutants could be built.
+more part.rs lib.rs bare.rs
+ODD="$D/lib.rs unviable" runs "a file of which none builds, among others" 0 "$(together part.rs lib.rs bare.rs)
+mutants-wide-daemon $D/lib.rs whole"
+grep -q "^$D/lib.rs: 1 mutants, not one could be built" "$tmp/out" || bad "it is not said that none could be built"
+grep -qE "^$D/bare.rs: 1 mutants, green \([0-9.]+ min for 3 files, target/mutants-diff/daemon-src-part-and-2\)$" "$tmp/out" ||
+  bad "it is not said how many files shared a run, or where it lies: $(cat "$tmp/out")"
+# Its run of the whole file comes before the runs that are still left.
+more part.rs lib.rs
+echo 'const N: u8 = 1;' >>"$D/bare.rs"
+ODD="$D/lib.rs unviable" runs "a file of which none builds, before another run" 0 "$(together part.rs lib.rs)
+mutants-wide-daemon $D/lib.rs whole
+mutants-wide-daemon $D/bare.rs whole"
+more part.rs lib.rs
+ODD="$D/lib.rs never" runs "a file of which none builds, whole neither" 1 "$(together part.rs lib.rs)
+mutants-wide-daemon $D/lib.rs whole"
+reds "a file of which none builds, whole neither" lib.rs
+more part.rs lib.rs
+RESULT=unviable runs "none builds in the whole run" 0 "$(together part.rs lib.rs)
+mutants-wide-daemon $D/part.rs whole
+mutants-wide-daemon $D/lib.rs whole"
+# A file with fewer results than the plan has mutants has not run, whatever the gate says.
+more part.rs lib.rs lib.rs
+ODD="$D/lib.rs short" runs "a file with too few results" 1 "$(together part.rs lib.rs)"
+reds "a file with too few results" lib.rs
+more part.rs lib.rs
+ODD="$D/part.rs empty" runs "a file with no result" 1 "$(together part.rs lib.rs)"
+reds "a file with no result" part.rs
+# So has one with more.
+more part.rs lib.rs
+ODD="$D/lib.rs twice" runs "a file with too many results" 1 "$(together part.rs lib.rs)"
+reds "a file with too many results" lib.rs
+# What is red names its own file alone; a timeout counts as caught, as for the gate. A mutant that
+# was missed is one, also beside as many other results as the plan has mutants.
+for how in missed both crashed unlogged; do
+  more part.rs lib.rs bare.rs
+  ODD="$D/lib.rs $how" runs "$how among others" 1 "$(together part.rs lib.rs bare.rs)"
+  reds "$how among others" lib.rs
+done
+more part.rs lib.rs
+ODD="$D/lib.rs timeout" runs "a timeout among others" 0 "$(together part.rs lib.rs)"
+# A run that is red for none of its files is red for them all.
+more part.rs lib.rs
+RESULT=broken runs "a run of two files that failed" 1 "$(together part.rs lib.rs)"
+reds "a run of two files that failed" part.rs lib.rs
+# So is one that the gate refused as a whole, whatever else was wrong with it: a green file beside a red
+# one would look done with.
+for how in green unviable missed crashed; do
+  more part.rs lib.rs
+  SLOW=y ODD="$D/lib.rs $how" runs "a slow baseline, one file $how" 1 "$(together part.rs lib.rs)"
+  reds "a slow baseline, one file $how" part.rs lib.rs
+done
+more part.rs lib.rs
+NOLOG=y ODD="$D/lib.rs missed" runs "no log of the baseline, one file missed" 1 "$(together part.rs lib.rs)"
+reds "no log of the baseline, one file missed" part.rs lib.rs
+for how in green missed; do
+  more part.rs lib.rs
+  UNSAID=y ODD="$D/lib.rs $how" runs "a gate that does not say, one file $how" 1 "$(together part.rs lib.rs)"
+  reds "a gate that does not say, one file $how" part.rs lib.rs
+done
+more part.rs lib.rs
+AFTER=fails runs "a target that fails after its gate" 1 "$(together part.rs lib.rs)"
+reds "a target that fails after its gate" part.rs lib.rs
+more part.rs lib.rs
+runs "an earlier run of two files" 0 "$(together part.rs lib.rs)"
+more part.rs lib.rs
+RESULT=nothing runs "two files that write nothing after an earlier run" 1 "$(together part.rs lib.rs)"
+reds "two files that write nothing after an earlier run" part.rs lib.rs
+more part.rs lib.rs
+MUTANTS_DIFF_ONLY="$D/lib.rs" runs "one of two files" 0 "$(together lib.rs)"
 two_files
 MUTANTS_DIFF_ONLY="$D/part.rs" runs "one file alone" 0 "$P"
 grep -qxF "$C/deny/b.rs: in the plan, left out by MUTANTS_DIFF_ONLY" "$tmp/out" || bad "what is left out is not named"
