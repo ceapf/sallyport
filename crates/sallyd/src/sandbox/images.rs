@@ -9,8 +9,9 @@
 //! [`CONTRACT_LABEL`] (`image-mismatch`, RT-SUP-08): the image build writes it, so an image built
 //! for another contract than this `sallyd`'s is found before anything is created. The label is
 //! the word of whoever built the image: it finds a mix-up, not a forged image. An image that a
-//! manifest names is not checked when `images.lock` names none of its digests, since it brings
-//! its own entry.
+//! manifest names and `images.lock` does not needs no label, since it brings its own entry. When
+//! it has one, that must be this number too: it is then most likely a bundled image that
+//! `images.lock` no longer names, or one that starts from a bundled image.
 
 use sally_core::image_contract::{self, IMAGE_CONTRACT};
 
@@ -54,10 +55,10 @@ impl Chosen {
     }
 
     /// What `inspect`, podman's `RepoDigests` of the local image, says of it. `None`: `digest`,
-    /// the pinned one, is not among its digests, or the output is no such list. Else whether its
-    /// contract label is checked: it was taken as the bundled one, whatever the lock says, or
-    /// `lock` names any of its digests. One image can have its own digest and that of the index
-    /// it came from.
+    /// the pinned one, is not among its digests, or the output is no such list. Else whether it is
+    /// a bundled one, which must have the contract label: it was taken as the bundled one, whatever
+    /// the lock says, or `lock` names any of its digests. One image can have its own digest and
+    /// that of the index it came from.
     fn found(&self, digest: &str, inspect: &str, lock: &Bundled) -> Option<bool> {
         let listed = digests(inspect);
         listed
@@ -67,8 +68,8 @@ impl Chosen {
     }
 }
 
-/// What is wrong with a bundled image's contract label. The image chose its text, so a malformed
-/// one is never shown.
+/// What is wrong with an image's contract label. The image chose its text, so a malformed one is
+/// never shown.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ContractFault {
     /// The image's config is not what `podman image inspect` prints, or too long.
@@ -85,15 +86,40 @@ pub enum ContractFault {
     Other(u32),
 }
 
-/// The config of a bundled image, once its contract label is this `sallyd`'s number exactly.
-/// `config` is what `podman image inspect` printed with [`IMAGE_FORMAT`].
+impl ContractFault {
+    /// What the user is to do. An image whose last stage starts from a bundled one has that one's
+    /// label. The image may be anyone's and chose its number, so no text sends the user to its
+    /// author's source.
+    pub(super) fn remedy(&self) -> &'static str {
+        match self {
+            Self::Other(n) if *n > IMAGE_CONTRACT => {
+                "the image is for a newer sallyd; update your own Sallyport checkout and build \
+                 sallyd and sally from it, then restart sallyd, or name another image"
+            }
+            Self::Config(_) => {
+                "build the image again, a bundled one by `make images`, then `make \
+                 images-install`, then restart sallyd"
+            }
+            _ => {
+                "run `make images`, then `make images-install`, then restart sallyd; a manifest \
+                 that names this digest must name the new one, and an image made from a bundled \
+                 one must be made again from the new one"
+            }
+        }
+    }
+}
+
+/// The config of an image, once its contract label is this `sallyd`'s number exactly, or is not
+/// there and the image is no `bundled` one. `config` is what `podman image inspect` printed with
+/// [`IMAGE_FORMAT`].
 ///
 /// # Errors
 /// [`LaunchError::ImageMismatch`] for anything else, a config that cannot be read included.
-fn contract(config: &[u8], image: &ImageRef) -> Result<ImageConfig, LaunchError> {
+fn contract(config: &[u8], image: &ImageRef, bundled: bool) -> Result<ImageConfig, LaunchError> {
     let fault = match ImageConfig::parse(config) {
         Err(e) => ContractFault::Config(e),
         Ok(c) => match c.labels.as_ref().and_then(|l| l.get(CONTRACT_LABEL)) {
+            None if !bundled => return Ok(c),
             None => ContractFault::Missing,
             // The label is the number of `images/contract` without its newline.
             Some(text) => match image_contract::parse(format!("{text}\n").as_bytes()) {
@@ -139,14 +165,14 @@ impl HarnessRequest {
     }
 }
 
-/// An image [`Launcher::image_present`] found in local storage with its pinned digest and, for a
-/// bundled one, this `sallyd`'s contract number. Only that check makes one, and every role's
-/// launch must hand one to the one start path, which compares it with the argv's image: a launch
-/// that skips the check does not compile.
+/// An image [`Launcher::image_present`] found in local storage with its pinned digest and no
+/// contract number but this `sallyd`'s; a bundled one has that number. Only that check makes one,
+/// and every role's launch must hand one to the one start path, which compares it with the argv's
+/// image: a launch that skips the check does not compile.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PresentImage {
     image: ImageRef,
-    /// The image's own config where the contract check read it; else empty.
+    /// The image's own config, as the contract check read it.
     config: ImageConfig,
 }
 
@@ -157,8 +183,7 @@ impl PresentImage {
         self.image.as_str()
     }
 
-    /// The config that the contract check read; empty for an image it does not cover, so a
-    /// further label looked for there is missing.
+    /// The config that the contract check read.
     #[must_use]
     pub(crate) fn config(&self) -> &ImageConfig {
         &self.config
@@ -182,9 +207,9 @@ impl PresentImage {
 
 impl Launcher {
     /// Refuses unless hermetic podman finds the image (a digest-pinned reference) in local storage
-    /// and the image it resolves to carries the pinned digest and, when it is a bundled one, this
-    /// `sallyd`'s contract number. Every role's launch calls it before its directories and argv
-    /// are made.
+    /// and the image it resolves to carries the pinned digest and this `sallyd`'s contract number;
+    /// one that is not bundled may have no such number, but no other. Every role's launch calls it
+    /// before its directories and argv are made.
     ///
     /// The name is checked by `podman image exists` alone (it resolves `name@digest` as a
     /// whole); the inspect step compares the digest only. A reference holds one `@` (the
@@ -194,8 +219,8 @@ impl Launcher {
     /// # Errors
     /// [`LaunchError::ImageMissing`] when the image is absent, or when `podman image inspect`
     /// does not print exactly one list of references with one carrying the pinned digest;
-    /// [`LaunchError::ImageMismatch`] when a bundled image's label is another number, malformed or
-    /// missing, or its config cannot be read or is over the 64 KiB cap;
+    /// [`LaunchError::ImageMismatch`] when the image's label is another number or malformed, or a
+    /// bundled one's is missing, or the config cannot be read or is over the 64 KiB cap;
     /// [`LaunchError::Command`] when podman fails or times out, or when its output is over the
     /// 64 KiB cap (a `RepoDigests` list that long is refused whole, never cut or parsed).
     pub(super) async fn image_present(&self, chosen: &Chosen) -> Result<PresentImage, LaunchError> {
@@ -219,36 +244,31 @@ impl Launcher {
         let out = self
             .run("image inspect", args.into_iter().map(Into::into))
             .await?;
-        let Some(stamped) = chosen.found(digest, &out, &self.bundled) else {
+        let Some(bundled) = chosen.found(digest, &out, &self.bundled) else {
             return Err(missing(
                 image,
                 "the local image does not carry the pinned digest",
             ));
         };
-        self.with_contract(chosen, stamped).await
+        self.with_contract(chosen, bundled).await
     }
 
-    /// The contract check of an image that was found, where it applies: `stamped`, as
-    /// [`Chosen::found`] says.
+    /// The contract check of an image that was found; `bundled` is what [`Chosen::found`] says.
     async fn with_contract(
         &self,
         chosen: &Chosen,
-        stamped: bool,
+        bundled: bool,
     ) -> Result<PresentImage, LaunchError> {
         let image = chosen.image.clone();
-        let config = if stamped {
-            let args = ["image", "inspect", "--format", IMAGE_FORMAT, image.as_str()];
-            let out = self
-                .run_raw(
-                    "image inspect",
-                    args.into_iter().map(Into::into),
-                    MAX_INSPECT.saturating_add(1),
-                )
-                .await?;
-            contract(&out, &image)?
-        } else {
-            ImageConfig::default()
-        };
+        let args = ["image", "inspect", "--format", IMAGE_FORMAT, image.as_str()];
+        let out = self
+            .run_raw(
+                "image inspect",
+                args.into_iter().map(Into::into),
+                MAX_INSPECT.saturating_add(1),
+            )
+            .await?;
+        let config = contract(&out, &image, bundled)?;
         Ok(PresentImage { image, config })
     }
 }
@@ -379,10 +399,10 @@ mod tests {
         let image = ImageRef::parse(&format!("localhost/sallyport-workspace@{D}")).unwrap();
         let own = IMAGE_CONTRACT.to_string();
         let good = labels(&[("sallyport.contract", &own), ("other", "x")]);
-        let config = contract(&good, &image).unwrap();
+        let config = contract(&good, &image, true).unwrap();
         assert_eq!(config.labels.unwrap()["other"], "x");
         let refused = |config: &[u8]| {
-            let e = contract(config, &image).unwrap_err();
+            let e = contract(config, &image, true).unwrap_err();
             assert_eq!(e.reason(), "image-mismatch");
             assert_eq!(e.event(), "sandbox.refuse");
             let text = e.detail();
@@ -395,15 +415,37 @@ mod tests {
             format!(
                 "{}: the image's label sallyport.contract is {what}, and this sallyd needs \
                  contract {own}: run `make images`, then `make images-install`, then restart \
-                 sallyd; a manifest that names this digest must name the new one",
+                 sallyd; a manifest that names this digest must name the new one, and an image \
+                 made from a bundled one must be made again from the new one",
                 image.as_str()
             )
         };
-        for n in [IMAGE_CONTRACT + 1, u32::MAX] {
+        for n in [1, IMAGE_CONTRACT - 1] {
             let (f, text) = refused(&labels(&[("sallyport.contract", &n.to_string())]));
             assert_eq!(f, ContractFault::Other(n));
             assert_eq!(text, says(&n.to_string()));
         }
+        // The image is the newer of the two: building images again would not help.
+        for n in [IMAGE_CONTRACT + 1, u32::MAX] {
+            let (f, text) = refused(&labels(&[("sallyport.contract", &n.to_string())]));
+            assert_eq!(f, ContractFault::Other(n));
+            assert_eq!(
+                text,
+                format!(
+                    "{}: the image's label sallyport.contract is {n}, and this sallyd needs \
+                     contract {own}: the image is for a newer sallyd; update your own Sallyport \
+                     checkout and build sallyd and sally from it, then restart sallyd, or name \
+                     another image",
+                    image.as_str()
+                )
+            );
+        }
+        // Never made with this sallyd's own number; it would not be the newer one's text.
+        assert!(
+            ContractFault::Other(IMAGE_CONTRACT)
+                .remedy()
+                .starts_with("run `make images`")
+        );
         for bad in [
             String::new(),
             "0".to_owned(),
@@ -433,12 +475,49 @@ mod tests {
             let (f, text) = refused(bad);
             assert!(matches!(f, ContractFault::Config(_)), "{f:?}");
             assert!(
-                text.contains("the image's config cannot be read: "),
+                text.contains("the image's config cannot be read: ")
+                    && text.ends_with(&format!(
+                        "needs contract {own}: build the image again, a bundled one by `make \
+                         images`, then `make images-install`, then restart sallyd"
+                    )),
                 "{text}"
             );
         }
         long.pop();
-        contract(&long, &image).unwrap();
+        contract(&long, &image, true).unwrap();
+    }
+
+    /// An image that neither a role's default nor the lock names may have no contract label, and
+    /// only that: one that has it is held to it, and one whose config cannot be read is refused.
+    #[test]
+    fn an_image_only_a_manifest_names_may_lack_the_label_but_not_have_another() {
+        #![allow(clippy::unwrap_used)]
+        use super::super::launch::LaunchError;
+        use super::{ContractFault, IMAGE_CONTRACT, ImageRef, contract};
+        let image = ImageRef::parse(&format!("ghcr.io/x/tools@{D}")).unwrap();
+        for none in [
+            &b"{}"[..],
+            br#"{"Labels":null}"#,
+            br#"{"Labels":{"a":"1"}}"#,
+        ] {
+            contract(none, &image, false).unwrap();
+            contract(none, &image, true).expect_err("control: a bundled one needs it");
+        }
+        let with = |label: &str| labels(&[("sallyport.contract", label)]);
+        contract(&with(&IMAGE_CONTRACT.to_string()), &image, false).unwrap();
+        let fault = |config: &[u8]| match contract(config, &image, false).unwrap_err() {
+            LaunchError::ImageMismatch { fault, .. } => fault,
+            other => panic!("{other:?}"),
+        };
+        for n in [IMAGE_CONTRACT - 1, IMAGE_CONTRACT + 1] {
+            assert_eq!(fault(&with(&n.to_string())), ContractFault::Other(n));
+        }
+        for bad in ["", "0", "x"] {
+            assert_eq!(fault(&with(bad)), ContractFault::Malformed);
+        }
+        for bad in [&b""[..], b"[]", br#"{"Labels":{"a":1}}"#] {
+            assert!(matches!(fault(bad), ContractFault::Config(_)));
+        }
     }
 
     /// An image is found only when podman lists the pinned digest for it, in one JSON list of

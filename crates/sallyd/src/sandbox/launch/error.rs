@@ -164,12 +164,11 @@ pub enum LaunchError {
     /// was checked. The launch never goes on with the processor instead.
     #[error(transparent)]
     Card(#[from] CardError),
-    /// A bundled image was built for another contract than this `sallyd`'s, or does not say which
-    /// ([`ContractFault`]).
+    /// An image was built for another contract than this `sallyd`'s, or a bundled one does not say
+    /// for which ([`ContractFault`]).
     #[error(
-        "{image}: {fault}, and this sallyd needs contract {IMAGE_CONTRACT}: run `make images`, \
-         then `make images-install`, then restart sallyd; a manifest that names this digest must \
-         name the new one"
+        "{image}: {fault}, and this sallyd needs contract {IMAGE_CONTRACT}: {}",
+        fault.remedy()
     )]
     ImageMismatch {
         /// The reference.

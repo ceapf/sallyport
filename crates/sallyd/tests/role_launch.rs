@@ -1380,26 +1380,42 @@ fn rt_sup_08_a_bundled_image_of_another_contract_is_refused_for_every_role() {
 }
 
 /// RT-SUP-08: a manifest that names an image by a digest of `images.lock`, here the one of its
-/// inference entry, gets the same check; one that names an image the lock does not is not
-/// checked, since it brings its own entry. The two launchers differ in their lock only. (That
-/// each of the four entries counts is a unit test's.)
+/// inference entry, gets the same check; one that the lock does not name needs no label, since it
+/// brings its own entry, but the label of another number refuses it all the same: that is a
+/// bundled image of before the last `make images-install`, still in the store. The launchers
+/// differ in their lock only. (That each of the four entries counts is a unit test's.)
 #[test]
 fn rt_sup_08_a_manifest_that_names_a_bundled_digest_is_checked_like_the_default() {
     let (dir, _cleanup) = scratch("contract-named");
     let named = image_without_labels();
-    let (ws, h) = (
-        format!("runtime:\n  image: {}\n", named.as_str()),
-        format!("harness:\n  image: {}\n", named.as_str()),
-    );
+    let manifests = |image: &ImageRef| {
+        (
+            format!("runtime:\n  image: {}\n", image.as_str()),
+            format!("harness:\n  image: {}\n", image.as_str()),
+        )
+    };
+    let (ws, h) = manifests(&named);
     rt().block_on(async {
         {
             let x = Lx::with_podman(|real| logging_podman(&dir, real));
             let r = x.launch(&x.f.load(&ws), "named").await;
-            let r = r.expect("control: an image outside the lock is not checked");
+            let r = r.expect("control: an image outside the lock needs no label");
             let harness = x.harness(&x.f.load(&h), "named");
             let harness = x.launcher.launch_harness(harness).await;
-            let harness = harness.expect("control: nor is a harness image outside the lock");
+            let harness = harness.expect("control: nor does a harness image outside the lock");
             x.launcher.stop_role(harness).await.unwrap();
+
+            let older = sally_core::image_contract::IMAGE_CONTRACT - 1;
+            let (old_ws, old_h) =
+                manifests(&image_with(&format!("LABEL sallyport.contract={older}\n")));
+            let before = creates(&dir);
+            assert!(before > 0, "control: a launch's create is logged");
+            let e = x.launch(&x.f.load(&old_ws), "old-ws").await.unwrap_err();
+            assert_image_mismatch(&x, &e, "workspace", &older.to_string());
+            let harness = x.harness(&x.f.load(&old_h), "named");
+            let e = x.launcher.launch_harness(harness).await.unwrap_err();
+            assert_image_mismatch(&x, &e, "harness", &older.to_string());
+            assert_eq!(creates(&dir), before, "no create for an old bundled image");
             x.stop(r).await;
         }
         // Another role's entry: the digest is what counts.
