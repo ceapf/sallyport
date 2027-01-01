@@ -3338,7 +3338,7 @@ runs with `TMPDIR` under `target/` because `/tmp` is denylisted. Both jobs run i
 shards (`MUTANTS_SHARD=k/n`), each sized to finish within about two-thirds of its job's time limit;
 a set that outgrows that gets more shards, and no mutant is dropped. `max-parallel` in both keeps the
 whole nightly at 12 runners at most, so that a pull request's checks get theirs while it runs; the
-other shards wait, and all of them take about 12 hours. `scripts/nightly-shards.sh`
+other shards wait, and all of them take about 15 hours. `scripts/nightly-shards.sh`
 (in `make test-scripts`) fails when a set's matrix rows do not list every shard once, or when a
 job's `make` line runs another target than its rows name. It also fails when such a job could be
 skipped or narrowed: by an `if` other than `always()`, a `needs`, an `exclude` in its matrix, or
@@ -3360,6 +3360,15 @@ no log. `make mutants-paths` (in `make lint` and the `rust` job) fails when an e
 list matches no Rust file or lies outside the package its run mutates, or a list is empty. Each
 mutation target first runs `scripts/mutants-reach.sh`, which fails unless cargo-mutants, asked with
 the run's own package and files, reaches exactly the files of the list (#193).
+
+Before a merge, `make mutants-diff` (`scripts/mutants_diff.py`) runs only the mutants of the lines
+that the branch changes, through the same targets, so by the same lists, limits and gate. A listed
+file runs whole if only its tests changed, if code of it changed but no line that has a mutant, if
+it is new in its list, or if no mutant of its change could be built, each by an error of its own (one
+whose build crashed or left no log is red there too). If its code and its tests both changed, only the change's mutants run, and the plan names the tests. What else changed in the
+repository is named and does not run: a file under `profiles/` that a listed file compiles in is one
+of these, and so are what tests read and what every run is built by. A mutant in an unchanged line
+that a changed function no longer catches shows only in the nightly, which runs every list whole.
 
 The nightly also runs `loaded-repeat` (#141): RT-AG-09's bombs binary, 10 repeats beside one
 `make test` pass (`make loaded-repeat`, `scripts/loaded-repeat.sh`). It reports and does not gate:
