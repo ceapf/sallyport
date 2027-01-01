@@ -5,9 +5,10 @@
 //! `a ^ b == a | b` for every combination. Checks `.config/nextest.toml` too: the tests that
 //! its profile for mutation runs leaves out are the four written here.
 //!
-//! Its two modules hold the skip-rule guards: what cargo-mutants never mutates (a method named
+//! Two of its modules hold the skip-rule guards: what cargo-mutants never mutates (a method named
 //! `new`, an `impl Default`: `new_and_default`; `mutants::skip`: `scope`, which also reads the
-//! mutation scope from the Makefile) holds no logic in mutation scope.
+//! mutation scope from the Makefile) holds no logic in mutation scope. The third, `profile`,
+//! holds what Cargo.toml's profile for mutation runs must say.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::path::{Path, PathBuf};
@@ -16,6 +17,8 @@ use rustix::fs::{Mode, OFlags, ResolveFlags};
 
 #[path = "mutants_config/new_and_default.rs"]
 mod new_and_default;
+#[path = "mutants_config/profile.rs"]
+mod profile;
 #[path = "mutants_config/scope.rs"]
 mod scope;
 
@@ -566,39 +569,6 @@ fn the_mutants_config_holds_only_the_known_keys() {
         .collect();
     keys.sort_unstable();
     assert_eq!(keys, ["exclude_re", "profile", "test_tool"]);
-}
-
-/// The profile that every mutant is built with has the incremental cache off: a mutant on which
-/// the compiler crashes over that cache is counted as one that does not build, and is not tested.
-/// `CARGO_INCREMENTAL` and `CARGO_PROFILE_MUTANTS_INCREMENTAL` win over the profile, so neither
-/// stands where the mutation runs are started.
-#[test]
-fn a_mutant_is_built_without_the_incremental_cache() {
-    let config: toml::Value = toml::from_str(&config_text()).unwrap();
-    let name = config["profile"].as_str().expect("a profile's name");
-    let text = std::fs::read_to_string(root().join("Cargo.toml")).unwrap();
-    let cargo: toml::Value = toml::from_str(&text).unwrap();
-    let cache = cargo["profile"][name].get("incremental");
-    assert_eq!(cache.and_then(toml::Value::as_bool), Some(false));
-    for file in ["Makefile", ".github/workflows/nightly.yml"] {
-        let text = std::fs::read_to_string(root().join(file)).unwrap();
-        assert!(
-            !text.contains("INCREMENTAL"),
-            "{file} overrides the profile's incremental cache"
-        );
-    }
-}
-
-/// The profile that every mutant is built with leaves the symbol tables out of the programs that
-/// each mutant links anew: they are about two fifths of what that writes, and no test reads them.
-#[test]
-fn a_mutants_programs_have_no_symbol_tables() {
-    let config: toml::Value = toml::from_str(&config_text()).unwrap();
-    let name = config["profile"].as_str().expect("a profile's name");
-    let text = std::fs::read_to_string(root().join("Cargo.toml")).unwrap();
-    let cargo: toml::Value = toml::from_str(&text).unwrap();
-    let strip = cargo["profile"][name].get("strip");
-    assert_eq!(strip.and_then(toml::Value::as_str), Some("symbols"));
 }
 
 /// Block comments nest, so the tail of an outer one stays blank (its `|` adds no operand,

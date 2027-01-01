@@ -318,10 +318,12 @@ once, with a long passphrase; the new file is the only thing that opens a record
 sally recording setup ~/recordings.key
 ```
 
-Then add this to a copy of the example manifest, and run it as above:
+Then, in a copy of the example manifest, add the `record` line to the `audit` block that it has (a
+second `audit` block is refused), and run the copy as above:
 
 ```yaml
 audit:
+  level: full
   record: conversation
 ```
 
