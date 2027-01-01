@@ -9,6 +9,7 @@ use sally_core::model::hash::Digest;
 use super::*;
 use crate::approve::{GUTTER, Size};
 use crate::consent::QUESTION;
+use crate::marked::Sink;
 use crate::testkit::{Fake, daemon, noting};
 
 type Reply = (Vec<Value>, Result<Value, Value>);
@@ -130,6 +131,12 @@ impl io::Write for Paper {
     }
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
+    }
+}
+
+impl Sink for Paper {
+    fn terminal(&self) -> Option<Size> {
+        None
     }
 }
 

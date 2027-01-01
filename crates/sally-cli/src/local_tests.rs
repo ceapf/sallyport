@@ -8,6 +8,7 @@ use sally_core::manifest::{AuditLevel, MAX_MANIFEST_BYTES};
 use serde_json::json;
 
 use super::*;
+use crate::testkit::Screen;
 
 const VALID: &str = "apiVersion: sallyport/v1\nkind: Manifest\nname: t\nmodel:\n  ref: any\n";
 
@@ -583,6 +584,27 @@ fn tail_prints_the_newest_entries_escaped() {
         out.bytes()
             .all(|b| (b' '..=b'~').contains(&b) || b == b'\n')
     );
+}
+
+/// An entry holds what a sandbox chose, a command for one. On a terminal each entry stands on
+/// marked rows, so no part of it starts a row as a line of `sally`'s; elsewhere it is the line it
+/// was.
+#[test]
+fn tail_draws_each_entry_on_marked_rows_on_a_terminal() {
+    let s = Scratch::new("tail-rows");
+    s.log(2, &format!("{}sally: done", "x".repeat(60)));
+    let (_, whole, _) = run(|o| audit_tail(&s.audit(), 2, o));
+    let (mut out, mut err) = (Screen::default(), Screen::default());
+    let mut o = Out {
+        out: &mut out,
+        err: &mut err,
+    };
+    assert_eq!(audit_tail(&s.audit(), 2, &mut o), EXIT_OK);
+    let shown = String::from_utf8(out.0).unwrap();
+    assert!(shown.lines().all(|l| l.len() < 50), "{shown}");
+    let entries = shown.replace("\n  : ", "").replace("  | ", "");
+    assert_eq!(entries, whole);
+    assert!(whole.contains("sally: done"), "{whole}");
 }
 
 #[test]

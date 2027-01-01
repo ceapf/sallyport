@@ -1,11 +1,43 @@
 //! Test helpers: a fake control socket, and a stream that fills up.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use std::cell::{Cell, RefCell};
 use std::io::{self, BufRead as _, BufReader, Write as _};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::thread::JoinHandle;
 
 use serde_json::{Value, json};
+
+use crate::approve::Size;
+use crate::marked::Sink;
+
+/// Text kept in memory, taken for a terminal of 50 columns.
+#[derive(Default)]
+pub(crate) struct Screen(pub(crate) Vec<u8>);
+
+impl io::Write for Screen {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        self.0.write(b)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Sink for Screen {
+    fn terminal(&self) -> Option<Size> {
+        Some(Size {
+            columns: 50,
+            rows: 24,
+        })
+    }
+}
+
+impl Sink for Full {
+    fn terminal(&self) -> Option<Size> {
+        None
+    }
+}
 
 /// A stream that takes this many bytes and then none, as a full disk does.
 pub(crate) struct Full(pub(crate) usize);
@@ -59,6 +91,66 @@ pub(crate) fn script(folder: &std::path::Path, body: &str) {
         .status();
     assert!(put.unwrap().success());
     std::fs::remove_file(text).unwrap();
+}
+
+/// A terminal of 10 columns that takes `left` characters, fails once, and `more` times after that,
+/// and takes everything from there; two references to it are two streams on one terminal.
+pub(crate) struct FailsOnce {
+    left: Cell<Option<usize>>,
+    more: Cell<usize>,
+    taken: RefCell<String>,
+}
+
+impl FailsOnce {
+    pub(crate) fn after(left: usize) -> Self {
+        Self {
+            left: Cell::new(Some(left)),
+            more: Cell::new(0),
+            taken: RefCell::default(),
+        }
+    }
+
+    /// It fails twice in a row: the write after the failed one is not taken either.
+    pub(crate) fn twice_after(left: usize) -> Self {
+        let out = Self::after(left);
+        out.more.set(1);
+        out
+    }
+
+    pub(crate) const SIZE: Size = Size {
+        columns: 10,
+        rows: 24,
+    };
+
+    /// What it shows; it has failed.
+    pub(crate) fn shown(&self) -> String {
+        assert_eq!(self.left.get(), None, "it has not failed");
+        self.taken.take()
+    }
+}
+
+impl io::Write for &FailsOnce {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        let n = self.left.get().map_or(b.len(), |left| left.min(b.len()));
+        if n == 0 && !b.is_empty() {
+            let more = self.more.get().checked_sub(1);
+            self.left.set(more.map(|_| 0));
+            self.more.set(more.unwrap_or_default());
+            return Err(io::ErrorKind::StorageFull.into());
+        }
+        self.left.set(self.left.get().map(|left| left - n));
+        *self.taken.borrow_mut() += std::str::from_utf8(&b[..n]).unwrap();
+        Ok(n)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Sink for &FailsOnce {
+    fn terminal(&self) -> Option<Size> {
+        Some(FailsOnce::SIZE)
+    }
 }
 
 /// A control socket that answers each request with the next of `replies` (a result, or an

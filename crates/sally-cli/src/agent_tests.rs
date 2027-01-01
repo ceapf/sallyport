@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use super::*;
 use crate::approve::{GUTTER, Size, layout};
 use crate::consent::{QUESTION, digest};
-use crate::marked::SizeOf;
+use crate::marked::{Sink, SizeOf};
 use crate::recording::tests::{Scratch, printed_by_setup};
 use crate::testkit::{Fake, STAND_IN_KEY, noting};
 
@@ -178,6 +178,14 @@ struct Paper<'a> {
     own: Vec<u8>,
     screen: &'a RefCell<Vec<u8>>,
     room: usize,
+    columns: Option<u16>,
+}
+
+impl Sink for Paper<'_> {
+    fn terminal(&self) -> Option<Size> {
+        let wide = |columns| Size { columns, rows: 24 };
+        self.columns.map(wide)
+    }
 }
 
 impl io::Write for Paper<'_> {
@@ -203,12 +211,14 @@ fn ran(tag: &str, replies: Vec<Reply>, on: &On<'_>) -> Ran {
     }
     let mut fake: Fake = noting(tag, replies);
     let screen = RefCell::new(Vec::new());
-    let paper = |room| Paper {
+    let paper = |room, columns| Paper {
         own: Vec::new(),
         screen: &screen,
         room,
+        columns,
     };
-    let [mut out, mut err] = on.room.map(paper);
+    let ([a, b], [c, d]) = (on.room, on.columns);
+    let (mut out, mut err) = (paper(a, c), paper(b, d));
     let mut tty = Vec::new();
     let (typed, asking) = on.typed.unwrap_or_default();
     let mut input = Cursor::new(typed.as_bytes().to_vec());
@@ -1206,7 +1216,8 @@ fn a_lower_context_is_told_of() {
     assert_eq!(r.code, EXIT_OK);
 }
 
-/// A long path that holds what `sally` says: on a terminal every row of it has the mark.
+/// A long path that holds what `sally` says: on a terminal every row of it is marked, and the
+/// rows after its first are told from the first row of another path.
 #[test]
 fn a_long_path_is_marked_on_every_row() {
     let path = format!(
@@ -1222,10 +1233,12 @@ fn a_long_path_is_marked_on_every_row() {
     assert_eq!(r.code, EXIT_OK, "{}", r.err);
     let (_, list) = r.screen.split_once("sally: staged changes:\n").unwrap();
     assert!(list.lines().count() > 2, "{list}");
-    assert!(
-        list.lines().all(|l| l.starts_with(GUTTER) && l.len() < 80),
-        "{list}"
+    assert!(list.lines().all(|l| l.len() < 80), "{list}");
+    let mut rows = list.lines();
+    let first = rows.next().and_then(|r| r.strip_prefix(GUTTER)).unwrap();
+    let later: String = rows.map(|r| r.strip_prefix("  : ").unwrap()).collect();
+    assert_eq!(
+        first.to_owned() + &later,
+        format!("written mounts[0] {path}")
     );
-    let joined: String = list.lines().map(|l| &l[GUTTER.len()..]).collect();
-    assert_eq!(joined, format!("written mounts[0] {path}"));
 }

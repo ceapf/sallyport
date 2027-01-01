@@ -14,20 +14,12 @@ use crate::commands::{Out, Printer, call, failed};
 use crate::secrets::ARGV_WARNING;
 use crate::{EXIT_FAILED, EXIT_REFUSED};
 
-/// One model as a line: digest, size, format, the name it was imported as, when.
+/// One model as a line: digest, size, format, the name it was imported as, when. On a terminal the
+/// name, which whoever made the file may have chosen, stands on marked rows below the rest.
 fn model_line(p: &mut Printer<'_, '_>, m: &Model) {
     let size = format!("{} bytes", m.size);
-    p.line(&[
-        &m.digest,
-        "  ",
-        &size,
-        "  ",
-        &m.format,
-        "  ",
-        &m.source_name,
-        "  ",
-        &m.imported_at,
-    ]);
+    let before = [m.digest.as_str(), "  ", &size, "  ", &m.format, "  "];
+    p.quoted(&before, &[&m.source_name], &["  ", &m.imported_at]);
 }
 
 /// `sally models import <file> [--sha256 <hex>]`: `sallyd` reads the file at its absolute
@@ -137,9 +129,9 @@ pub fn inspect(c: &mut Client, digest: &str, o: &mut Out<'_>) -> u8 {
             let mut p = Printer::new(o);
             model_line(&mut p, &i.model);
             for t in &i.templates {
-                p.line(&["template ", &t.key, "  sha256 ", &t.sha256]);
+                p.quoted(&["template "], &[&t.key], &["  sha256 ", &t.sha256]);
                 match &t.text {
-                    Some(text) => p.text(text),
+                    Some(text) => p.quoted_text(text),
                     None => p.line(&["(text not shown: too long for one reply)"]),
                 }
             }

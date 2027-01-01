@@ -24,6 +24,13 @@ pub(super) const HOSTILE_RAW_LEN: u64 = 44;
 /// A command that waits until it is killed; its argument marks it in `ps`.
 const SLEEP: [&str; 2] = ["sleep", "4123456"];
 
+/// Text kept in memory is no terminal.
+impl sally_cli::marked::Sink for common::Lines {
+    fn terminal(&self) -> Option<sally_cli::approve::Size> {
+        None
+    }
+}
+
 impl Wire {
     /// Sends a request and returns its id; the reply is read with [`Wire::until_reply`].
     pub(super) async fn send(&mut self, method: &str, params: Value) -> i64 {

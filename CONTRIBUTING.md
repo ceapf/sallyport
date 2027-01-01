@@ -118,7 +118,7 @@ mutant that only they would catch is reported as missed. A new file that fits th
   `tools/{args,path,tag,fs,shell,procs,mod,dac,ops,fetch,fetch_url,fetch_client,pipe}.rs`; sally-shim
   `args.rs`, `end.rs`, `entry.rs`, `output.rs`, `relay.rs`; sally-cli `clean.rs`, `client.rs`, `commands.rs`, `approve.rs`,
   `secrets.rs`, `local.rs`, `doctor.rs`, `usage.rs`, `drive.rs`, `run.rs`, `consent.rs`, `models.rs`,
-  `chat.rs`, `marked.rs`, `streams.rs`, `pick.rs`, `agent.rs`, `given.rs`, `drill.rs`,
+  `chat.rs`, `marked.rs`, `stdio.rs`, `streams.rs`, `pick.rs`, `agent.rs`, `given.rs`, `drill.rs`,
   `drill/{acts,folder,judge}.rs`, `recording.rs`, `recording/{keys,program,session,read}.rs` (clap definitions,
   `main.rs` and `main/recorded.rs` are out); sally-keys `keys.rs`, `lib.rs`, `wire.rs`.
 

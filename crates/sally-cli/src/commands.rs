@@ -1,7 +1,7 @@
 //! The commands besides `approve`: one call each, its result printed after the clean-check.
 //! Each returns the process's exit code ([`EXIT_OK`](crate::EXIT_OK) and the others).
 
-use std::io::{Read as _, Write};
+use std::io::Read as _;
 use std::path::Path;
 
 use sally_core::manifest::MAX_MANIFEST_BYTES;
@@ -15,14 +15,15 @@ use serde_json::{Value, json};
 use crate::approve::Size;
 use crate::clean;
 use crate::client::{Client, Error};
+use crate::marked::{self, Sink};
 use crate::{EXIT_FAILED, EXIT_OK, EXIT_REFUSED};
 
 /// Where a command prints: results to `out`, everything else to `err`.
 pub struct Out<'a> {
     /// Standard output.
-    pub out: &'a mut dyn Write,
+    pub out: &'a mut dyn Sink,
     /// Standard error.
-    pub err: &'a mut dyn Write,
+    pub err: &'a mut dyn Sink,
 }
 
 /// Collects what a command printed and whether all of it passed the clean-check.
@@ -36,15 +37,49 @@ impl<'a, 'b> Printer<'a, 'b> {
         Self { o, dirty: false }
     }
 
-    /// One line built from `parts`, each checked.
-    pub(crate) fn line(&mut self, parts: &[&str]) {
+    /// `parts` put together, each checked by itself.
+    fn checked(&mut self, parts: &[&str]) -> String {
         let mut s = String::new();
         for p in parts {
             let c = clean::line(p);
             self.dirty |= !c.clean;
             s.push_str(&c.text);
         }
+        s
+    }
+
+    /// One line built from `parts`, each checked.
+    pub(crate) fn line(&mut self, parts: &[&str]) {
+        let s = self.checked(parts);
         let _ = writeln!(self.o.out, "{s}");
+    }
+
+    /// One line with a third party's `words` in it, each part of the three checked. On a terminal
+    /// the line has what is `before` and `after` them, and they stand on marked rows below it.
+    pub(crate) fn quoted(&mut self, before: &[&str], words: &[&str], after: &[&str]) {
+        if self.o.out.terminal().is_none() {
+            self.line(&[before, words, after].concat());
+            return;
+        }
+        let own = self.checked(before).trim_end().to_owned() + &self.checked(after);
+        if !own.is_empty() {
+            let _ = writeln!(self.o.out, "{own}");
+        }
+        let words = self.checked(words);
+        let _ = marked::item(self.o.out, &words);
+    }
+
+    /// A third party's multi-line text, checked: on marked rows on a terminal.
+    pub(crate) fn quoted_text(&mut self, t: &str) {
+        if self.o.out.terminal().is_none() {
+            self.text(t);
+            return;
+        }
+        let c = clean::text(t);
+        self.dirty |= !c.clean;
+        for line in c.text.lines() {
+            let _ = marked::item(self.o.out, line);
+        }
     }
 
     /// Multi-line text, checked.
@@ -70,8 +105,9 @@ impl<'a, 'b> Printer<'a, 'b> {
 }
 
 /// Prints a failed call to `err`: the reason, its detail and a rejected manifest's errors, each
-/// checked. The exit code for it.
-pub fn failed(e: &Error, err: &mut dyn Write) -> u8 {
+/// checked. The exit code for it. The detail and the errors can quote a third party: on a terminal
+/// each is drawn on marked rows of its own.
+pub fn failed(e: &Error, err: &mut dyn Sink) -> u8 {
     match e {
         Error::Refused(data) => {
             print_refusal(data, err);
@@ -85,8 +121,18 @@ pub fn failed(e: &Error, err: &mut dyn Write) -> u8 {
     }
 }
 
-fn print_refusal(d: &ErrorData, err: &mut dyn Write) {
+fn print_refusal(d: &ErrorData, err: &mut dyn Sink) {
     let reason = clean::line(&d.reason).text;
+    if err.terminal().is_some() {
+        let said = d.detail.iter().chain(&d.errors).filter(|q| !q.is_empty());
+        let mut quoted = said.peekable();
+        let colon = if quoted.peek().is_some() { ":" } else { "" };
+        let _ = writeln!(err, "sally: refused: {reason}{colon}");
+        for q in quoted {
+            let _ = marked::item(err, &clean::line(q).text);
+        }
+        return;
+    }
     match &d.detail {
         Some(detail) => {
             let detail = clean::line(detail).text;
@@ -231,10 +277,9 @@ pub fn session_changes(c: &mut Client, id: &str, o: &mut Out<'_>) -> u8 {
         Ok(all) => all,
         Err(e) => return failed(&e, o.err),
     };
-    // TODO(#582): on a terminal a long path wraps into rows that nothing marks as the sandbox's.
     let mut p = Printer::new(o);
     for ch in &all.changes {
-        p.line(&[&change_line(ch)]);
+        p.quoted(&[], &[&change_line(ch)], &[]);
     }
     let code = p.code();
     if all.complete {

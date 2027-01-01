@@ -39,6 +39,7 @@ use serde_json::{Value, json};
 
 use crate::client::{Client, Decoded, Error, Writer};
 use crate::commands::{Out, call, failed};
+use crate::marked::Sink;
 use crate::streams::{NOT_CLEAN, OwnLines, Sizes, Streams};
 use crate::{EXIT_FAILED, EXIT_REFUSED};
 
@@ -166,7 +167,7 @@ pub fn sandbox_run(
 
 /// How the relay ended, as the exit code of the command (`Ok`) or of a failed run (`Err`, its
 /// line printed on `err`).
-fn outcome(end: Relayed, err: &mut dyn Write) -> Result<u8, u8> {
+fn outcome(end: Relayed, err: &mut dyn Sink) -> Result<u8, u8> {
     match end {
         Relayed::Reply(result) => ended(result, err),
         Relayed::Failed(e) => Err(failed(&e, err)),
@@ -259,7 +260,7 @@ fn is_input(id: &Value) -> bool {
 }
 
 /// The attach's reply as an exit code.
-fn ended(result: Result<Value, Error>, err: &mut dyn Write) -> Result<u8, u8> {
+fn ended(result: Result<Value, Error>, err: &mut dyn Sink) -> Result<u8, u8> {
     let v = result.map_err(|e| failed(&e, err))?;
     let a: Attached = serde_json::from_value(v).map_err(|_| failed(&Error::Unexpected, err))?;
     if let Attached::Killed { killed } = &a {
@@ -277,7 +278,7 @@ fn ended(result: Result<Value, Error>, err: &mut dyn Write) -> Result<u8, u8> {
 
 /// Stops session `id`; whether it stopped. Replies to the stdin thread's late inputs are passed
 /// over; a refusal is printed.
-fn stop(c: &mut Client, id: &str, err: &mut dyn Write) -> bool {
+fn stop(c: &mut Client, id: &str, err: &mut dyn Sink) -> bool {
     let sent = match c.send(method::SESSIONS_STOP, json!({"id": id})) {
         Ok(s) => s,
         Err(e) => {
