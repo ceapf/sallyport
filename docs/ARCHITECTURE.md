@@ -2239,10 +2239,10 @@ start is answered.
   test): the stops run side by side, but podman's own locks can still make one wait for another.
   The stop's wait for its audit entries is one of the timed ones (1 s in all, below).
   Untimed waits are outside it: the launch's own audit appends and `session.start`, the making of a
-  recording's file with its three syncs, the wait for operations in flight past the drain that do more than wait for an entry of theirs, and a
-  file-system call blocked in a stage walk or `statvfs`. A session whose launch tail or stop meets one of them,
-  or podman hanging past the budget, may instead end `relay-lost`, by the backstop (fail
-  closed).
+  recording's file with its three syncs, the wait for operations in flight past the drain that do
+  more than wait for an entry of theirs, and a file-system call blocked in a stage walk or
+  `statvfs`. A session whose launch tail or stop meets one of them, or podman hanging past the
+  budget, may instead end `relay-lost`, by the backstop (fail closed).
 - `disconnect`: the control connection that created a session with `lifetime: "connection"`
   ended, or the one that created any session ended before its create was answered (§4.1).
 - `model-lost`: the engine of the session's model was lost, by its backend's word (§4.4) or since
@@ -2271,8 +2271,9 @@ further effect):
    past it, a decision still waiting for its entry finds the handle closed for its withdraw,
    which is then an oplog line, and issues no ticket all the same. Past it the asker of a prompt
    withdrawn here is denied while its `approval.withdraw` is still on its way to the log: only
-   that denial goes ahead of its entry, never an effect. A cancel or a closed connection in that window is recorded the same way. A ticket issued before this step still
-   meets step 1's closed operations (`session-stopping`, RT-AG-15).
+   that denial goes ahead of its entry, never an effect. A cancel or a closed connection in that
+   window is recorded the same way. A ticket issued before this step still meets step 1's closed
+   operations (`session-stopping`, RT-AG-15).
 4. The stop signal: a running `shell` is killed (`killed: session-stop`, the kill finished before
    its `tool.result`), an attached command likewise (its `sandbox.exec_result` `killed:
    session-stop`, and its attach answered so), and a write or delete that has not begun aborts
@@ -2282,8 +2283,8 @@ further effect):
    A session task that panics meanwhile is audited `session.crash`, so `session.crash`
    may precede a `session.stop` of any reason; the reason stays the first one. Then, for a
    session with a harness, that harness's end, `harness.exit` (§3.5), and, for one with an
-   inference instance, its engine's end, `infer.unload` (§3.5), with the cause of
-   a loss told by then, whatever ended the session. A refused one is an oplog line, and step 7 writes it.
+   inference instance, its engine's end, `infer.unload` (§3.5), with the cause of a loss told by
+   then, whatever ended the session. A refused one is an oplog line, and step 7 writes it.
    A recorded session's recording is closed next (§4.4), on what is left of the stop's second
    (below): no frame begins any more, one that is being written is waited for, and the file is
    looked at once more. If that is late or fails, `session.stop` has no `recorded`.
@@ -2291,9 +2292,10 @@ further effect):
    audit handle (one per session, shared by its tools, approvals desk and agent server) stops
    admitting writes; writes already in flight get what is left of the same 5 s deadline, and no
    more than is left of the stop's second (below); then `session.stop` is written, and every later
-   write of that handle fails. A write still in flight by then either lands before `session.stop` or fails, and a failed write has
-   no effect and no reply. A refused write is an oplog line naming only the session and the
-   event. `session.stop` has no other writer (the best-effort `start-failed` one included).
+   write of that handle fails. A write still in flight by then either lands before `session.stop`
+   or fails, and a failed write has no effect and no reply. A refused write is an oplog line naming
+   only the session and the event. `session.stop` has no other writer (the best-effort
+   `start-failed` one included).
 7. The containers. The stops begin in order, the harness's, the instance's, the workspace's, and
    none waits for another to end. First one try at the harness's entries (`harness.exit` if it is
    still unwritten, then its `sandbox.stop`), then one at the instance's (`infer.unload` likewise,
