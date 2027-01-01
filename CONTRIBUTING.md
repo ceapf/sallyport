@@ -131,14 +131,15 @@ mutants of its own change, `make mutants-diff` (`make mutants-diff-plan` prints 
 the same lists, limits, lock and gate, one run after the other. A run takes up to six files of one
 list, all whole or all by their change, and at most 15 mutants, which is meant to release the lock
 in time; a file with more has a run to itself. Each file is judged by its own results, and all are
-red in a run that the gate refused as a whole, as for a slow test of the unmutated run. A listed file runs whole if only its tests changed, if code of it changed but no line
-that has a mutant, if it is new in its list, or if no mutant of its change could be built, each by
-an error of its own (one whose build crashed or left no log makes its file red). Its tests are the module inside it, the test modules it declares, `<name>_tests.rs` beside
-it, and, if it has none of these, those of a listed module above it. If its code and its tests both
-changed, only the change's mutants run, and the plan names the tests. What else changed, wherever
-it lies, is named there and does not run: whoever changed such a file runs whole each listed file
-that reads it, or whose tests do. Full runs belong to the nightly, which stays the rule for zero
-survivors.
+red in a run that the gate refused as a whole, as for a slow test of the unmutated run. A listed
+file runs whole if only its tests changed, if code of it changed but no line that has a mutant, if
+it is new in its list, or if no mutant of its change could be built, each by an error of its own
+(one whose build crashed or left no log makes its file red). Its tests are the module inside it,
+the test modules it declares, `<name>_tests.rs` beside it, and, if it has none of these, those of a
+listed module above it. If its code and its tests both changed, only the change's mutants run, and
+the plan names the tests. What else changed, wherever it lies, is named there and does not run:
+whoever changed such a file runs whole each listed file that reads it, or whose tests do. Full runs
+belong to the nightly, which stays the rule for zero survivors.
 
 Container tests are run-scoped (`scripts/test-run.sh`), so two worktrees may run
 `make test`/`make redteam` side by side.
