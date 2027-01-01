@@ -250,8 +250,10 @@ async fn too_many_readings_stay_the_end_when_the_idle_limit_comes_before_their_e
     let sent = Instant::now();
     tls.write_all(b"0\r\n\r\n").await.unwrap();
     let out = drain(&mut tls).await;
-    // Control: it was the idle limit that ended the tunnel.
-    assert!(sent.elapsed() >= Duration::from_secs(2), "{out}");
+    // Control: it was the idle limit that ended the tunnel. It runs from the last byte that moved,
+    // whose time is kept in whole milliseconds, rounded down.
+    let took = sent.elapsed();
+    assert!(took >= Duration::from_millis(1999), "{took:?}: {out}");
     assert!(!out.contains("%34"), "{out}");
     drop(held);
     join(task).await;

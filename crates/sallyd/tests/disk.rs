@@ -173,8 +173,8 @@ async fn sh_then(r: &Running, script: &str, then: impl FnOnce()) -> (i32, String
     while !run.is_finished() {
         assert!(Instant::now() < end, "{begun} never came");
         let (c, begun) = (r.container().to_owned(), begun.clone());
-        let seen = tokio::task::spawn_blocking(move || exec_in(&c, &["test", "-e", &begun]).0);
-        if seen.await.unwrap() == 0 {
+        let seen = tokio::task::spawn_blocking(move || is_there(&c, &begun));
+        if seen.await.unwrap() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -829,7 +829,15 @@ fn rt_ag_09_no_unpause_thaws_what_the_floor_froze() {
         drop(between);
         let hog = Fill::at(x.f.root.join("hog"));
         hog.down_to(floor + PACED_ROOM);
-        until("a held measurement", || gates.noted("pause held") > 0).await;
+        until("a held measurement", || {
+            // Then something else filled this disk past the floor, and the freeze is the floor's.
+            assert!(
+                !scope.asked(),
+                "the floor acted before a held measurement was seen"
+            );
+            gates.noted("pause held") > 0
+        })
+        .await;
         assert!(scope.frozen() && !scope.asked(), "control: podman's pause");
         let unpaused = gates.noted("unpause done");
 
@@ -1923,10 +1931,9 @@ fn rt_ag_09_a_busy_walk_does_not_delay_another_sessions_floor() {
             mounts(&[mount("~/code/other", "/workspace/o", "staged")])
         ));
         let busy = x.launch(&tree, "busy").await.unwrap();
-        let script = "cd /workspace/o; for d in $(seq 1 100); do mkdir t$d; \
-             (cd t$d; seq 1 2000 | xargs touch); done";
-        let (code, out) = sh(&busy, script).await;
-        assert_eq!(code, 0, "{out}");
+        let script = "cd /workspace/o && for d in $(seq 1 100); do mkdir t$d && \
+             (cd t$d && seq 1 2000 | xargs touch) || exit 1; done";
+        succeeded(sh(&busy, &marked(script)).await);
         let rw =
             x.f.load(&mounts(&[mount("~/code/myproject", "/workspace/p", "rw")]));
         let writer = x.launch(&rw, "writer").await.unwrap();

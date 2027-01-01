@@ -174,8 +174,18 @@ fn rt_net_12_socket_families_outside_the_role_list_fail() {
             ("socket 43 1 0", SECCOMP),  // AF_SMC
         ];
         // Of AF_INET and AF_INET6 alike, as (type, protocol).
-        // TCP, UDP, and each with both flags.
-        let made = ["1 0", "1 6", "2 0", "2 17", "0x80801 0", "0x80802 0"];
+        // TCP, UDP, and the forms with flags that ordinary programs use.
+        let made = [
+            "1 0",
+            "1 6",
+            "2 0",
+            "2 17",
+            "0x80001 0",
+            "0x80001 6",
+            "0x80801 0",
+            "0x80801 6",
+            "0x80802 0",
+        ];
         let refused_protocols = [
             "1 256",         // SMC
             "1 262",         // MPTCP
@@ -825,6 +835,7 @@ fn rt_mdl_07_the_weights_are_read_only_in_the_inference_role() {
         assert_eq!(mode("/tmp/f"), "444", "control: after the chmod");
         let (code, out) = exec_in(&b.container, &["chmod", "644", "/tmp/f"]);
         assert_eq!(code, 0, "control: chmod back: {out}");
+        assert_eq!(mode("/tmp/f"), "644", "control: after the chmod back");
         assert_eq!(mode("/models/model.gguf"), "444");
         let tmp = mount_of(&b.container, "/tmp").expect("control: /tmp");
         assert!(tmp.1.iter().any(|o| o == "rw"), "control: {tmp:?}");

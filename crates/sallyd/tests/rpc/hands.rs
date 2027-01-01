@@ -609,6 +609,11 @@ fn ag_12(images: Images) {
         assert_eq!(out.trim(), "ok", "control: the harness connects");
         let (code, out) = sh(&hc, &models).await;
         assert_eq!(code, 0, "control: the harness lists models: {out}");
+        let listed: Value = serde_json::from_str(&out).unwrap_or_default();
+        assert!(
+            listed["data"][0]["id"].is_string(),
+            "control: the list names a model: {out:?}"
+        );
         let (_, out) = sh(&ws, &loopback_listener_reached(4002)).await;
         assert!(out.contains("probe => ok"), "control: own loopback: {out}");
         // The listener serves one connection; a client refused before it listens tries again.

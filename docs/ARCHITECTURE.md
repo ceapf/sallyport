@@ -1468,9 +1468,9 @@ request is `-32000` with `data`
     or standard error is a terminal that tells a width under 40 columns, nothing is started: exit
     1, before the manifest is read. One that does not tell its width counts as 40. A row can lack
     the mark where anything but `sally` moves the cursor (a key typed there included, #581, the
-    ordinary case with `--stdin`), on a terminal made narrower, and on one that does not tell its
-    width and has under 40 columns (THREAT_MODEL §6). A stream that is no terminal is written as it
-    came, with no mark.
+    ordinary case with `--stdin`), on a terminal made narrower, on one that tells a greater width
+    than it has, and on one that does not tell its width and has under 40 columns (THREAT_MODEL
+    §6). A stream that is no terminal is written as it came, with no mark.
   - `sally run --manifest <file> [--model <name|sha256>] "<task>"` is the CLI's use of a session
     with a harness: the manifest checked, the model looked up, the consent of a launch over both
     (MANIFEST_SPEC §1.2), a bound create with the two digests shown and the task, then
@@ -2004,12 +2004,17 @@ sequenceDiagram
     D->>LIB: promote the verified file (the tail only)
     alt any check fails
         LIB->>LIB: delete the partial (a short one is kept to resume)
-        D->>D: audit model.refuse(reason)
+        D->>D: audit model.refuse(reason, and a digest on a mismatch or for a bad blob in place)
         D-->>U: error with reason
     else ok
         LIB->>D: the gate: audit model.import (not written: nothing changes, no reply)
         LIB->>LIB: chmod 0444, link → blobs/sha256/<hex> (the linked inode must be the verified one), insert row, unlink the partial
-        D-->>U: the stored model's row
+        alt that fails, with model.import written
+            D->>D: audit model.refuse(reason, digest)
+            D-->>U: error with reason
+        else stored
+            D-->>U: the stored model's row
+        end
     end
 ```
 
@@ -2169,7 +2174,7 @@ start is answered.
 **Stop reasons:**
 - `request`: a client asked.
 - `timeout`: `runtime.timeout`, counted from the workspace's `podman init`; `session.timeout` is
-  audited first.
+  audited first, or the kill goes on after 1 s without an answer from the log.
 - `crash`: a session task panicked, including a panic anywhere in a tool call, its prepare and
   gate half included, a panic in a tool call's blocking section, in the accept loop of any of the
   session's sockets, in the relay of an engine's streamed reply and in the unpause that a cut
@@ -2311,13 +2316,13 @@ second try: `sandbox.*` (`sandbox.stop` always among them), the watchdog's
 egress closes (#95, `session-stopped` for a tunnel still open). `session.closed` follows them, and
 nothing of the session follows it (RT-AUD-03), except a next start's `session.unaudited_stop`
 (below) and entries of the session's proxy still outstanding at teardown (TODO(#156)): an append
-that still waited or ran when the egress stop's second bound ran out (an oplog line says how many). `EgressHandle::shutdown` gives the connections 5 s to end by
-themselves, aborts what is left, then waits up to 5 s more until that has ended and what was asked
-for is written, a dropped body's `egress.response` included (#72); a log slowed by many tunnels at
-once can take longer. Beside that second wait, the thread that has the clients of `net.sock` gets
-1 s to end (§7, "The thread of `net.sock`"), and beside both the floor's reader does (§3.5). An
-egress handle that is only dropped waits for
-nothing. Such an entry holds the sandbox's own request text (host, target), redacted with the
+that still waited or ran when the egress stop's second bound ran out (an oplog line says how many).
+`EgressHandle::shutdown` gives the connections 5 s to end by themselves, aborts what is left, then
+waits up to 5 s more until that has ended and what was asked for is written, a dropped body's
+`egress.response` included (#72); a log slowed by many tunnels at once can take longer. Beside that
+second wait, the thread that has the clients of `net.sock` gets 1 s to end (§7, "The thread of
+`net.sock`"), and beside both the floor's reader does (§3.5). An egress handle that is only dropped
+waits for nothing. Such an entry holds the sandbox's own request text (host, target), redacted with the
 session's own forms whenever it lands (the session's egress sink attaches them to each entry and
 the writer masks with them; RT-SEC-07), plus counts and secret names. A panic reported after the
 seal is an oplog line only.
@@ -3449,7 +3454,8 @@ cache decides a gate, because a poisoned cache entry would print whatever versio
 Tools are built with `cargo install --locked --version <pinned>`, but for cargo-nextest in the
 `rust` and `redteam-part` jobs and cargo-fuzz in `fuzz-part`: there `scripts/install-release.sh`
 takes the project's own release binary, once its archive has the SHA-256 that `ci.yml` commits, and
-fails on any other sum):
+fails on any other sum. The `images` job of `images.yml` takes cargo-nextest the same way, with the
+same version and sum):
 
 | Job | Gate |
 |---|---|

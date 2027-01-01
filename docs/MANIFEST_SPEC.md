@@ -172,8 +172,8 @@ the secret at secrets[i] unlocks": neither value is echoed outside its own error
 ### 1.2 Launching from a manifest file (the CLI's gate, RT-MAN-03)
 
 `sally session start`, `sally sandbox run` and `sally run` read the manifest file once and send
-that text; at launch, the CLI's own validation is a refusing gate (for `sally manifest validate` and `summary`
-it only reports). In order:
+that text; at launch, the CLI's own validation is a refusing gate (for `sally manifest validate` and
+`summary` it only reports). In order:
 
 - **Place.** A manifest kept inside a folder the same manifest mounts `rw` or `brokered` is
   refused (exit 1, nothing sent): the session could rewrite the next session's grants. Two
@@ -205,8 +205,8 @@ it only reports). In order:
   one when `fs_write` or `fs_delete` is granted; `C` each validated `network.allow` rule; `D` each
   `secrets` entry; `E` each `tools.mcp` entry, whatever its `approve` says, since its command
   starts at launch (from M4 on) with no question but the launch's own; `F` each granted tool the
-  broker runs some call of with no question (`shell` under `allow`; `fetch`; `fs_read` and `fs_list` with a
-  mount; `fs_write` and `fs_delete` with an `rw` or `staged` mount, or a `brokered` one whose
+  broker runs some call of with no question (`shell` under `allow`; `fetch`; `fs_read` and `fs_list`
+  with a mount; `fs_write` and `fs_delete` with an `rw` or `staged` mount, or a `brokered` one whose
   list for that operation lacks `**`) and each MCP server with `approve: never`. When a rule
   allows every public hostname (`host: "*"`) the recap says `allowed hosts: any public hostname`
   in place of `allowed host rules C`; otherwise, when a rule's wildcard needs the same
@@ -270,9 +270,9 @@ it only reports). In order:
 Without `--model`, `sally manifest summary` ends with the line `sha256 <hex>`, the hash that the
 `--accept-manifest` of `sally session start` and `sally sandbox run` names. A launch line that
 computes the hash it passes accepts the manifest unread, as a hash that ships with one does; so
-the flags' help says never to do that. Its stderr carries the warnings and acknowledged risks a launch shows,
-and any mount host not written as its folder. A manifest whose launch block holds a line that
-cannot be shown (as above) prints no hash and exits 1.
+the flags' help says never to do that. Its stderr carries the warnings and acknowledged risks a
+launch shows, and any mount host not written as its folder. A manifest whose launch block holds a
+line that cannot be shown (as above) prints no hash and exits 1.
 
 Not covered (#255): what is shown, and what a typed `yes` or a hash accepts, comes from the CLI's
 own validation under its own host facts. `sallyd` validates the text it is sent again under its
@@ -457,8 +457,8 @@ that refuse to start without a token proceed; the proxy overwrites the header. T
 `FILE`, `PATH`, `DIR`, `CONFIG`, `CREDENTIALS` or `HOME` (a repo could ship a file named after the
 placeholder and have it loaded as credentials); it may not start with `NPM_CONFIG_`, `GIT_` or
 `SSH_`, and may not be a reserved variable (below). Two different secrets may not expose the same
-name. `basic_user` and `format` are refused (without echo) if they contain a known credential
-prefix.
+name. `basic_user` and `format` are refused (without echo) if a word in them starts with a known
+credential prefix (the word rule of McpServer, below).
 
 ### McpServer
 ```yaml
@@ -480,7 +480,8 @@ working directory and is allowed; so are `AUTHOR_NAME` and `KEYBOARD_LAYOUT`. A 
 MCP `command` element, with any word (split at every character but ASCII letters, digits, `_` and
 `-`) starting `ghp_`/`github_pat_`/`glpat-`/`sk-`/`xox`/`AKIA`/`ASIA`/`hf_` … is refused and
 never echoed. The prefixes are short, so an ordinary word that starts with one is refused too;
-the error names the element.
+the error names the element. A token joined to the text before it by a letter, a digit, `_` or `-`
+(`-p<token>`) is not seen: the rule catches a credential pasted by mistake and is no boundary.
 
 **Reserved variables** (MCP `env` and `expose_env`, case-insensitive) change how the workspace
 loads code, finds sockets or verifies TLS, and Sallyport sets the relevant ones itself: prefixes
@@ -675,7 +676,7 @@ yet (TODO(#231)).
 | `runtime.cpus/memory/pids` | `sallyd::sandbox` → `podman create --cpus --memory --pids-limit`; the watchdog's cgroup observer re-reads `pids.events` `max` and `memory.events` `oom_kill` every 1 s (#27) | launch + runtime | out of range → reject at validate; the kernel refuses the fork or OOM-kills inside the container, the session runs on, audit `session.resource_limit` reason `pids-max` / `oom-kill` with the counter's value; launch refused `cgroup-events` if the files cannot be opened |
 | `runtime.timeout` | `sallyd::session` timer, counted from the workspace's `podman init` → `podman kill`; backstop: `--timeout <runtime.timeout + 689 s>` on the `create` of each of the session's containers, enforced by conmon from `podman init` without `sallyd` (#92, RT-AG-16) | runtime | session stopped, audit `session.timeout`; a container whose `sallyd` was killed outright is killed by conmon at the backstop and removed (`--rm`), with no entry |
 | `runtime.tmp_size/tmp_exec` | `podman create --tmpfs /tmp:…` | launch | a full `/tmp` returns ENOSPC; contained, not audited (a tmpfs has no kernel event) |
-| `runtime.stage_size` (soft) | `sallyd::sandbox` disk watchdog: when the state filesystem's usage grows past the session's headroom, `podman pause`, walk the staged and `.git` overlay upper dirs (10 s deadline), `unpause` → `podman kill` + `rm` until gone; launch needs the floor plus `stage_size` free | launch + runtime | session killed, audit `session.resource_limit` (before the kill; `session.kill_failed` if the first kill fails); staged data kept |
+| `runtime.stage_size` (soft) | `sallyd::sandbox` disk watchdog: when the state filesystem's usage grows past the session's headroom, `podman pause`, walk the staged and `.git` overlay upper dirs (10 s deadline), `unpause` → `podman kill` + `rm` until gone; launch needs the floor plus `stage_size` free | launch + runtime | session killed, audit `session.resource_limit` (before the kill, which waits 1 s at most for it; `session.kill_failed` if the first kill fails); staged data kept |
 | (no field) free-space floor, `max(4 GiB, 5 %)` | `sallyd::sandbox` floor, two threads for each session that no stall of the daemon's loop delays: `fstatfs` every 250 ms of every filesystem the sandbox can write to, itself or through the broker (state, `rw` and `brokered` mount roots), and the audit log's directory (every session); the broker's file tools check the floor before each write (`tools::fs::write`) | launch + runtime + each broker write | below the floor: container frozen, or killed if the freeze is not confirmed, within 0.5 s (within about 5 s when a filesystem is slow or does not answer), then audit `session.resource_limit` reason `disk-floor` with what was done (`held`), and session killed; launch refused `disk-floor`; a broker write refused `disk-floor` |
 | `model.ref` | validator (its form, §1); then `sallyd::rpc` (`control_engine.rs`), for a create that names a model of the library: `any` takes that model, `library://<its SHA-256>` that one only; a name is not resolved yet (TODO(#210)). Before them `sally run` (`pick.rs`, §1.2), against its `--model` | `sessions.create`, before the file is hashed | create refused `model-ref` + audit `session.refuse`; by `sally run`: exit 1, nothing sent |
 | `model.context` | validator (its range); then the same, from the hand-off's own parse (`sally_core::model::fit`): the engine's context is this, lowered to the model's training context; the engine's memory for it may be 75% of the host's, and with `gpu_layers: all` no more than `[gpu] memory` in `config.toml` either | `sessions.create`, after the hand-off | lowered: the reply and `session.start` name the context used; an estimate over either bound, or a header that does not say what an engine needs: refused `model-unfit` + audit `model.refuse` |

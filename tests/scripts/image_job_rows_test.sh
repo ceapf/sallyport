@@ -245,6 +245,15 @@ done < <(grep -rlE '^ *#\[ignore = "(image job only|needs the built (engine|work
 for file in drill.rs drill/acts.rs drill/folder.rs drill/judge.rs drill/tries.py; do
   needed+=("$root/crates/sally-cli/src/$file")
 done
+# And the build's podman helper: the files of sallyd that the images' contract check watches.
+helper="$(cd "$root" && bash scripts/image-contract.sh files | grep '^crates/sallyd/')" || true
+if [ -z "$helper" ]; then
+  echo "FAIL: scripts/image-contract.sh watches no file of the build's podman helper" >&2
+  fail=1
+fi
+while read -r file; do
+  [ -z "$file" ] || needed+=("$root/$file")
+done <<<"$helper"
 # And the file of each test binary the job names whole, by its plain name only: another form would
 # name a file that is not looked for here.
 named="$(grep -oE 'binary(_id)?\([^)]*\)?' "$wf" | sort -u)" || true

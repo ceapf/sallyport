@@ -188,6 +188,9 @@ async fn each_check_is_one_entry_before_the_engine_is_ready_and_one_after() {
         // Control: the same way reaches a listener.
         let listener = UnixListener::bind(&name).unwrap();
         assert_eq!(r.dial().await, Ok(()), "control");
+        // Ended and not only dropped: a process that a test beside this one is starting holds a
+        // copy of every descriptor until its `exec`.
+        rustix::net::shutdown(&listener, rustix::net::Shutdown::Both).unwrap();
         drop(listener);
         assert_eq!(r.dial().await, Err(DialError::NotNow), "nobody listens");
         std::fs::remove_file(&name).unwrap();

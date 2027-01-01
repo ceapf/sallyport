@@ -1408,8 +1408,7 @@ impl Lx {
     /// failed `ps` panics at the check itself, so it never reads as "nothing was created".
     #[allow(dead_code)] // Only the launch-refusal tests probe for created containers.
     pub fn listed(&self) -> bool {
-        let out = podman(&["ps", "--all", "--format", "{{.Names}}"]);
-        listed_names(&out).iter().any(|n| self.owns(n))
+        listed_names().iter().any(|n| self.owns(n))
     }
 
     /// Whether a container name is one of this fixture's: a known prefix, then the scope and a
@@ -1877,23 +1876,32 @@ fn value_after<'a>(argv: &'a [String], at: usize, what: &str) -> &'a str {
 /// it never reads as "gone".
 #[allow(dead_code)] // Only the launch tests probe one name.
 pub fn listed_name(name: &str) -> bool {
-    let out = podman(&["ps", "--all", "--format", "{{.Names}}"]);
-    listed_names(&out).iter().any(|n| n == name)
+    listed_names().iter().any(|n| n == name)
 }
 
-/// The names a `podman ps --all --format {{.Names}}` run printed. Its status is checked at the
-/// moment of the probe: a failed `ps` panics, so it never reads as "nothing listed".
-fn listed_names(out: &std::process::Output) -> Vec<String> {
+/// The names of every container podman lists. The probe is checked at its own moment: a failed `ps`
+/// panics, and so does one whose output was lost, since no container at all is `[]` there. Neither
+/// ever reads as "nothing listed".
+fn listed_names() -> Vec<String> {
+    let out = podman(&["ps", "--all", "--format", "json"]);
     assert!(
         out.status.success(),
         "podman ps: {} ({})",
         out.status,
         String::from_utf8_lossy(&out.stderr).trim()
     );
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .map(str::to_owned)
-        .collect()
+    names_in(&out.stdout)
+}
+
+/// The names in what `podman ps --format json` printed; panics on anything but its list.
+pub fn names_in(listed: &[u8]) -> Vec<String> {
+    let all: Vec<serde_json::Value> = serde_json::from_slice(listed)
+        .unwrap_or_else(|e| panic!("podman ps gave no list ({e}): {listed:?}"));
+    let names = all.iter().flat_map(|c| {
+        let names = c["Names"].as_array();
+        names.unwrap_or_else(|| panic!("a container without its names: {c}"))
+    });
+    names.map(|n| n.as_str().unwrap().to_owned()).collect()
 }
 
 pub fn ids() -> UserIds {
@@ -1946,6 +1954,44 @@ pub async fn exec(r: &Running, script: &str) -> (i32, String) {
     tokio::task::spawn_blocking(move || exec_in(&c, &["sh", "-c", &s]))
         .await
         .unwrap()
+}
+
+/// What a command of a test prints last where its good answer would be empty, or would only lack
+/// something: `podman exec` once answered exit 0 with its output lost, and such a test would have
+/// passed on that.
+pub const ANSWERED: &str = "the-command-ran";
+
+/// `script`, which prints [`ANSWERED`] once its last command succeeded. A failure there keeps its
+/// exit code and prints none; a script of several commands chains them with `&&`.
+#[allow(dead_code)] // Not every test file has a command with an empty answer.
+pub fn marked(script: &str) -> String {
+    format!("{script} && echo {ANSWERED}")
+}
+
+/// The output of a [`marked`] command that succeeded, without the marker's line. Panics on a
+/// failure, and on a success without the marker.
+#[allow(dead_code)] // As `marked`.
+#[track_caller]
+pub fn succeeded((code, out): (i32, String)) -> String {
+    assert_eq!(code, 0, "{out}");
+    let (marks, said): (Vec<&str>, Vec<&str>) = out.lines().partition(|l| *l == ANSWERED);
+    assert_eq!(marks, [ANSWERED], "exit 0 without its marker: {out:?}");
+    said.join("\n")
+}
+
+/// Whether `path` is there in `container`. A success without the marker is a panic and no answer.
+#[allow(dead_code)] // As `marked`.
+#[track_caller]
+pub fn is_there(container: &str, path: &str) -> bool {
+    let answer = exec_in(
+        container,
+        &["sh", "-c", &marked(&format!("test -e '{path}'"))],
+    );
+    let there = answer.0 == 0;
+    if there {
+        succeeded(answer);
+    }
+    there
 }
 
 /// The cgroup folder of a container on the host.

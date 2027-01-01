@@ -376,8 +376,7 @@ fn rt_fs_10_no_socket_is_there_while_the_engine_is_waited_for() {
             });
             let id = with_its_instance(&x, &reg, n).await;
             let instance = format!("sp-infer-{id}");
-            let asked = ["test", "-e", "/tmp/asked"];
-            until(&x, "the engine", || exec_in(&instance, &asked).0 == 0).await;
+            until(&x, "the engine", || is_there(&instance, "/tmp/asked")).await;
             assert_eq!(sockets(&x, &id), Vec::<String>::new(), "{harness}");
             stop(&reg, &id).await;
             assert!(begun.await.unwrap().is_err());
@@ -481,8 +480,7 @@ fn rt_ag_08b_a_start_ended_while_its_engine_is_waited_for_launches_no_harness() 
             let (left, begun) = begin(&x, &reg, "never", "");
             let id = with_its_instance(&x, &reg, 1).await;
             let instance = format!("sp-infer-{id}");
-            let asked = ["test", "-e", "/tmp/asked"];
-            until(&x, "the engine", || exec_in(&instance, &asked).0 == 0).await;
+            until(&x, "the engine", || is_there(&instance, "/tmp/asked")).await;
             end.comes(Arc::clone(&reg), id, left).await;
             assert_ended(&x, &reg, begun, end.reason(), Came::Unlaunched).await;
         }
@@ -753,7 +751,7 @@ async fn asking(x: &Lx, reg: &Arc<Registry>) -> (SessionInfo, String) {
         "i=0; until {}; do i=$((i+1)); [ $i -lt 100 ] || exit 1; sleep 0.1; done",
         listening(8080)
     );
-    assert_eq!(within(&h, &ready).await.0, 0);
+    succeeded(within(&h, &marked(&ready)).await);
     (s, h)
 }
 

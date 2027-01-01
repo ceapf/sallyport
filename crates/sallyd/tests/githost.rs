@@ -126,8 +126,9 @@ async fn vectors_stay_in_the_sandbox(mode: &str) {
         .iter()
         .map(|&vec| plant(vec, &canary(&x, mode, vec)))
         .collect();
-    let (code, out) = exec(&r, &format!("cd /workspace/p && {}", script.join(" && "))).await;
-    assert_eq!(code, 0, "{mode}: the sandbox plants every vector: {out}");
+    eprintln!("{mode}: the sandbox plants every vector");
+    let plants = format!("cd /workspace/p && {}", script.join(" && "));
+    succeeded(exec(&r, &marked(&plants)).await);
     let check = |when: &str| {
         let ran = host_runs(&p);
         for vec in VECTORS {

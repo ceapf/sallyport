@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # scripts/install-release.sh <tool> <version> <sha256> <dir>: puts <tool> <version> into <dir>, from
 # the project's own release archive for x86-64 Linux, for the CI jobs that would build it from source
-# otherwise (.github/workflows/ci.yml). It knows two tools, cargo-nextest and cargo-fuzz; any other is
-# refused before anything is fetched.
+# otherwise (ci.yml and images.yml in .github/workflows). It knows two tools, cargo-nextest and
+# cargo-fuzz; any other is refused before anything is fetched.
 #
 # The archive is opened only once its SHA-256 is the given one, and only the one binary is taken out
 # of it. A wrong sum fails: there is no fallback. The download runs under a cleared environment (no

@@ -516,13 +516,29 @@ fn health_of(id: &str) -> String {
     inspect(id, "{{json .Config.Healthcheck}}")
 }
 
-/// The names of the volumes mounted in container `id`.
+/// The names of the volumes mounted in container `id`. The word before them is there with no volume
+/// too, so a lost answer never reads as "none".
 fn volumes_of(id: &str) -> Vec<String> {
-    let t = "{{range .Mounts}}{{if eq .Type \"volume\"}}{{.Name}} {{end}}{{end}}";
-    inspect(id, t)
-        .split_whitespace()
-        .map(str::to_owned)
-        .collect()
+    let t = "volumes: {{range .Mounts}}{{if eq .Type \"volume\"}}{{.Name}} {{end}}{{end}}";
+    let said = inspect(id, t);
+    let names = said.strip_prefix("volumes:");
+    let names = names.unwrap_or_else(|| panic!("podman inspect gave no list: {said:?}"));
+    names.split_whitespace().map(str::to_owned).collect()
+}
+
+/// The listing behind every "nothing is left" takes "none" from podman's empty list alone. Control:
+/// a list of one is read.
+#[test]
+fn no_container_at_all_is_read_from_an_empty_list() {
+    assert_eq!(names_in(b"[]\n"), Vec::<String>::new());
+    assert_eq!(names_in(br#"[{"Names": ["sp-ws-a"]}]"#), ["sp-ws-a"]);
+}
+
+/// A listing whose output was lost fails; it does not read as "none".
+#[test]
+#[should_panic(expected = "podman ps gave no list")]
+fn a_lost_listing_of_containers_is_not_none() {
+    names_in(b"");
 }
 
 /// Whether volume `name` exists: `podman volume exists` exits 0 when it does and 1 when it does
@@ -549,7 +565,8 @@ fn rt_sup_05_the_volume_probe_fails_on_a_podman_error() {
 }
 
 /// Whether a unit of the user's service manager has a name that starts with container `id`. A
-/// failed listing panics, so it never reads as "none".
+/// failed listing panics, and so does an empty one (a manager always has units of its own), so
+/// neither reads as "none".
 fn a_unit_is_named_after(id: &str) -> bool {
     let out = std::process::Command::new("systemctl")
         .args(["--user", "list-units", "--all", "--no-legend", "--plain"])
@@ -560,9 +577,9 @@ fn a_unit_is_named_after(id: &str) -> bool {
         "systemctl --user: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .any(|l| l.starts_with(id))
+    let units = String::from_utf8_lossy(&out.stdout);
+    assert!(!units.trim().is_empty(), "systemctl --user listed no unit");
+    units.lines().any(|l| l.starts_with(id))
 }
 
 /// How long it took [`MARKER`] to appear in container `id`, polled until `limit`; `None` if it
@@ -570,7 +587,7 @@ fn a_unit_is_named_after(id: &str) -> bool {
 async fn marker_within(id: &str, limit: Duration) -> Option<Duration> {
     let begun = Instant::now();
     while begun.elapsed() < limit {
-        if exec_in(id, &["test", "-e", MARKER]).0 == 0 {
+        if is_there(id, MARKER) {
             return Some(begun.elapsed());
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
@@ -1298,8 +1315,10 @@ const PROBE: &str = "for p in /hostile /hostile2 /run/secrets/hostile; do [ -e $
      ls -R /hostile /hostile2 /run/secrets 2>&1; env | grep HOSTILE; \
      grep CapEff /proc/self/status; ls /sys/class/net";
 
+/// Its last line, the one interface, shows that the probe ran to its end.
 fn assert_probe_clean(out: &str) {
     assert!(!out.contains("LEAK") && !out.contains("canary"), "{out}");
+    assert!(out.lines().any(|l| l == "lo"), "the probe's end: {out:?}");
 }
 
 /// The control of the hostile-configuration test: the product-built harness argv with its

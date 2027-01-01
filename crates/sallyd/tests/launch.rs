@@ -404,12 +404,8 @@ fn rt_ag_09_writing_past_stage_size_kills_the_session() {
             mounts(&[mount("~/Documents/research", "/workspace/r", "staged")])
         ));
         let bystander = x.launch(&other, "bystander").await.unwrap();
-        let (code, out) = exec(
-            &small,
-            "dd if=/dev/zero of=/workspace/o/ok bs=1024 count=1024",
-        )
-        .await;
-        assert_eq!(code, 0, "{out}");
+        let within = "dd if=/dev/zero of=/workspace/o/ok bs=1024 count=1024 2>&1";
+        succeeded(exec(&small, &marked(within)).await);
         tokio::time::sleep(Duration::from_secs(5)).await;
         assert!(exists(small.container()), "within the limit: still running");
         let (code, out) = exec(&small, ": > /workspace/o/big").await;

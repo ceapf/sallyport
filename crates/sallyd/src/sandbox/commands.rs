@@ -39,8 +39,8 @@ impl Launcher {
     /// wait for it: frozen by the disk watchdog, or blocked in disk I/O on a saturated disk (seen on
     /// CI runners: "given PID did not die within timeout"). A failed removal is therefore retried,
     /// up to [`RM_ATTEMPTS`] times, [`RM_RETRY`] apart, the container thawed before each retry. One
-    /// that the free-space floor has ended is never thawed: `floor`, the workspace's, kills it
-    /// through its cgroup, which ends frozen processes too.
+    /// that the free-space floor has ended is never thawed (RT-AG-09): `floor`, the workspace's,
+    /// kills it through its cgroup, which ends frozen processes too.
     pub(super) async fn remove_container(
         &self,
         name: &str,

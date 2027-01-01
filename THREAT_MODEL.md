@@ -623,7 +623,8 @@ G5 Get a denied action executed
 │                                                    and on one a row can lack the mark where
 │                                                    anything but `sally` moves the cursor (a key
 │                                                    typed there included, #581), on a terminal made
-│                                                    narrower, and on one that does not tell its
+│                                                    narrower, on one that tells a greater width than
+│                                                    it has, and on one that does not tell its
 │                                                    width and has under 40 columns; no decision is
 │                                                    asked in that terminal (`sally approve` runs
 │                                                    apart). `--tty`
@@ -642,6 +643,7 @@ G5 Get a denied action executed
 │                                                    RESIDUAL: a row can lack the mark where anything
 │                                                    but `sally` moves the cursor (a key typed there
 │                                                    included), on a terminal made narrower, on one
+│                                                    that tells a greater width than it has, on one
 │                                                    that does not tell its width and has under 40
 │                                                    columns, and behind a pipe to a terminal; §6]
 ├─ Drive the terminal of a harness's client (`sally run`) with what the harness writes
@@ -667,7 +669,8 @@ G5 Get a denied action executed
 │                                                    print lines that look like its client's own; a
 │                                                    row can lack the mark where anything but `sally`
 │                                                    moves the cursor (a key typed there included,
-│                                                    #581), on a terminal made narrower, and on one
+│                                                    #581), on a terminal made narrower, on one that
+│                                                    tells a greater width than it has, and on one
 │                                                    that does not tell its width and has under 40
 │                                                    columns; one connection may watch
 │                                                    after its harness has ended; OPEN: what is typed
@@ -937,6 +940,17 @@ G7 Make the machine unusable
 │                                                    after 10 at once), so approvals, stops and limits
 │                                                    of every session wait for it; nothing is let
 │                                                    through; ARCHITECTURE §4.4]
+├─ Hold a thread of `sallyd` with a descriptor that is slow to close, sent along with bytes
+│                                                   [by `net.sock` it holds that session's own
+│                                                    thread alone, by `infer.sock` that instance's
+│                                                    → RT-NET-15; no role can ask for a lingering
+│                                                    close → RT-NET-14; RESIDUAL: a thread that the
+│                                                    kernel never lets go; with 8 left behind, the
+│                                                    floor's readers counted with them, no session
+│                                                    starts until one ends; §6]
+│                                                   [OPEN, #550: the harness's sockets, whose closes
+│                                                    every session waits for, by a file that it can
+│                                                    only read, on a slow or hung filesystem; §6]
 ├─ Fill the audit log's disk through net.sock       [the free-space floor watches the audit log's
 │                                                    filesystem for every session: the launch is
 │                                                    refused `disk-floor` below it, and a session is

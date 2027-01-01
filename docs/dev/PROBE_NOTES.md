@@ -629,7 +629,7 @@ storage read first, state re-checked before and after each call), unless it says
   UDP: python by IPv4 and IPv6, node and Go by IPv4 alone. They ask for `SOCK_STREAM` with protocol
   0 or 6 and `SOCK_DGRAM` with protocol 0, with and without the close-on-exec and non-blocking
   flags, and nothing else. All of these forms are on the workspace profile's list. RT-NET-12 makes
-  them with the probe, but for protocol 6 with flags and the close-on-exec flag alone. A Go server
+  them with the probe, but for the close-on-exec flag alone on a UDP socket. A Go server
   that asks for MPTCP first (`GODEBUG=multipathtcp=1` here; newer Go does it by default) gets
   `ENOSYS` and goes on with TCP. Without the list, on this kernel, a sandbox's user makes SCTP
   sockets (protocol 132, and `SOCK_SEQPACKET`'s default) and UDP-Lite ones; MPTCP, SMC and L2TP are

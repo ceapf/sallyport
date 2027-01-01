@@ -1,8 +1,9 @@
 //! What a sandbox prints on its two streams, drawn on `sally`'s own two. On a terminal each row of
 //! it is marked as it is printed ([`crate::marked`]). A row can lack the mark where anything but
-//! `sally` moves the cursor (a key typed there included, #581), on a terminal made narrower, and on
-//! one that does not tell its width and has under 40 columns (THREAT_MODEL §6). A stream that goes
-//! anywhere else is written as it came, with no mark, so a pipe that ends on a screen shows none.
+//! `sally` moves the cursor (a key typed there included, #581), on a terminal made narrower, on one
+//! that tells a greater width than it has, and on one that does not tell its width and has under 40
+//! columns (THREAT_MODEL §6). A stream that goes anywhere else is written as it came, with no mark,
+//! so a pipe that ends on a screen shows none.
 //!
 //! The two may be one terminal. Then a row belongs to one stream: text of the other ends it first,
 //! and begins a marked row of its own.

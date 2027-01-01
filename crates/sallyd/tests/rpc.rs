@@ -1,13 +1,14 @@
-//! Task 7 with a real harness-role container: one test per socket, each
-//! through the static shim the way a harness reaches the broker. The broker side runs in this
-//! process: the sockets are bound owner-only (0600) in the session's harness directory, which
-//! the harness argv mounts read-only at `/run/sallyport`, and served with the production peer-UID
-//! check (keep-id: the container's user is the host user, ARCHITECTURE §4).
+//! Task 7 with a real harness-role container: one test per socket, and one with the stock client
+//! of the harness image, each through the static shim the way a harness reaches the broker. The
+//! broker side runs in this process: the sockets are bound owner-only (0600) in the session's
+//! harness directory, which the harness argv mounts read-only at `/run/sallyport`, and served with
+//! the production peer-UID check (keep-id: the container's user is the host user, ARCHITECTURE §4).
 //!
 //! Rows: RT-FS-10 (the harness directory holds exactly `agent.sock`, plus `llm.sock` only when
 //! the session has a model; the agent test's socket is bound by the session
-//! registry), and the peer-UID check passing for the harness. The fixture is
-//! `common::container`; these tests never skip.
+//! registry), and the peer-UID check passing for the harness; RT-INF-03
+//! (`the_built_harnesss_client_puts_back_what_it_was_sent`, which needs the built image, so only
+//! the image job runs it). The fixture is `common::container`; the other tests never skip.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::path::Path;
@@ -342,10 +343,10 @@ fn rt_fs_10_llm_sock_serves_the_harness_through_the_shim() {
 
 /// The stock client of the harness image, with the base URL, the key and the lack of retries of the
 /// image's harness, and a short time limit of its own on each read and on the whole run. Each line
-/// it writes to its standard output is one step's name and what the step got. In order: a plain turn; that turn put back as
-/// it came, with a question the model answers with two tool calls; those and their results put
-/// back; a stream read by hand; a turn from the client's streaming helper; and that one put back,
-/// whose refusal is the last line.
+/// it writes to its standard output is one step's name and what the step got. In order: a plain
+/// turn; that turn put back as it came, with a question the model answers with two tool calls;
+/// those and their results put back; a stream read by hand; a turn from the client's streaming
+/// helper; and that one put back, whose refusal is the last line.
 const CLIENT: &str = r#"
 import asyncio, json, os, sys
 sys.path.insert(0, "/opt/sallyport/packages")

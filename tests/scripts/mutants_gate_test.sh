@@ -2,7 +2,8 @@
 # tests/scripts/mutants_gate_test.sh — scripts/mutants-gate.sh fails on missed mutants (maintainer
 # ruling, issue #36): a timed-out mutant counts as detected and is listed in the job summary; any
 # other cargo-mutants failure still fails, and so does a run in which no mutant was caught, missed
-# or timed out (an unviable mutant counts for nothing). Runs via `make test-scripts`.
+# or timed out (an unviable mutant counts for nothing), or in which the build of an unviable mutant
+# crashed or left no log. Runs via `make test-scripts`.
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/../.." && pwd)"

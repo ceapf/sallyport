@@ -588,9 +588,9 @@ fn rt_aud_08_a_recorded_chat_is_in_the_file_as_the_log_says() {
             format!("sp-infer-{id}"),
             format!("sp-h-{id}"),
         ] {
-            let look = format!("cat /proc/self/mountinfo; ! test -e '{}'", at.display());
-            let (code, told) = within(&name, &look).await;
-            assert_eq!(code, 0, "{name}: {told}");
+            eprintln!("what {name} has mounted, and that the file is not there");
+            let look = format!("cat /proc/self/mountinfo && ! test -e '{}'", at.display());
+            let told = succeeded(within(&name, &marked(&look)).await);
             for (n, _) in told.match_indices(&folder) {
                 let rest = &told[n + folder.len()..];
                 assert!(rest.starts_with("/stage"), "{name}: {rest}");

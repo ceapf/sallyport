@@ -19,7 +19,7 @@ mod common;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use common::container::{Lx, exec, exec_in, ids, listening, net_image, rt, test_image};
+use common::container::{ANSWERED, Lx, exec, exec_in, ids, listening, net_image, rt, test_image};
 use common::egress::canary;
 use common::forms::{basic_blob, basic_forms, forms_of};
 use common::search::{Plants, Scope, fixed_patterns, found, search_script, unreadable_script};
@@ -190,8 +190,8 @@ fn rt_sec_02_no_file_in_either_container_holds_a_secret() {
         assert_eq!(ws, want, "workspace");
         assert_eq!(hs, want, "harness");
         let [ws, hs] = search(&r, &h, &unreadable_script(&["/run", "/tmp"])).await;
-        assert!(ws.is_empty(), "workspace: {ws:?}");
-        assert!(hs.is_empty(), "harness: {hs:?}");
+        assert_eq!(ws, [ANSWERED], "workspace");
+        assert_eq!(hs, [ANSWERED], "harness");
         lx.stop(r).await;
     });
 }

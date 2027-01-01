@@ -711,9 +711,8 @@ fn rt_inf_08_a_session_is_stopped_while_its_engine_is_waited_for() {
             })
             .await;
             let id = reg.list()[0].id.clone();
-            let asked = ["test", "-e", "/tmp/asked"];
             let instance = format!("sp-infer-{id}");
-            until(&x, "the engine", || exec_in(&instance, &asked).0 == 0).await;
+            until(&x, "the engine", || is_there(&instance, "/tmp/asked")).await;
             let asked_to_stop = Instant::now();
             if reason == StopReason::Shutdown {
                 assert_eq!(reg.shutdown().await, Vec::<String>::new());
@@ -763,9 +762,8 @@ fn a_client_that_leaves_ends_a_session_whose_engine_is_waited_for() {
         };
         until(&x, "the instance", launched).await;
         let id = reg.list()[0].id.clone();
-        let asked = ["test", "-e", "/tmp/asked"];
         let instance = format!("sp-infer-{id}");
-        until(&x, "the engine", || exec_in(&instance, &asked).0 == 0).await;
+        until(&x, "the engine", || is_there(&instance, "/tmp/asked")).await;
         left.tell();
         let e = begun.await.unwrap().unwrap_err();
         assert!(
