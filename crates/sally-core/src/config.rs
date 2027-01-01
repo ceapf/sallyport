@@ -258,8 +258,11 @@ pub struct ReadConfigError {
 /// Reads `config.toml` at `path`, or the defaults when it (or a folder on the way) does not
 /// exist, through the reader of trusted files ([`crate::trusted::read_trusted`]: no link
 /// followed in the path, every folder on the way and the file itself checked, at most
-/// [`MAX_CONFIG_BYTES`]), then parsed by [`parse_config`]. `sallyd` reads it once at start; the
-/// CLI reads the same file the same way for its host facts.
+/// [`MAX_CONFIG_BYTES`]), then parsed by [`parse_config`]. `sallyd` reads it once at start, and
+/// once more for each create that is to be recorded, for `[recording]` alone. The CLI reads the
+/// same file the same way: for its host facts; for the recording key at each launch that is to be
+/// recorded, and in `sally manifest summary --model` of a manifest that asks for a recording; and
+/// in `sally recording setup`. The image build's podman helper reads it once for each call.
 ///
 /// # Errors
 /// [`ReadConfigError`]: a failed check of the trusted-file reader, text that is not UTF-8, or a
