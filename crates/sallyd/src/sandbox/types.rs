@@ -276,9 +276,8 @@ pub struct CommonArgs {
     pub runtime: CheckedRuntime,
     /// Host user.
     pub ids: UserIds,
-    /// Directory holding `seccomp-{workspace,harness,inference}.json`.
-    ///
-    /// TODO(#10): check its ownership like [`CheckedRuntime`] (AMENDMENTS-02 B5).
+    /// The session's own directory of seccomp profiles ([`Role::profile`]), which its launch made
+    /// and checked: the user's alone, 0700 (`dirs.rs`).
     pub profiles: PathBuf,
     /// Sallyport's empty OCI hooks directory, passed as `--hooks-dir` on `create` (#11). Hooks
     /// are resolved at `init`, so what keeps a user's hook out of `init` and `start` is their
