@@ -3484,8 +3484,10 @@ skipped or narrowed: by an `if` other than `always()`, a `needs`, an `exclude` i
 Each mutant builds with the `mutants` cargo profile (the test profile without debug info, without
 the compiler's incremental cache, over which it crashed on some mutants, and without the symbol
 tables of the programs it links, which no test reads) and runs its tests under nextest's `mutants`
-profile (`.config/nextest.toml`, 4 test threads): a
-test past the 30 s per-test limit is terminated and its mutant counts as caught, and the gate
+profile (`.config/nextest.toml`, 4 test threads). Where a list names its test programs
+(`MUTANTS_WIDE_TESTS_*` in the Makefile), a mutant builds those and no other; that the rest compile
+is the `rust` job's to show.
+A test past the 30 s per-test limit is terminated and its mutant counts as caught, and the gate
 lists it in the job summary. A test that runs past the 7.5 s slow period in the unmutated
 baseline fails the gate, which keeps the limit at least 4x the slowest test that runs there. That
 profile leaves out four tests by name, RT-NET-15's with 1024 connections, which take a CI runner 7
