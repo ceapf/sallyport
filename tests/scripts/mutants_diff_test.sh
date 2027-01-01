@@ -513,6 +513,20 @@ for target in "${targets[@]}"; do
     bad "make $target does not hand the diff on"
   ! make -n "$target" | grep -q -e --in-diff || bad "make $target narrows its run without being asked"
 done
+# A list's test programs are named to every call of cargo, so the build of a mutant makes those that
+# its tests run and no other. A set without a list names none, and runs all.
+named=0
+for target in "${targets[@]}"; do
+  set_name=${target#mutants} set_name=${set_name#-wide-}
+  # shellcheck disable=SC2016 # make expands it
+  want=$(make --no-print-directory --eval 'the-list: ; @echo $(MUTANTS_WIDE_TESTS_'"${set_name^^}"')' the-list)
+  got=$(make -n "$target" | { grep -oE -e '(--cargo-(test-)?arg|-C)[= ][^ ;]+' || true; } | tr '\n' ' ')
+  # shellcheck disable=SC2086 # a word for each program
+  [ "$got" = "$([ -z "$want" ] || printf -- '--cargo-arg=%s ' $want)" ] ||
+    bad "make $target names its test programs as: $got"
+  [ -z "$want" ] || named=$((named + 1))
+done
+[ "$named" -ge 4 ] || bad "only $named mutation targets name test programs"
 ! grep -qiE 'in.diff|mutants-diff' .github/workflows/nightly.yml || bad "the nightly narrows a run"
 # The real tree: every list is read, and every test module of a listed file is found.
 /usr/bin/python3 -I -B - "$script" <<'EOF' || bad "the real tree is not read whole"

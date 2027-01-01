@@ -293,11 +293,13 @@ MUTANTS_SHARD ?=
 MUTANTS_OUT ?=
 MUTANTS_IN_DIFF ?=
 mutants_in_diff = $(if $(MUTANTS_IN_DIFF),--in-diff '$(MUTANTS_IN_DIFF)')
-# $(1) package, $(2) files, $(3) cargo test args
+# $(1) package, $(2) files, $(3) the test programs, all if empty: given to every call of cargo, so
+# that a mutant's build makes those that its tests run and no other (`--cargo-test-arg` reaches the
+# tests' call alone)
 mutants_wide = $(mutants_host_check)mkdir -p $(MUTANTS_TMP) && $(MUTANTS_ENV) $(DISK_LOCK) cargo mutants --package $(1) \
   --no-shuffle $(if $(MUTANTS_SHARD),--shard $(MUTANTS_SHARD) --sharding round-robin) $(mutants_in_diff) \
   $(if $(MUTANTS_OUT),--output $(MUTANTS_OUT)) $(foreach f,$(2),--file '$(f)') \
-  $(foreach a,$(3),--cargo-test-arg=$(a)); \
+  $(foreach a,$(3),--cargo-arg=$(a)); \
   bash scripts/mutants-gate.sh $$? $(if $(MUTANTS_OUT),$(MUTANTS_OUT)/mutants.out,mutants.out)
 mutants-wide-core:
 	$(call mutants_reach,$(MUTANTS_WIDE_PACKAGE_CORE),$(MUTANTS_WIDE_CORE))
