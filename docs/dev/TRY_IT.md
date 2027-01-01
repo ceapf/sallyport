@@ -338,9 +338,9 @@ session <id>: 4 frames, each whole and in its place
 fits the log, not proven against someone with your account
 ```
 
-`show` needs `sallyd` and no live session; start none meanwhile. Every character that is not plain text is shown as an
-escape, line ends too. Keep the key file off this computer afterwards: `show --file` reads a
-recording that you took elsewhere.
+`show` needs `sallyd` and no live session; start none meanwhile. Every character that is not plain
+text is shown as an escape, line ends too. Keep the key file off this computer afterwards:
+`show --file` reads a recording that you took elsewhere.
 
 ## 10. What is refused
 

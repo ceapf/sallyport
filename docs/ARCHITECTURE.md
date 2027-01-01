@@ -2004,9 +2004,10 @@ engine and the harness get the same bytes as without it.
   for the passphrase on the terminal, and `sally-keys` opens the session's key. `sallyd` has to say
   that no session is there, before the passphrase is asked and again after it: `sessions.list` lists
   none and its `held` is 0; without a `held` nothing is shown. With `--file` there may be no
-  `sallyd`, and without `XDG_RUNTIME_DIR` none is looked for. A session whose start `sallyd` is still
-  checking, or that begins after the second look, is not noticed. The text is untrusted: all of it
-  is escaped, line ends too, and stands on marked rows, as a harness's output does.
+  `sallyd`, and without `XDG_RUNTIME_DIR` none is looked for: one that is not found is taken for
+  none, also beside a sandbox that runs (THREAT_MODEL section 6). A session whose start `sallyd` is
+  still checking, or that begins after the second look, is not noticed. The text is untrusted: all
+  of it is escaped, line ends too, and stands on marked rows, as a harness's output does.
 
 ## 5. Data flows
 
