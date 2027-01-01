@@ -498,6 +498,10 @@ fn a_file_that_can_be_no_recording_is_not_read() {
     std::fs::create_dir(site.file()).unwrap();
     refused("not a regular file");
     std::fs::remove_dir(site.file()).unwrap();
+    let (socket, mode) = (rustix::fs::FileType::Socket, 0o600.into());
+    rustix::fs::mknodat(rustix::fs::CWD, site.file(), socket, mode, 0).unwrap();
+    refused("not a regular file");
+    std::fs::remove_file(site.file()).unwrap();
     let file = std::fs::File::create(site.file()).unwrap();
     file.set_len(MAX_FILE + 1).unwrap();
     refused("is larger than 67108864 bytes");

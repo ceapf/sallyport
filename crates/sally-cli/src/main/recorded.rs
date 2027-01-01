@@ -34,7 +34,8 @@ pub enum RecordingCmd {
     /// the chat is said. It finds what was changed after it was written. It is no proof against
     /// someone with your account, who can write both anew. Exit 1 when the recording or the log is
     /// not right, the recording is gone or the session was not recorded, 2 when one of them cannot
-    /// be read.
+    /// be read. Exit 0 also when the log does not count the frames, when it has no entry for the
+    /// last of them, or when the file ends in a part of one: read what the output says of that.
     Verify {
         /// The session's id, as `sally audit tail` shows it.
         id: String,
@@ -44,13 +45,14 @@ pub enum RecordingCmd {
     /// as `verify` does, and one that is not right is not shown; `--file` checks its frames alone
     /// and shows those before the first bad one. The passphrase of your private key is asked on
     /// this terminal. sallyd has to say, before that and after it, that no session is there, none is
-    /// starting and nothing of a failed start is left; with `--file` it need not run. A session that
-    /// begins later is not noticed: start none meanwhile. The text is untrusted: each byte that is
-    /// not plain text is shown as an escape. Off a terminal it goes to the output unlocked: keep such
-    /// a file as you keep the key. Exit 1 while a session is there or sallyd does not say how many it
-    /// holds, or when the recording, the key's file or the passphrase is of no use; 2 when one of the
-    /// files cannot be read, sallyd does not answer, sally-keys gives no answer, or the output takes
-    /// no more.
+    /// starting and nothing of a failed start is left; with `--file` it need not run, and one that
+    /// is not found is taken for none. A session that begins later is not noticed: start none
+    /// meanwhile. The text is untrusted: each byte that is not plain text is shown as an escape. Off
+    /// a terminal it goes to the output unlocked: keep such a file as you keep the key. Exit 1 while
+    /// a session is there or sallyd does not say how many it holds, when there is no terminal to ask
+    /// on, or when the recording, the key's file or the passphrase is of no use; 2 when one of the
+    /// files cannot be read, sallyd cannot be reached or gives an error, sally-keys gives no answer,
+    /// or the output takes no more.
     Show {
         /// The session's id.
         #[arg(required_unless_present = "file")]

@@ -305,8 +305,9 @@ fn alone(
 
 /// `sally recording show ID` and `sally recording show --file FILE`: the text of every frame, 0 when
 /// all of them were shown, 1 while a session is there or `sallyd` does not say how many it holds, or
-/// for a recording, a private key's file or a passphrase that is of no use, and 2 when the recording, the log, that file or `sallyd` cannot be
-/// read, `sally-keys` gives no answer, or the output takes no more.
+/// for a recording, a private key's file or a passphrase that is of no use, and 2 when the
+/// recording, the log or that file cannot be read, `sallyd` cannot be reached or gives an error,
+/// `sally-keys` gives no answer, or the output takes no more.
 pub fn show(s: Show<'_>, o: &mut Out<'_>) -> u8 {
     code(shown(s, &mut *o.out), o.err)
 }

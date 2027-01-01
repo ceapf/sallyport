@@ -417,6 +417,8 @@ fn read_regular(path: &Path, most: usize) -> Result<Vec<u8>, Unread> {
         .union(OFlags::NONBLOCK);
     let fd = sally_core::fd::open(path, flags, Mode::empty()).map_err(|e| match e {
         rustix::io::Errno::LOOP => Unread::Link,
+        // A socket cannot be opened at all.
+        rustix::io::Errno::NXIO => Unread::NotRegular,
         e => Unread::Io(e.into()),
     })?;
     let file = File::from(fd);
