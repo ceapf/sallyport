@@ -2,9 +2,9 @@
 //! a session of its own; and `sally manifest summary --model`, which prints the value that accepts
 //! such a run.
 //!
-//! 1. The flag and the task are looked at, then the manifest is read and checked as every launch
-//!    does it ([`crate::consent`]). Only then is `sallyd` asked for the model, by `--model` or by
-//!    the manifest's own `model.ref` (`pick.rs`).
+//! 1. The flag and the task, typed or in a file ([`crate::given`]), are looked at, then the
+//!    manifest is read and checked as every launch does it ([`crate::consent`]). Only then is
+//!    `sallyd` asked for the model, by `--model` or by the manifest's own `model.ref` (`pick.rs`).
 //! 2. The launch asks for consent as every launch does. The model's name, its digest and the digest
 //!    of its chat templates are among the lines, and so is where this session's approvals are
 //!    answered and, for a run that is recorded, the start of the SHA-256 of the key that its
@@ -47,6 +47,7 @@ use crate::commands::{Out, Printer, call, change_line, failed};
 use crate::consent::{
     Covers, REVIEW_WITH_MODEL, accept_value, block_with, consent, parse_accept, read_checked,
 };
+use crate::given::Given;
 use crate::local::{Files, review, unshowable, validated};
 use crate::marked::check_width;
 use crate::pick::{Chosen, STARTING, asked_for, choose, say_context};
@@ -74,7 +75,7 @@ pub struct Ask<'a, 't, 's> {
     /// `--accept-manifest`, as typed.
     pub accept: Option<&'a str>,
     /// The task.
-    pub task: &'a str,
+    pub task: Given<'a>,
     /// What the validation of the manifest reads.
     pub files: Files<'a>,
     /// What finds `sally-keys`, for a manifest that asks for a recording.
@@ -101,7 +102,9 @@ fn launched(
     o: &mut Out<'_>,
 ) -> Result<u8, u8> {
     let accept = parse_accept(ask.accept, REVIEW_WITH_MODEL, o.err)?;
-    check_task(ask.task, o)?;
+    // A file that holds no text gives an empty one, which is no task.
+    let task = ask.task.text(MAX_TASK_BYTES, o.err)?.unwrap_or_default();
+    check_task(&task, o)?;
     check_widths(&mut ask, accept.is_none(), o)?;
     let read = read_checked(ask.manifest, ask.files, o.err)?;
     let wanted = &read.valid.manifest.manifest().model;
@@ -126,7 +129,7 @@ fn launched(
     )?;
     let recording = locks.as_ref().map(Locks::member).transpose();
     let recording = recording.map_err(|why| not_recorded(&why, o))?;
-    let session = start(&mut c, &read.text, &model, ask.task, recording, o)?;
+    let session = start(&mut c, &read.text, &model, &task, recording, o)?;
     say_context(&session, wanted.context, o);
     Ok(follow(&mut c, &session.id, ask.sizes, o))
 }
@@ -150,7 +153,7 @@ fn check_task(task: &str, o: &mut Out<'_>) -> Result<(), u8> {
     }
     let _ = writeln!(
         o.err,
-        "sally: a task is 1 to {MAX_TASK_BYTES} bytes of text, not blank and with no NUL"
+        "sally: a task is 1 to {MAX_TASK_BYTES} bytes of UTF-8 text, not blank and with no NUL"
     );
     Err(EXIT_FAILED)
 }

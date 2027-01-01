@@ -17,6 +17,7 @@
 //! connection whose write blocks that long. Standard output that takes no more ends it too, and
 //! is no success.
 
+use std::borrow::Cow;
 use std::io;
 
 use sally_proto::{
@@ -27,6 +28,7 @@ use serde_json::{Value, json};
 use crate::approve::Tty;
 use crate::client::{Client, Decoded, Error};
 use crate::commands::{Out, call, failed};
+use crate::given::Given;
 use crate::local::Files;
 use crate::marked::{Rows, SizeOf, check_width};
 use crate::pick::{Chosen, STARTING, choose, say_context};
@@ -79,9 +81,19 @@ pub fn check_prompt(prompt: &str, o: &mut Out<'_>) -> Result<(), u8> {
     }
     let _ = writeln!(
         o.err,
-        "sally: a prompt is 1 to {MAX_PROMPT_BYTES} bytes of text with no NUL"
+        "sally: a prompt is 1 to {MAX_PROMPT_BYTES} bytes of UTF-8 text with no NUL"
     );
     Err(EXIT_FAILED)
+}
+
+/// The prompt that `given` names, checked as [`check_prompt`] does it.
+///
+/// # Errors
+/// [`EXIT_FAILED`], why printed on `o`.
+pub fn prompt<'a>(given: Given<'a>, o: &mut Out<'_>) -> Result<Cow<'a, str>, u8> {
+    // A file that holds no text gives an empty one, which is no prompt.
+    let text = given.text(MAX_PROMPT_BYTES, o.err)?.unwrap_or_default();
+    check_prompt(&text, o).map(|()| text)
 }
 
 /// `sally chat`, over `c`: the exit code.

@@ -231,13 +231,15 @@ that text; at launch, the CLI's own validation is a refusing gate (for `sally ma
   for that text; the consent is then the only defence, so a `yes` given without re-reading the
   summary launches the rewrite. A hash that ships with a manifest (a script, a README line)
   launches it with no question; the summary is still printed; none planned.
-- **A run with a model.** `sally run --manifest <file> [--model <name|sha256>] "<task>"` starts a
-  model of the library and a harness beside the workspace, so its consent covers the model too.
+- **A run with a model.** `sally run --manifest <file> [--model <name|sha256>] "<task>"`, or with
+  `--task-file <file>` in place of the task, starts a model of the library and a harness beside
+  the workspace, so its consent covers the model too.
   - `model.ref: any` takes the model that `--model` names, and refuses a run without it.
     `library://<sha256>` is that model, and `--model` may only name the same SHA-256.
     `library://<name>` is refused: a name is not resolved yet (TODO(#210)).
-  - The order: a malformed `--accept-manifest` value and a task `sallyd` would not take fail
-    (exit 2); the manifest is read, validated and its place checked; only then is `sallyd` asked
+  - The order: a malformed `--accept-manifest` value, a task file that cannot be read (a link or
+    anything but a regular file among them) and a task `sallyd` would not take fail (exit 2); the
+    manifest is read, validated and its place checked; only then is `sallyd` asked
     for the model (`models.list` for a name, `models.inspect`). Both digests of its answer must
     be digests, and the model's the one asked for. Where this section says that nothing is sent,
     a run that got this far has sent those questions and no `sessions.create`.
@@ -252,9 +254,10 @@ that text; at launch, the CLI's own validation is a refusing gate (for `sally ma
     changed under the same name no longer matches. Those lines are no manifest, so the value is
     never the hash of one: `sally run` refuses the text's own hash, saying so, and
     `sally session start` and `sally sandbox run` refuse this value. It does not cover the task,
-    which the user types in the same line, nor the key that a recorded run is locked for, which the
-    block shows. A manifest that asks for a recording has no such value while no key is configured
-    (exit 2). Every mount host must be written as its folder here too.
+    typed or read from a file, nor the key that a recorded run is locked for, which the block shows.
+    The text of a file that a session can write is that session's to choose. A manifest that asks
+    for a recording has no such value while no key is configured (exit 2). Every mount host must be
+    written as its folder here too.
 - **A chat.** `sally chat` starts a session from a manifest of its own, which grants nothing: no
   mount, network, secret or tool. It needs the same consent, by the same block and the same
   question, with the model's name, its SHA-256 and that of its chat templates among the lines,

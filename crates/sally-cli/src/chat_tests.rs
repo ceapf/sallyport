@@ -619,3 +619,29 @@ fn a_prompt_is_checked_before_anything_is_asked() {
     }
     assert!(Digest::parse(&digest()).is_ok());
 }
+
+/// A prompt is the text that was typed, or the file's to its last byte, held to the same bounds.
+#[test]
+fn a_prompt_is_the_text_that_was_typed_or_the_files() {
+    let file = std::env::temp_dir().join(format!("sc-chat-prompt-{}", std::process::id()));
+    let of = |given: Given<'_>| {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let mut o = Out {
+            out: &mut out,
+            err: &mut err,
+        };
+        let r = prompt(given, &mut o).map(Cow::into_owned);
+        assert_eq!(r.is_err(), !err.is_empty());
+        r
+    };
+    assert_eq!(of(Given::Typed("say hi")), Ok("say hi".to_owned()));
+    assert_eq!(of(Given::Typed("")), Err(EXIT_FAILED));
+    std::fs::write(&file, "say\nhi\n").unwrap();
+    assert_eq!(of(Given::File(&file)), Ok("say\nhi\n".to_owned()));
+    for bad in [&b""[..], b"\xff", b"a\0b"] {
+        std::fs::write(&file, bad).unwrap();
+        assert_eq!(of(Given::File(&file)), Err(EXIT_FAILED), "{bad:?}");
+    }
+    std::fs::remove_file(&file).unwrap();
+    assert_eq!(of(Given::File(&file)), Err(EXIT_FAILED));
+}

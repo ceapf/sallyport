@@ -41,6 +41,7 @@ pub mod consent;
 pub mod doctor;
 pub mod drill;
 pub mod drive;
+pub mod given;
 pub mod local;
 pub mod marked;
 pub mod models;
@@ -61,6 +62,6 @@ pub const EXIT_OK: u8 = 0;
 /// or an audit log that failed verification or holds lines that are not entries.
 pub const EXIT_REFUSED: u8 = 1;
 /// `sallyd` could not be reached or spoke out of turn, or the command could not run at all: a
-/// command line that does not parse, a file, store, log, terminal or stdin that cannot be read
-/// or written, a doctor fact that cannot be read.
+/// command line that does not parse, a task or a prompt `sallyd` would not take, a file, store,
+/// log, terminal or stdin that cannot be read or written, a doctor fact that cannot be read.
 pub const EXIT_FAILED: u8 = 2;
