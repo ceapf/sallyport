@@ -3433,7 +3433,8 @@ sallyport/
   lands after the release (§5.4: one that waited too long for the log, #156) is redacted exactly
   as a live session's entry is: forms only. A launch task that ends before its handle exists
   has its forms released by the cleanup its guard hands it to. Residual, by design: the forms of
-  a launch handle dropped without a stop stay redacted, and in memory, until its process is gone.
+  a launch handle dropped without a stop stay redacted, and in memory, until `sallyd`'s process
+  is gone.
 - **Tauri bridge**: Rust side exposes one command `rpc(method: String, params: Value)` that
   forwards to `control.sock` **only** for methods in a compile-time allowlist (no
   `secrets.list` of values exists anyway). Capabilities file grants `core:default` only.

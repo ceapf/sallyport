@@ -1004,11 +1004,11 @@ impl Launcher {
             }
         });
         // A result sent but never received is stopped by its handle's drop (RT-AG-08b); its
-        // forms stay registered until `sallyd` exits (fails safe). A task that ends before its
-        // handle exists hands what it made to the failed-launch cleanup through its launch guard
-        // (`parts::Unwind`, RT-AG-08b): `sandbox.refuse` (`launch-lost`, with the panic message
-        // when there was one), then its directories, claim and forms freed as after any failed
-        // launch.
+        // forms stay registered until `sallyd`'s process is gone (fails safe). A task that ends
+        // before its handle exists hands what it made to the failed-launch cleanup through its
+        // launch guard (`parts::Unwind`, RT-AG-08b): `sandbox.refuse` (`launch-lost`, with the
+        // panic message when there was one), then its directories, claim and forms freed as after
+        // any failed launch.
         error::received(rx, sid).await
     }
 
