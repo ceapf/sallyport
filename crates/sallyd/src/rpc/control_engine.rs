@@ -27,6 +27,7 @@ use super::control_models::{Failed, on_library};
 use crate::approvals::Client;
 use crate::hf::SharedLibrary;
 use crate::llm::engine::Limits;
+use crate::recording::RecordingStart;
 use crate::sandbox::VerifiedModel;
 use crate::sandbox::budget::host_share;
 use crate::session::{ClientLeft, HarnessStart, ModelStart, StartError};
@@ -141,6 +142,8 @@ pub(super) struct EngineAsked<'a> {
     pub(super) templates: Digest,
     /// The harness that is started with it.
     pub(super) harness: Option<HarnessStart>,
+    /// What the recording of its conversation takes.
+    pub(super) recording: Option<RecordingStart>,
     pub(super) manifest: &'a Manifest,
 }
 
@@ -156,6 +159,7 @@ impl<S: SessionSet> Control<S> {
             digest,
             templates,
             harness,
+            recording,
             manifest,
         } = asked;
         let m = &manifest.model;
@@ -191,6 +195,7 @@ impl<S: SessionSet> Control<S> {
                 cpus: engine_cpus(self.p.env.nproc),
                 limits: Limits::default(),
                 harness,
+                recording,
             }),
             Err(f) => {
                 let method = method::SESSIONS_CREATE;

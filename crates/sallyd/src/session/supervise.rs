@@ -18,10 +18,12 @@
 //!    reason of its loss if it was lost (a refused entry is an oplog line, and that container's
 //!    stop writes it). The client of a harness's session is told the stop's reason and the
 //!    harness's then, and is answered with the stops (`run.rs`);
-//! 6. the seal: the session's audit handle stops admitting writes, those in
+//! 6. a recorded session's recording is closed, on the time that the stop has for its entries
+//!    (below); then the seal: the session's audit handle stops admitting writes, those in
 //!    flight get what is left of the same deadline and of the stop's limit (below), then the one
-//!    `session.stop {reason, in_flight}` is written, and every later write of the handle fails
-//!    (an oplog line names its session and event);
+//!    `session.stop {reason, in_flight}` is written, with what a recording that closed in time
+//!    holds, and every later write of the handle fails (an oplog line names its session and
+//!    event);
 //! 7. the containers, each in rounds of its own of a bounded number of attempts, until every one
 //!    is confirmed gone (`retry_stop`, `rounds.rs`). The stops begin in order, the harness's, the
 //!    instance's, the workspace's, and none waits for another to end: one try at the harness's
@@ -72,7 +74,7 @@
 use std::time::Duration;
 
 use sally_core::audit::{Actor, NewEntry};
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 use super::exit::Exit;
@@ -84,6 +86,7 @@ use super::types::StopReason;
 use crate::approvals::queue::Desk;
 use crate::daemon::crash::{Crash, CrashReceiver};
 use crate::llm::engine::Loss;
+use crate::recording::{Closed, Recording};
 use crate::rpc::listen::Handle;
 use crate::rpc::record::Recorder;
 use crate::sandbox::{
@@ -164,6 +167,8 @@ pub(super) struct Supervised {
     pub(super) sid: String,
     /// The session's audit handle, shared with its tools, desk and agent server.
     pub(super) record: Recorder,
+    /// The recording of its conversation, if it is recorded: closed by the stop.
+    pub(super) recording: Option<Recording>,
     pub(super) timeout: Duration,
     /// When `timeout` runs out: counted from the workspace's `podman init`, so the start is
     /// inside it.
@@ -180,6 +185,25 @@ pub(super) struct Supervised {
     pub(super) requests: mpsc::Receiver<Message>,
     /// Set when the session must end at once: `start-failed`, or what ended its start.
     pub(super) first: Option<StopReason>,
+}
+
+/// What `session.stop` says.
+struct Stop {
+    reason: StopReason,
+    /// Operations past the drain.
+    in_flight: usize,
+    /// The session's recording, if it was closed in time.
+    recorded: Option<Closed>,
+}
+
+impl Stop {
+    fn args(&self) -> Value {
+        let mut args = json!({"reason": self.reason.as_str(), "in_flight": self.in_flight});
+        if let (Some(closed), Some(o)) = (self.recorded, args.as_object_mut()) {
+            o.insert("recorded".into(), closed.told());
+        }
+        args
+    }
 }
 
 /// What ended the wait.
@@ -224,6 +248,7 @@ impl Why {
                 () = exit.exited() => return Self::Other(StopReason::RelayLost),
                 end = model.ended() => return match end {
                     Ended::Lost(loss) => Self::Lost(loss),
+                    Ended::Record(fault) => Self::Other(fault.into()),
                     Ended::Harness => Self::Other(StopReason::HarnessExit),
                 },
             }
@@ -346,6 +371,7 @@ impl Registry {
         let Supervised {
             sid,
             record,
+            recording,
             timeout,
             deadline,
             running,
@@ -405,7 +431,19 @@ impl Registry {
                 None => i.ending().await,
             }
         }
-        self.seal_session(&record, &mut crashes, reason, in_flight, deadline)
+        // The chats are answered, or given up: no frame begins from here on. On the time that the
+        // stop has for its entries, so a disk that hangs keeps no container; late, `session.stop`
+        // has no count and the recording reads as cut.
+        let recorded = match recording {
+            Some(r) => r.close_at_stop(&record).await,
+            None => None,
+        };
+        let stop = Stop {
+            reason,
+            in_flight,
+            recorded,
+        };
+        self.seal_session(&record, &mut crashes, stop, deadline)
             .await;
         // 7. The harness's stop begins first, then the instance's: their entries before the
         // workspace's. A refused one is written by its next attempt.
@@ -500,8 +538,7 @@ impl Registry {
         &self,
         record: &Recorder,
         crashes: &mut CrashReceiver,
-        reason: StopReason,
-        in_flight: usize,
+        stop: Stop,
         deadline: tokio::time::Instant,
     ) {
         while let Ok(c) = crashes.try_recv() {
@@ -509,7 +546,7 @@ impl Registry {
         }
         let stop = record
             .entry(Actor::Sallyd, "session.stop", None)
-            .args(json!({"reason": reason.as_str(), "in_flight": in_flight}));
+            .args(stop.args());
         let wait = deadline.saturating_duration_since(tokio::time::Instant::now());
         let sealed = record.seal(stop, wait).await;
         let sid = record.session();

@@ -66,6 +66,7 @@ async fn path() -> Path {
         model: "m".to_owned(),
         context: CONTEXT,
         schemas: SchemaLimits::default(),
+        streams: true,
     };
     let mut path = Path {
         llm: Arc::new(Llm::new(engine, record, settings)),

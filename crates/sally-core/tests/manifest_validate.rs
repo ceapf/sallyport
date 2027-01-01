@@ -970,6 +970,49 @@ fn audit_level_and_policy() {
     assert_ok(&f.load("policy:\n  signed_by: null\n  signature: null\n"));
 }
 
+/// A recording holds what the model was sent and said, whole: no stored secret may be among it,
+/// and the log has to say which chats it holds.
+#[test]
+fn a_recorded_conversation_needs_the_full_log_and_no_secrets() {
+    const RECORD: &str = "audit:\n  record: conversation\n";
+    const RECORD_ACTIONS: &str = "audit:\n  level: actions\n  record: conversation\n";
+    const GRANT: &str = "network:\n  mode: proxy\n  allow:\n    - host: api.github.com\n\
+         secrets:\n  - {name: GITHUB_TOKEN, inject: {host: api.github.com, header: A, format: \"{value}\"}}\n";
+    let f = Fixture::new();
+    assert_ok(&f.load(RECORD));
+    assert_ok(&f.load("audit:\n  level: full\n  record: conversation\nsecrets: []\n"));
+    assert_ok(&f.load("audit:\n  level: actions\n  record: none\n"));
+    assert_ok(&f.load(&format!("{GRANT}audit:\n  record: none\n")));
+
+    let named = |body: &str| -> Vec<String> {
+        let rejected = f.load(body).expect_err(body);
+        rejected
+            .errors
+            .iter()
+            .map(|e| {
+                assert_eq!(
+                    (e.path.as_str(), e.code),
+                    ("audit.record", Code::Inconsistent)
+                );
+                e.message.clone()
+            })
+            .collect()
+    };
+    let actions = named(RECORD_ACTIONS);
+    assert_eq!(actions.len(), 1);
+    assert!(actions[0].contains("audit.level: actions"), "{actions:?}");
+    let secrets = named(&format!("{GRANT}{RECORD}"));
+    assert_eq!(secrets.len(), 1);
+    assert!(secrets[0].contains("secrets"), "{secrets:?}");
+    let both = named(&format!("{GRANT}{RECORD_ACTIONS}"));
+    assert_eq!(both, [actions, secrets].concat());
+
+    for other in ["all", "true", "[conversation]", "~"] {
+        let text = format!("{}audit:\n  record: {other}\n", common::HEADER);
+        assert!(parse(&text).is_err(), "{other}");
+    }
+}
+
 // ---- all errors reported at once ------------------------------------------------------------
 
 #[test]

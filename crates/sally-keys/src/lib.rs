@@ -42,18 +42,26 @@ impl Step {
     }
 }
 
-/// No core dumps, and a process that no other one of the same user can open from now on (as `sally`
-/// and `sallyd` do it). One that opened it before keeps what it has.
+/// No core dumps ([`core_limit`]), and a process that no other one of the same user can open from
+/// now on. One that opened it before keeps what it has.
 ///
 /// # Errors
 /// The kernel's error.
 pub fn harden() -> rustix::io::Result<()> {
-    let none = Rlimit {
-        current: Some(0),
-        maximum: Some(0),
+    let limit = core_limit(rustix::process::getrlimit(Resource::Core).maximum);
+    let least = Rlimit {
+        current: Some(limit),
+        maximum: Some(limit),
     };
-    rustix::process::setrlimit(Resource::Core, none)?;
+    rustix::process::setrlimit(Resource::Core, least)?;
     rustix::process::set_dumpable_behavior(DumpableBehavior::NotDumpable)
+}
+
+/// The limit for core dumps, soft and hard, under the `hard` one that the program was started with
+/// (`None`: there is none): 1, or 0 where that is the most it may be. It stands beside the other
+/// half of [`harden`], not in its place: a program that is not dumpable leaves no dump.
+fn core_limit(hard: Option<u64>) -> u64 {
+    hard.map_or(1, |most| most.min(1))
 }
 
 /// Does the step that `args` name: greets, which says that the process is hardened and that the

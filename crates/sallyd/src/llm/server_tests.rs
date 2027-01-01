@@ -73,6 +73,7 @@ fn setup_with(fake: Fake) -> (Arc<Llm<Arc<Fake>>>, Arc<Fake>, Arc<Sink>) {
         model: "local-model".into(),
         context: CONTEXT,
         schemas: SchemaLimits::default(),
+        streams: true,
     };
     (
         Arc::new(Llm::new(Arc::clone(&fake), rec, settings)),
@@ -358,6 +359,7 @@ async fn a_schema_past_the_servers_settings_is_refused_by_name() {
             bytes: 10,
             ..SchemaLimits::default()
         },
+        streams: true,
     };
     let llm = Arc::new(Llm::new(Arc::clone(&fake), rec, settings));
     let taking = |schema: Value| {
@@ -376,6 +378,40 @@ async fn a_schema_past_the_servers_settings_is_refused_by_name() {
     let args = row.expect("an llm.deny row").args;
     assert_eq!(args["reason"], "body-too-large");
     assert_eq!(args["field"], "tools[0].function.parameters");
+}
+
+/// A server that serves whole replies only refuses a stream, 400 at that member, recorded so, and
+/// asks the backend nothing. Control: the same chat without it, and with `stream: false`.
+#[tokio::test]
+async fn a_stream_is_refused_where_only_whole_replies_are_served() {
+    let fake = Arc::new(Fake::default());
+    let (sink, rec) = recorder("sess-a");
+    let settings = Settings {
+        model: "local-model".into(),
+        context: CONTEXT,
+        schemas: SchemaLimits::default(),
+        streams: false,
+    };
+    let llm = Arc::new(Llm::new(Arc::clone(&fake), rec, settings));
+    let r = exchange(&llm, &post(&chat(json!({"stream": true})))).await;
+    assert_eq!(status(&r), 400, "{r}");
+    let e = body(&r)["error"].clone();
+    assert_eq!(
+        (&e["code"], &e["param"]),
+        (&json!("no-stream"), &json!("stream"))
+    );
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 0);
+    let row = sink.rows().into_iter().find(|r| r.event == "llm.deny");
+    let args = row.expect("an llm.deny row").args;
+    assert_eq!(
+        (&args["reason"], &args["field"]),
+        (&json!("no-stream"), &json!("stream"))
+    );
+    for whole in [json!({}), json!({"stream": false})] {
+        let r = exchange(&llm, &post(&chat(whole))).await;
+        assert_eq!(status(&r), 200, "control: {r}");
+    }
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 2);
 }
 
 /// A schema whose serialization is exactly `bytes` long.
@@ -786,6 +822,7 @@ async fn left_reading(stream: bool, how: Leaves) -> (Value, String) {
         model: "local-model".into(),
         context: CONTEXT,
         schemas: SchemaLimits::default(),
+        streams: true,
     };
     let (tx, mut working) = mpsc::unbounded_channel();
     let llm = Arc::new(Llm::new(Waits(tx), rec, settings));
@@ -961,6 +998,7 @@ async fn a_decided_answer_is_sent_although_the_server_stops() {
             model: "local-model".into(),
             context: CONTEXT,
             schemas: SchemaLimits::default(),
+            streams: true,
         };
         let (held, mut asked) = mpsc::unbounded_channel();
         let backend = Decided {

@@ -1,0 +1,8 @@
+@A--{"messages":[{"role":"user","content":"hello"}]}
+{"choices":[{"message":{"content":"hi"}}]}
+stopped
+
+{"messages":[{"role":"user","content":"and now?"}]}
+cut
+left
+answered

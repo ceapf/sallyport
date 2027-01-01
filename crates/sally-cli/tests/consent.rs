@@ -736,6 +736,23 @@ fn on_a_terminal_needs_a_typed_yes_or_the_hash(l: Launch, tag: &str) {
     );
 }
 
+/// Of the test helper itself: a test that fails while its run still asks drops the run, and nothing
+/// of it stays on the machine.
+#[test]
+fn a_run_that_a_test_lets_go_of_is_ended() {
+    let (h, f) = (Home::new("let-go"), daemon("let-go", || {}));
+    let m = h.write("m.yaml", HEAD);
+    let t = on_terminal(&f, &h, Launch::Start, &m, &[], "");
+    t.asked();
+    let process = format!("/proc/{}", t.pid());
+    assert!(
+        Path::new(&process).exists(),
+        "control: it runs while it asks"
+    );
+    drop(t);
+    assert!(!Path::new(&process).exists());
+}
+
 /// The CLI reads `config.toml` as `sallyd` does: a binary it names makes that binary's folder a
 /// denylist rule, and the refusal names the setting. Control: with no `config.toml` the same
 /// manifest is valid and its hash starts it. A `config.toml` that cannot be read fails (2),

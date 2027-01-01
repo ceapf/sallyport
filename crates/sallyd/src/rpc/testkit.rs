@@ -361,10 +361,20 @@ impl Backend for Arc<FakeModel> {
 
 /// The server of `model`, its entries for `record`.
 pub fn llm_of(model: &Arc<FakeModel>, record: Recorder) -> Arc<Llm<Arc<FakeModel>>> {
+    llm_with(model, record, true)
+}
+
+/// [`llm_of`], which serves streams only with `streams`.
+pub fn llm_with(
+    model: &Arc<FakeModel>,
+    record: Recorder,
+    streams: bool,
+) -> Arc<Llm<Arc<FakeModel>>> {
     let settings = Settings {
         model: "local-model".into(),
         context: 4096,
         schemas: SchemaLimits::default(),
+        streams,
     };
     Arc::new(Llm::new(Arc::clone(model), record, settings))
 }

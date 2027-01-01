@@ -74,6 +74,7 @@ fn model_and_harness(x: &Lx) -> ModelStart {
         cpus: Cpus::from_millis(1000),
         limits: Limits::default(),
         harness: Some(HarnessStart::of(task()).0),
+        recording: None,
     }
 }
 

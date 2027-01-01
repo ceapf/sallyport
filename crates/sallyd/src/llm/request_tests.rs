@@ -7,6 +7,7 @@ use serde_json::json;
 use super::*;
 use crate::llm::body::{LeftOut, TOP, check};
 use crate::llm::schema::SchemaLimits;
+use crate::recording::Recorded;
 
 const CONTEXT: u64 = 8192;
 
@@ -182,6 +183,7 @@ fn chat(body: Value, stream: bool, max_tokens: u64) -> Chat {
         max_tokens,
         messages: 1,
         left_out: LeftOut::default(),
+        recorded: Recorded::default(),
     }
 }
 

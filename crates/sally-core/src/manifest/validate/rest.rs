@@ -6,7 +6,8 @@ use super::super::diag::{Code, Diags};
 use super::super::hostenv::HostEnv;
 use super::super::image::is_pinned_image_ref;
 use super::super::types::{
-    BuiltinTool, Harness, Manifest, Model, MountMode, NetworkMode, Runtime, ShellPolicy,
+    AuditLevel, AuditRecord, BuiltinTool, Harness, Manifest, Model, MountMode, NetworkMode,
+    Runtime, ShellPolicy,
 };
 use super::super::units::{ByteSize, Cpus, Duration, GpuLayers};
 use super::EgressRule;
@@ -278,6 +279,23 @@ fn check_fs_tools(m: &Manifest, d: &mut Diags) {
             Code::Inconsistent,
             "fs_write/fs_delete act on rw, staged or brokered mounts, and there are none",
         );
+    }
+}
+
+/// `audit.record: conversation`: a recording needs the log's entry of each answer, which names
+/// what it holds, and a session with secrets is not recorded, since a value of theirs that comes
+/// back into a chat would be in it.
+pub(super) fn check_record(m: &Manifest, d: &mut Diags) {
+    match m.audit.record {
+        AuditRecord::None => return,
+        AuditRecord::Conversation => {}
+    }
+    let mut refuse = |msg: &str| d.error("audit.record", Code::Inconsistent, msg);
+    if m.audit.level == AuditLevel::Actions {
+        refuse("a conversation is not recorded with audit.level: actions; it needs full");
+    }
+    if !m.secrets.is_empty() {
+        refuse("a conversation is not recorded in a session that has secrets");
     }
 }
 

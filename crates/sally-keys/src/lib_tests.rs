@@ -25,6 +25,14 @@ fn refused(step: Step, fields: &[&[u8]]) -> KeyError {
     answer(step, &request(fields), LIGHT).unwrap_err()
 }
 
+/// The limit for core dumps never passes the hard one, which could not be raised.
+#[test]
+fn the_limit_for_core_dumps_is_one_or_none() {
+    for (hard, limit) in [(None, 1), (Some(4096), 1), (Some(1), 1), (Some(0), 0)] {
+        assert_eq!(core_limit(hard), limit, "{hard:?}");
+    }
+}
+
 /// The three steps, one after the other: what is locked to the pair that was made opens with its
 /// file and its passphrase.
 #[test]

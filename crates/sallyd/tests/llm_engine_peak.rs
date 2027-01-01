@@ -18,12 +18,16 @@ use std::time::Duration;
 
 use sally_core::audit::{AuditError, NewEntry};
 use sally_core::manifest::AuditLevel;
+use sally_core::model::hash::Digest;
 use sallyd::daemon::crash::CrashReporter;
 use sallyd::daemon::startup::MMAP_THRESHOLD;
+use sallyd::llm::body::MAX_BODY;
 use sallyd::llm::engine::{Dial, DialError, Engine, Limits};
 use sallyd::llm::engine_reply::MAX_REPLY_NODES;
 use sallyd::llm::schema::SchemaLimits;
 use sallyd::llm::server::{Llm, MAX_CONNECTIONS, MAX_RESPONSE, Settings};
+use sallyd::oplog::Oplog;
+use sallyd::recording::{Recording, RecordingStart, SessionKey};
 use sallyd::rpc::record::Recorder;
 use sallyd::sandbox::AuditSink;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
@@ -37,6 +41,8 @@ const TEST: &str = "rt_inf_08_a_whole_reply_is_read_in_bounded_memory";
 /// bytes before, as a daemon that has read a whole reply has: the allocator then places large
 /// buffers differently.
 const USED: &str = "-used";
+/// The end of a shape's name when the chat is recorded, and as long as one may be.
+const RECORDED: &str = "-recorded";
 /// A child's allocator settings: `sallyd`'s own, and one arena, since the daemon's one thread is
 /// its first and a test's thread would get an arena of its own.
 const SETTINGS: [(&str, &str); 2] = [MMAP_THRESHOLD, ("MALLOC_ARENA_MAX", "1")];
@@ -51,6 +57,8 @@ const SEEN: usize = MAX_RESPONSE / 2;
 const FOUR: &str = "four-text";
 /// What the finished replies that wait may add to [`BOUND`]: each of them held once.
 const WAITING: usize = (MAX_CONNECTIONS - 1) * MAX_RESPONSE;
+/// The longest that a child which writes a recording may take: its disk can be slow.
+const SYNCED: Duration = Duration::from_secs(60);
 /// Longer than the log holds an entry back in a child that works.
 const LONG: Duration = Duration::from_secs(10);
 
@@ -291,10 +299,42 @@ fn reply(shape: &str) -> (Parts, &'static str) {
     (parts, status)
 }
 
+/// A recording in a folder of its own, which is there for as long as the second value lives.
+async fn recording() -> (Recording, Folder) {
+    let name = format!("peak-recording-{}", std::process::id());
+    let folder = Folder(std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(name));
+    std::fs::create_dir(&folder.0).unwrap();
+    let start = RecordingStart {
+        key: SessionKey::written(|key| {
+            *key = [7; 32];
+            Some(())
+        })
+        .unwrap(),
+        locked: b"a locked key".to_vec(),
+        configured: Digest::parse(&"c".repeat(64)).unwrap(),
+    };
+    let log = Oplog::new(io::sink());
+    let begun = Recording::begin(folder.0.clone(), "sess-a".to_owned(), start, log).await;
+    (begun.unwrap().0, folder)
+}
+
+struct Folder(std::path::PathBuf);
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 type Broker = Llm<Engine<Feeds>>;
 
-/// The broker's side of a session whose engine answers with each of `replies`.
-fn broker(replies: Vec<Parts>, together: Option<Arc<Together>>) -> Arc<Broker> {
+/// The broker's side of a session whose engine answers with each of `replies`, and whose chats are
+/// written to `recording`, if there is one.
+fn broker(
+    replies: Vec<Parts>,
+    together: Option<Arc<Together>>,
+    recording: Option<Recording>,
+) -> Arc<Broker> {
     let feed = |parts| Feed {
         parts,
         asked: false,
@@ -305,8 +345,14 @@ fn broker(replies: Vec<Parts>, together: Option<Arc<Together>>) -> Arc<Broker> {
         feeds: Mutex::new(replies.into_iter().map(feed).collect()),
         together: together.clone(),
     };
-    let crash = CrashReporter::channel().0;
-    let (engine, _lost) = Engine::begin(feeds, "m".to_owned(), Limits::default(), crash);
+    let streams = recording.is_none();
+    let (engine, _lost) = Engine::begin_recorded(
+        feeds,
+        "m".to_owned(),
+        Limits::default(),
+        CrashReporter::channel().0,
+        recording,
+    );
     let contents = sallyd::approvals::action::ContentKey::fresh().unwrap();
     let session = "sess-a".to_owned();
     let log: Arc<dyn AuditSink> = match together {
@@ -318,19 +364,41 @@ fn broker(replies: Vec<Parts>, together: Option<Arc<Together>>) -> Arc<Broker> {
         model: "m".to_owned(),
         context: 4096,
         schemas: SchemaLimits::default(),
+        streams,
     };
     Arc::new(Llm::new(engine, record, settings))
 }
 
 /// One chat over the whole path; the start of what the harness receives. It reads on only once
-/// each harness that `started` counts has its own.
-async fn exchange(llm: Arc<Broker>, started: Arc<Barrier>) -> String {
+/// each harness that `started` counts has its own. A `long` chat is as long as one may be.
+async fn exchange(llm: Arc<Broker>, started: Arc<Barrier>, long: bool) -> String {
     let (mut harness, server) = tokio::io::duplex(64 * 1024);
     let served = tokio::spawn(llm.serve_stream(server));
-    let body = r#"{"messages":[{"role":"user","content":"hi"}]}"#;
+    let [open, close] = [r#"{"messages":[{"role":"user","content":""#, r#""}]}"#];
+    let mut parts = vec![once(open), once("hi"), once(close)];
+    if long {
+        let rest = MAX_BODY - Parts::of(parts).len();
+        let text = times(&"x".repeat(1024), rest / 1024);
+        parts = vec![
+            once(open),
+            text,
+            once(&"y".repeat(2 + rest % 1024)),
+            once(close),
+        ];
+    }
+    let mut body = Parts::of(parts);
     let length = body.len();
     let head = format!("POST /v1/chat/completions HTTP/1.1\r\nContent-Length: {length}\r\n\r\n");
-    harness.write_all((head + body).as_bytes()).await.unwrap();
+    harness.write_all(head.as_bytes()).await.unwrap();
+    let mut piece = [0u8; 4096];
+    loop {
+        let mut buf = ReadBuf::new(&mut piece);
+        body.fill(&mut buf);
+        if buf.filled().is_empty() {
+            break;
+        }
+        harness.write_all(buf.filled()).await.unwrap();
+    }
     let mut start = [0u8; 12];
     harness.read_exact(&mut start).await.unwrap();
     started.wait().await;
@@ -351,10 +419,10 @@ async fn four_at_once() {
         held: Mutex::new(Some(held)),
     });
     let replies = (0..MAX_CONNECTIONS).map(|_| reply("text").0).collect();
-    let llm = broker(replies, Some(Arc::clone(&together)));
+    let llm = broker(replies, Some(Arc::clone(&together)), None);
     let started = Arc::new(Barrier::new(MAX_CONNECTIONS));
     let harnesses: Vec<_> = (0..MAX_CONNECTIONS)
-        .map(|_| tokio::spawn(exchange(Arc::clone(&llm), Arc::clone(&started))))
+        .map(|_| tokio::spawn(exchange(Arc::clone(&llm), Arc::clone(&started), false)))
         .collect();
     let _all = together.given.acquire_many(chats()).await.unwrap();
     // Turns for every task that has the last reply in hand, until it waits for its entry too.
@@ -383,6 +451,10 @@ fn peak_child_of_engine_replies() {
         }
         None => batch.as_str(),
     };
+    let (shape, recorded) = match shape.strip_suffix(RECORDED) {
+        Some(shape) => (shape, true),
+        None => (shape, false),
+    };
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -393,7 +465,16 @@ fn peak_child_of_engine_replies() {
         runtime.block_on(all).expect("the four chats never ended");
     } else {
         let (parts, status) = reply(shape);
-        let one = async { exchange(broker(vec![parts], None), Arc::new(Barrier::new(1))).await };
+        let one = async {
+            let (recording, _folder) = if recorded {
+                let (recording, folder) = recording().await;
+                (Some(recording), Some(folder))
+            } else {
+                (None, None)
+            };
+            let llm = broker(vec![parts], None, recording);
+            exchange(llm, Arc::new(Barrier::new(1)), recorded).await
+        };
         assert_eq!(
             runtime.block_on(one),
             format!("HTTP/1.1 {status}"),
@@ -452,6 +533,34 @@ fn rt_inf_08_four_whole_replies_are_held_in_bounded_memory() {
         added <= bound,
         "{added} KiB over the control's {control} KiB; the bound is {bound} KiB"
     );
+}
+
+/// Recording a chat as long as one may be, whose reply fills the cap, stays within the bound of a
+/// reply that is not recorded, and so within what ARCHITECTURE allows: a frame's sealed copy is
+/// freed before the reply is parsed. Measured: some 52 MiB of the 56, and 68 MiB with the sealed
+/// copy of the reply kept until then. As `sallyd` runs only: with the allocator's own defaults a
+/// process that has held a large buffer keeps what it frees, and a recorded chat adds 70 MiB there.
+#[test]
+fn rt_aud_08_a_recorded_chat_costs_no_more_memory_than_a_reply_may() {
+    let [bound, seen] = [BOUND, SEEN].map(|bytes| u64::try_from(bytes / 1024).unwrap());
+    let measure = |batch: &str| peak::measure_for(CHILD, batch, &SETTINGS, SYNCED);
+    let control = measure("short");
+    for shape in ["text", "escaped"] {
+        for used in ["", USED] {
+            let batch = format!("{shape}{RECORDED}{used}");
+            let added = measure(&batch).saturating_sub(control);
+            println!("{batch}: added {added} KiB of {bound} KiB");
+            // In a fresh process only: a used one could hold the reply where the buffer was.
+            assert!(
+                used == USED || added >= seen,
+                "{batch}: only {added} KiB were seen"
+            );
+            assert!(
+                added <= bound,
+                "{batch}: {added} KiB over the control's {control} KiB; the bound is {bound} KiB"
+            );
+        }
+    }
 }
 
 /// With the child variable already set to a batch the child accepts, the memory test still

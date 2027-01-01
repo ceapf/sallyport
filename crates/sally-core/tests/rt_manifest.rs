@@ -1593,7 +1593,7 @@ fn rt_man_04_data_can_leave_flags_coding_agent_and_web_research_but_not_chat_onl
 // ---- RT-MAN-05: launch summary disguise -------------------------------------------------------
 
 /// An accepted manifest that writes every setting the table below loosens at its default value,
-/// so each variant differs from it in exactly one value.
+/// so each variant differs from it in exactly one value ([`loosened_record`]'s in two).
 const LOOSEN_BASE: &str = "\
 filesystem:
   mounts:
@@ -1741,12 +1741,43 @@ fn loosened_images() -> [(&'static str, &'static str, String, String); 2] {
     ]
 }
 
-/// Every row of [`LOOSENED`] and [`loosened_images`].
+/// The base's text from its secrets to its audit section: a recorded session has no secrets.
+const SECRETS_TO_AUDIT: &str = "\
+secrets:
+  - name: GITHUB_TOKEN
+    inject: {host: api.github.com, header: Authorization, format: \"Bearer {value}\"}
+tools:
+  builtin: [fs_read]
+  mcp:
+    - {name: srv, command: [srv], env: {LOG_LEVEL: debug}}
+approvals:
+  timeout: 5m
+  max_pending: 5
+audit:
+  level: full
+";
+
+/// The row of `audit.record`. Its variant differs from the base in the secrets too, which the
+/// setting refuses.
+fn loosened_record() -> (&'static str, &'static str, String, String) {
+    let (_, kept) = SECRETS_TO_AUDIT
+        .split_once("tools:\n")
+        .expect("the base's tools follow its secrets");
+    (
+        "Audit.record",
+        SECRETS_TO_AUDIT,
+        format!("tools:\n{kept}  record: conversation\n"),
+        "records its conversation: all that the model is sent and says is kept".to_owned(),
+    )
+}
+
+/// Every row of [`LOOSENED`], [`loosened_images`] and [`loosened_record`].
 fn loosened_rows() -> Vec<(&'static str, &'static str, String, String)> {
     LOOSENED
         .iter()
         .map(|&(f, d, c, p)| (f, d, c.to_owned(), p.to_owned()))
         .chain(loosened_images())
+        .chain([loosened_record()])
         .collect()
 }
 
@@ -2577,8 +2608,9 @@ fn approvals_classes(a: &sally_core::manifest::Approvals, out: &mut Classed) {
 
 #[deny(unused_variables)]
 fn audit_classes(a: &sally_core::manifest::Audit, out: &mut Classed) {
-    let sally_core::manifest::Audit { level } = a;
+    let sally_core::manifest::Audit { level, record } = a;
     class(out, "Audit.level", level, Shown::WhenNotDefault);
+    class(out, "Audit.record", record, Shown::WhenNotDefault);
 }
 
 #[deny(unused_variables)]

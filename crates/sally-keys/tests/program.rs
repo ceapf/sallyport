@@ -7,9 +7,15 @@ use std::process::{Child, Command, Output, Stdio};
 
 const GREETING: &[u8] = b"sally-keys 1\n";
 
+const PROGRAM: &str = env!("CARGO_BIN_EXE_sally-keys");
+
 /// The program with `args`, over pipes and with nothing in its environment.
 fn start(args: &[&str]) -> Child {
-    Command::new(env!("CARGO_BIN_EXE_sally-keys"))
+    piped(PROGRAM, args)
+}
+
+fn piped(program: &str, args: &[&str]) -> Child {
+    Command::new(program)
         .args(args)
         .env_clear()
         .stdin(Stdio::piped())
@@ -32,23 +38,33 @@ fn core_limit(pid: u32) -> String {
     words[4..6].join(" ")
 }
 
-/// Once it has greeted, and so before it is given anything, no other process of the user can read
-/// it, and it leaves no core dump.
-#[test]
-fn it_is_hardened_before_it_greets() {
-    let mut child = start(&["make"]);
+/// `child`, once it has greeted.
+fn greeted(mut child: Child) -> Child {
     let mut greeting = [0; GREETING.len()];
     let from = child.stdout.as_mut().unwrap();
     from.read_exact(&mut greeting).unwrap();
     assert_eq!(greeting, GREETING);
+    child
+}
+
+/// Once it has greeted, and so before it is given anything, no other process of the user can read
+/// it, and it leaves no core dump: the limit is 1, soft and hard, and 0 where the hard limit was
+/// that already.
+#[test]
+fn it_is_hardened_before_it_greets() {
+    let child = greeted(start(&["make"]));
     assert!(!readable(child.id()), "another process can read it");
-    assert_eq!(core_limit(child.id()), "0 0");
-    // Control: a process that does nothing of the kind. Where the hard limit of core dumps is 0
-    // already, this test cannot tell and fails.
+    assert_eq!(core_limit(child.id()), "1 1");
+    let none = greeted(piped("prlimit", &["--core=0:0", PROGRAM, "make"]));
+    assert!(!readable(none.id()), "another process can read it");
+    assert_eq!(core_limit(none.id()), "0 0");
+    // Control: a process that does nothing of the kind. Where the hard limit of core dumps is 1 or
+    // less already, this test cannot tell and fails.
     let plain = Command::new("cat").stdin(Stdio::piped()).spawn().unwrap();
     assert!(readable(plain.id()));
-    assert_ne!(core_limit(plain.id()), "0 0", "the hard limit is 0 here");
-    for mut c in [child, plain] {
+    let own = core_limit(plain.id());
+    assert!(!["0 0", "1 1", "0 1"].contains(&own.as_str()), "{own}");
+    for mut c in [child, none, plain] {
         drop(c.stdin.take());
         c.wait().unwrap();
     }

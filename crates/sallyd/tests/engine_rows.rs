@@ -86,6 +86,7 @@ async fn served_within(x: &Lx, context: u32) -> (Arc<Registry>, SessionInfo) {
             ..Limits::default()
         },
         harness: None,
+        recording: None,
     };
     let reg = registry(x);
     let s = start(x, &reg, m).await.unwrap();

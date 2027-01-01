@@ -115,7 +115,8 @@ async fn rt_sec_07_no_entry_of_a_session_confirms_a_guess_of_a_content() {
         AuditLevel::Full,
     );
     let task = Task::parse(TASK).unwrap();
-    let begun = started(&rec, "m", "sp-1", &json!({"kind": "library"}), Some(&task));
+    let (model, kept) = (json!({"kind": "library"}), json!({"kind": "none"}));
+    let begun = started(&rec, "m", "sp-1", &model, &kept, Some(&task));
     assert!(rec.append(begun).await);
     let r = rig(super::Opts {
         handler: Arc::new(|_| {

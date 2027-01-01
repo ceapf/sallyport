@@ -42,6 +42,7 @@ fn asked(x: &Lx, task: &str) -> ModelStart {
         cpus: Cpus::from_millis(1000),
         limits: Limits::default(),
         harness: Some(HarnessStart::of(Task::parse(task).unwrap()).0),
+        recording: None,
     }
 }
 

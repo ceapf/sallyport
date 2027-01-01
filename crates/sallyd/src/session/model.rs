@@ -24,7 +24,8 @@
 //! `harness-exit`.
 //!
 //! From then on the loss of the engine ends the session `model-lost`: its backend told of one
-//! ([`Loss`]), or the engine ended by itself. Nothing starts another.
+//! ([`Loss`]), or the engine ended by itself. Nothing starts another. A recorded session ends too
+//! once a chat cannot be recorded: `record-failed` or `record-full` ([`RecordFault`]).
 
 use std::sync::Arc;
 
@@ -49,6 +50,7 @@ use crate::egress::net::bind;
 use crate::llm::engine::{Engine, Limits, Loss};
 use crate::llm::schema::SchemaLimits;
 use crate::llm::server::{Llm, Settings};
+use crate::recording::{RecordFault, Recording, RecordingStart};
 use crate::rpc::chat::HostChat;
 use crate::rpc::listen::Handle;
 use crate::rpc::record::Recorder;
@@ -80,6 +82,9 @@ pub struct ModelStart {
     /// Here, so that no session without a model of the library has one: the memory sum counts it
     /// with the model's.
     pub harness: Option<HarnessStart>,
+    /// What the recording of the session's conversation takes, for a manifest that asks for one,
+    /// and for no other. Here, since only a session with a model of the library can be recorded.
+    pub recording: Option<RecordingStart>,
 }
 
 /// What the start of a session's model takes from the session.
@@ -97,6 +102,9 @@ pub(super) struct ModelSession {
     pub(super) agent: Arc<SessionAgent>,
     /// The session's audit handle.
     pub(super) record: Recorder,
+    /// The recording of its conversation, if it is recorded, and what tells of the fault that ends
+    /// that.
+    pub(super) recording: Option<(Recording, mpsc::Receiver<RecordFault>)>,
     /// Closed, then stopped, by the session's stop.
     pub(super) ops: Ops,
     pub(super) crash: CrashReporter,
@@ -113,6 +121,8 @@ pub(super) struct Serve {
     uid: u32,
     crash: CrashReporter,
     lost: mpsc::Receiver<Loss>,
+    /// The fault of the session's recording, if it has one.
+    fault: Option<mpsc::Receiver<RecordFault>>,
     /// Answered once it is served; dropped when the session is ending.
     taken: oneshot::Sender<()>,
 }
@@ -122,9 +132,21 @@ pub(super) struct Serving {
     server: Arc<Llm<Engine<InstanceSocket>>>,
     handle: Handle,
     lost: mpsc::Receiver<Loss>,
+    fault: Option<mpsc::Receiver<RecordFault>>,
 }
 
 impl Serving {
+    /// Resolves once the session's recording has ended by a fault; never for a session that is not
+    /// recorded.
+    async fn unrecorded(fault: &mut Option<mpsc::Receiver<RecordFault>>) -> RecordFault {
+        if let Some(fault) = fault
+            && let Some(fault) = fault.recv().await
+        {
+            return fault;
+        }
+        std::future::pending().await
+    }
+
     /// What the session's stop takes: the listener to shut down, and the loss that may still be
     /// told. With `loss` the stop follows a loss, which the chats it cuts then name.
     pub(super) fn ending(self, loss: Option<Loss>) -> (Handle, mpsc::Receiver<Loss>) {
@@ -167,13 +189,15 @@ impl Model {
             handle: Arc::clone(&s.server).listen(s.llm_sock, s.uid, s.crash),
             server: s.server,
             lost: s.lost,
+            fault: s.fault,
         });
         let _ = s.taken.send(());
     }
 
-    /// Resolves once the engine of a served model is lost, or the harness has ended by itself; the
-    /// engine's loss when both are known. An engine that is not served yet is its start's to
-    /// report, and so is a harness whose connections are not taken.
+    /// Resolves once the engine of a served model is lost, a chat with it could not be recorded, or
+    /// the harness has ended by itself; the first of these that is known, in this order. An engine
+    /// that is not served yet is its start's to report, and so is a harness whose connections are
+    /// not taken.
     pub(super) async fn ended(&mut self) -> Ended {
         let Self {
             instance,
@@ -190,8 +214,9 @@ impl Model {
             tokio::select! {
                 // The backend's word first: it saw more than an end.
                 biased;
-                Some(loss) = s.lost.recv() => loss,
-                () = i.over() => Loss::Gone,
+                Some(loss) = s.lost.recv() => Ended::Lost(loss),
+                fault = Serving::unrecorded(&mut s.fault) => Ended::Record(fault),
+                () = i.over() => Ended::Lost(Loss::Gone),
             }
         };
         let exited = async {
@@ -205,7 +230,7 @@ impl Model {
         };
         tokio::select! {
             biased;
-            loss = lost => Ended::Lost(loss),
+            ended = lost => ended,
             () = exited => Ended::Harness,
         }
     }
@@ -215,6 +240,8 @@ impl Model {
 pub(super) enum Ended {
     /// The engine of the served model was lost: its backend told of it, or it ended.
     Lost(Loss),
+    /// The recording: a frame could not be written, or the next chat might not fit.
+    Record(RecordFault),
     /// The harness ended.
     Harness,
 }
@@ -245,6 +272,7 @@ impl From<StartError> for Failed {
 struct Ready {
     engine: Engine<InstanceSocket>,
     lost: mpsc::Receiver<Loss>,
+    fault: Option<mpsc::Receiver<RecordFault>>,
     settings: Settings,
 }
 
@@ -320,7 +348,7 @@ impl Registry {
     /// The instance, its sockets, then the harness and its output if one was asked for.
     async fn bring_up(
         &self,
-        s: ModelSession,
+        mut s: ModelSession,
         mut m: ModelStart,
         left: &ClientLeft,
     ) -> Result<(), Failed> {
@@ -342,7 +370,8 @@ impl Registry {
             (request, (side, client))
         });
         let (harness, output) = harness.unzip();
-        let ready = self.engine_ready(&s, m).await?;
+        let recording = s.recording.take();
+        let ready = self.engine_ready(&s, m, recording).await?;
         let taking = self.serve_sockets(s, ready, output).await?;
         let (Some(harness), Some(taking)) = (harness, taking) else {
             return Ok(());
@@ -370,8 +399,17 @@ impl Registry {
         }
     }
 
-    /// The session's instance launched and handed to its supervisor, and its engine ready.
-    async fn engine_ready(&self, s: &ModelSession, m: ModelStart) -> Result<Ready, Failed> {
+    /// The session's instance launched and handed to its supervisor, and its engine ready. With a
+    /// `recording` the engine's backend writes every chat to it, and the session serves whole
+    /// replies only: both come from this one value.
+    async fn engine_ready(
+        &self,
+        s: &ModelSession,
+        m: ModelStart,
+        recording: Option<(Recording, mpsc::Receiver<RecordFault>)>,
+    ) -> Result<Ready, Failed> {
+        let (recording, fault) = recording.unzip();
+        let streams = recording.is_none();
         // Its digest, not the name its file had when it was imported.
         let name = m.model.entry().digest().as_hex().to_owned();
         let stopped = || StartError::Stopped { id: s.sid.clone() };
@@ -394,7 +432,9 @@ impl Registry {
             .await
             .map_err(StartError::Launch)?;
         let socket_of = instance.socket(self.p.ids);
-        let (engine, lost) = Engine::begin(socket_of, name.clone(), m.limits, s.crash.clone());
+        let crash = s.crash.clone();
+        let (engine, lost) =
+            Engine::begin_recorded(socket_of, name.clone(), m.limits, crash, recording);
         // Refused: the session is ending. The handle comes back, and its drop stops the instance.
         self.attach_instance(instance)
             .await
@@ -409,10 +449,12 @@ impl Registry {
             model: name,
             context: m.size.context.into(),
             schemas: SchemaLimits::default(),
+            streams,
         };
         Ok(Ready {
             engine,
             lost,
+            fault,
             settings,
         })
     }
@@ -462,6 +504,7 @@ impl Registry {
             uid,
             crash: s.crash,
             lost: ready.lost,
+            fault: ready.fault,
             taken,
         }));
         let requests = self.requests(&sid).ok_or_else(stopped)?;

@@ -33,7 +33,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use sally_core::audit::{Actor, AuditError, NewEntry};
-use sally_core::manifest::{AuditLevel, ByteSize, Validated, ValidatedManifest};
+use sally_core::manifest::{AuditLevel, AuditRecord, ByteSize, Validated, ValidatedManifest};
 use sally_proto::{ModelKind, SessionModel};
 use serde_json::{Value, json};
 use tokio::sync::RwLock;
@@ -41,6 +41,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
 use super::accepted;
+use super::alone::{Claimed, Claims, NotAlone, beside};
 use super::cause::{ClientLeft, ended_by, ends_unstarted};
 use super::exit::Exit;
 use super::instance::{Message, RoleLeft, in_stop_order};
@@ -59,6 +60,7 @@ use crate::egress::net::bind;
 use crate::llm::engine::{Engine, Loss};
 use crate::llm::scripted::Script;
 use crate::oplog::Oplog;
+use crate::recording::{self, BeginError, Recording};
 use crate::rpc::agent::Agent;
 use crate::rpc::chat::HostChat;
 use crate::rpc::drive::{CallFn, Driver};
@@ -158,6 +160,13 @@ pub enum StartError {
     /// was made.
     #[error(transparent)]
     StuckThreads(StuckThreads),
+    /// A recorded session runs alone; nothing of this one was made.
+    #[error(transparent)]
+    Alone(NotAlone),
+    /// The manifest asks for a recording and the start brings no key for one, or the other way
+    /// round: a create is refused over that before it gets here. Nothing of the session was made.
+    #[error("the manifest's audit.record and the start disagree on a recording")]
+    NotAsked,
     /// No session id could be drawn.
     #[error("session id: {0}")]
     Id(#[source] io::Error),
@@ -231,6 +240,16 @@ pub enum StartError {
         #[source]
         source: NotTaken,
     },
+    /// The file of the session's recording could not be made: the workspace was stopped, and no
+    /// `session.start` was written.
+    #[error("the session's recording: {source}")]
+    Recording {
+        /// The session the start minted; the refusal names it.
+        id: String,
+        /// Why.
+        #[source]
+        source: BeginError,
+    },
     /// The session's end began while it started, for a reason of its own (a stop by id,
     /// `runtime.timeout`, `sallyd`'s stop). Its log names it, and says whether its stop
     /// succeeded; with nothing launched, the operational log does.
@@ -300,6 +319,9 @@ pub(super) struct Live {
     /// The host's door to its model, once its engine is served; none beside a harness.
     chat: Option<Arc<HostChat<Engine<InstanceSocket>>>>,
     requests: mpsc::Sender<Message>,
+    /// Its place among the sessions, given back once it is not listed any more: nothing of it is
+    /// left then.
+    _claimed: Claimed,
 }
 
 /// A stop request on its way: the session id and where its answer comes.
@@ -317,6 +339,8 @@ pub struct Registry {
     /// Held shared by every start from before its `closing` check to its insertion, and once
     /// exclusively by [`Registry::shutdown`] after setting `closing`: no start slips past it.
     starts: RwLock<()>,
+    /// Who lives beside whom: a recorded session lives alone.
+    claims: Claims,
 }
 
 impl std::fmt::Debug for Registry {
@@ -334,6 +358,7 @@ impl Registry {
             live: Mutex::new(HashMap::new()),
             closing: OnceLock::new(),
             starts: RwLock::new(()),
+            claims: Claims::default(),
         })
     }
 
@@ -500,7 +525,7 @@ impl Registry {
         left: ClientLeft,
     ) -> Result<SessionInfo, StartError> {
         let (shown, recorded) = (source.shown(), source.recorded());
-        let (script, model) = match source {
+        let (script, mut model) = match source {
             ChatSource::None => (None, None),
             ChatSource::Script(s) => (Some(s), None),
             ChatSource::Model(m) => (None, Some(*m)),
@@ -509,6 +534,15 @@ impl Registry {
         if let Some(reason) = self.cause(&left, None) {
             return Err(unlaunched(reason, None));
         }
+        let recording = model.as_mut().and_then(|m| m.recording.take());
+        let asks = validated.manifest.manifest().audit.record == AuditRecord::Conversation;
+        if asks != recording.is_some() {
+            return Err(StartError::NotAsked);
+        }
+        let claimed = self.claims.take(asks).map_err(StartError::Alone)?;
+        // A start that failed gave its claim back, and is among these until its containers are gone.
+        let unconfirmed = self.p.launcher.unconfirmed_containers();
+        beside(&unconfirmed, asks).map_err(StartError::Alone)?;
         // Once, before anything of the session exists. Without a model it has one container, whose
         // memory the validation bounded: a harness comes with a model only (`ModelStart`).
         if let Some(m) = &model {
@@ -557,17 +591,35 @@ impl Registry {
         // workspace's backstop counts from.
         let deadline = running.init_at() + timeout;
         if let Some(reason) = ends_unstarted(self.cause(&left, Some(deadline))) {
-            let stop = self.discard(running, &v.name, reason).await;
+            let stop = self.discard(running, &v.name, reason, claimed).await;
             return Err(ended(reason, sid, stop));
         }
         let exit = match Exit::watch(running.init_dir()) {
             Ok(x) => x,
             Err(source) => {
-                self.discard(running, &v.name, StopReason::StartFailed)
+                self.discard(running, &v.name, StopReason::StartFailed, claimed)
                     .await;
                 return Err(StartError::Exited { id: sid, source });
             }
         };
+        // The file is there, and synced, before `session.start` says that there is a recording.
+        let kept = recording::started(recording.as_ref());
+        let recording = match recording {
+            None => None,
+            Some(start) => {
+                let folder = running.paths().data_root().to_owned();
+                let log = self.p.oplog.clone();
+                match Recording::begin(folder, sid.clone(), start, log).await {
+                    Ok(begun) => Some(begun),
+                    Err(source) => {
+                        self.discard(running, &v.name, StopReason::StartFailed, claimed)
+                            .await;
+                        return Err(StartError::Recording { id: sid, source });
+                    }
+                }
+            }
+        };
+        let (recording, fault) = recording.unzip();
         // The handle's own tracker, so losing the handle closes what every server below admits.
         let ops = running.ops();
         // The session's one audit handle: its stop seals it with `session.stop`.
@@ -592,7 +644,7 @@ impl Registry {
         let task = model.as_ref().and_then(|m| m.harness.as_ref());
         let task = task.map(|h| &h.task);
         let harness = task.is_some();
-        let begun = accepted::started(&record, &v.name, running.name(), &recorded, task);
+        let begun = accepted::started(&record, &v.name, running.name(), &recorded, &kept, task);
         if let Err(e) = self.audit(&sid, begun, level).await {
             self.p
                 .oplog
@@ -604,7 +656,7 @@ impl Registry {
                 .args(json!({"reason": StopReason::StartFailed.as_str(), "in_flight": 0}));
             record.ends_for(StopReason::StartFailed.as_str());
             let _ = record.seal(stop, Duration::ZERO).await;
-            self.discard(running, &v.name, StopReason::StartFailed)
+            self.discard(running, &v.name, StopReason::StartFailed, claimed)
                 .await;
             return Err(e);
         }
@@ -621,6 +673,7 @@ impl Registry {
                 deadline,
                 agent: Arc::clone(&agent),
                 record: record.clone(),
+                recording: recording.clone().zip(fault),
                 ops: ops.clone(),
                 crash: crash.clone(),
             };
@@ -656,11 +709,13 @@ impl Registry {
                 harness,
                 chat: None,
                 requests: tx.clone(),
+                _claimed: claimed,
             },
         );
         let s = Supervised {
             sid: sid.clone(),
             record,
+            recording,
             timeout,
             deadline,
             running,
@@ -754,6 +809,7 @@ impl Registry {
         running: Running,
         manifest: &str,
         reason: StopReason,
+        claimed: Claimed,
     ) -> StopOutcome {
         let sid = running.paths().id().as_str().to_owned();
         let container = running.name().to_owned();
@@ -800,6 +856,7 @@ impl Registry {
                 harness: false,
                 chat: None,
                 requests: tx,
+                _claimed: claimed,
             },
         );
         let this = Arc::clone(self);
@@ -1037,6 +1094,12 @@ impl crate::rpc::control_methods::SessionSet for Arc<Registry> {
         Registry::has_harness(self, id)
     }
 
+    fn may_start(&self, recorded: bool) -> Result<(), NotAlone> {
+        // As in the start: a start that fails is among the second before it leaves the first.
+        self.claims.look(recorded)?;
+        beside(&self.p.launcher.unconfirmed_containers(), recorded)
+    }
+
     fn chat(&self, id: &str) -> Option<Arc<HostChat<Engine<InstanceSocket>>>> {
         Registry::chat(self, id)
     }
@@ -1208,6 +1271,7 @@ mod tests {
                 harness: false,
                 chat: None,
                 requests,
+                _claimed: Claims::default().take(false).unwrap(),
             },
         )]);
         assert_eq!(

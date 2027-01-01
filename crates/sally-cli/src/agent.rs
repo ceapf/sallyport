@@ -7,8 +7,9 @@
 //!    the manifest's own `model.ref` (`pick.rs`).
 //! 2. The launch asks for consent as every launch does. The model's name, its digest and the digest
 //!    of its chat templates are among the lines, and so is where this session's approvals are
-//!    answered. A given `--accept-manifest` covers the manifest's text and both digests
-//!    ([`crate::consent::accept_value`]).
+//!    answered and, for a run that is recorded, the start of the SHA-256 of the key that its
+//!    recording is locked for. A given `--accept-manifest` covers the manifest's text and both
+//!    digests ([`crate::consent::accept_value`]), and not that key.
 //! 3. The session is started with those two digests and with the task, bound to this connection:
 //!    Ctrl-C ends `sally`, and with its connection the session.
 //! 4. What the harness prints is shown as it comes, marked on a terminal as far as
@@ -35,9 +36,10 @@ use std::path::Path;
 
 use sally_core::model::hash::Digest;
 use sally_proto::{
-    Changes, MAX_TASK_BYTES, Session, SessionEnded, Source, Stream, is_task, method, notification,
+    Changes, MAX_TASK_BYTES, RecordingParams, Session, SessionEnded, Source, Stream, is_task,
+    method, notification,
 };
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use crate::approve::Tty;
 use crate::client::{Client, Decoded, Error};
@@ -48,6 +50,8 @@ use crate::consent::{
 use crate::local::{Files, review, unshowable, validated};
 use crate::marked::check_width;
 use crate::pick::{Chosen, STARTING, asked_for, choose, say_context};
+use crate::recording::keys::PublicKey;
+use crate::recording::session::{FindProgram, Locks, key_for, key_line, locks_for};
 use crate::streams::{NOT_CLEAN, OwnLines, Shown, Sizes, Streams};
 use crate::{EXIT_FAILED, EXIT_OK, EXIT_REFUSED, clean};
 
@@ -73,6 +77,8 @@ pub struct Ask<'a, 't, 's> {
     pub task: &'a str,
     /// What the validation of the manifest reads.
     pub files: Files<'a>,
+    /// What finds `sally-keys`, for a manifest that asks for a recording.
+    pub keys: FindProgram<'a>,
     /// The terminal the question is asked on, when stdin is one and `/dev/tty` opened.
     pub terminal: Option<&'a mut Tty<'t>>,
     /// The sizes of `sally`'s two streams.
@@ -101,6 +107,9 @@ fn launched(
     let wanted = &read.valid.manifest.manifest().model;
     let asked = asked_for(&wanted.reference, ask.model)
         .map_err(|why| refused(&format!("{why}; not started"), o))?;
+    // Before the question: a run that cannot be recorded is not asked about.
+    let locks = locks_for(read.valid.manifest.manifest(), ask.files.config, ask.keys)
+        .map_err(|why| not_recorded(&why, o))?;
     let mut c = connect().map_err(|e| failed(&e, &mut *o.err))?;
     let model = choose(&mut c, &asked, o)?;
     let covers = Covers::Model {
@@ -109,13 +118,15 @@ fn launched(
     };
     consent(
         &read,
-        &besides(&model),
+        &besides(&model, locks.as_ref().map(|l| &l.public)),
         &covers,
         accept.as_ref(),
         ask.terminal,
         o.err,
     )?;
-    let session = start(&mut c, &read.text, &model, ask.task, o)?;
+    let recording = locks.as_ref().map(Locks::member).transpose();
+    let recording = recording.map_err(|why| not_recorded(&why, o))?;
+    let session = start(&mut c, &read.text, &model, ask.task, recording, o)?;
     say_context(&session, wanted.context, o);
     Ok(follow(&mut c, &session.id, ask.sizes, o))
 }
@@ -124,6 +135,12 @@ fn launched(
 fn refused(why: &str, o: &mut Out<'_>) -> u8 {
     let _ = writeln!(o.err, "sally: {why}");
     EXIT_REFUSED
+}
+
+/// Says `why` the run cannot be recorded on `o`: the exit code of a run that failed.
+fn not_recorded(why: &str, o: &mut Out<'_>) -> u8 {
+    let _ = writeln!(o.err, "sally: {}; not started", clean::line(why).text);
+    EXIT_FAILED
 }
 
 /// Whether `task` is one that `sallyd` gives a harness; if not, says so on `o`, with the exit code.
@@ -147,28 +164,43 @@ fn check_widths(ask: &mut Ask<'_, '_, '_>, asks: bool, o: &mut Out<'_>) -> Resul
     ask.sizes.check(o.err)
 }
 
-/// The lines of a run's block that its manifest does not give.
-fn besides(model: &Chosen) -> Vec<String> {
+/// The lines of a run's block that its manifest does not give; `key` is what its recording is
+/// locked for, if it is recorded.
+fn besides(model: &Chosen, key: Option<&PublicKey>) -> Vec<String> {
     let mut lines = model.lines("Runs with the model");
+    lines.extend(key.map(key_line));
     lines.push(APPROVALS.to_owned());
     lines
 }
 
-/// Starts the session of the manifest `text` with `model`, and its harness with `task`.
+/// Starts the session of the manifest `text` with `model`, and its harness with `task`; with what
+/// its `recording` needs, if it is recorded.
 fn start(
     c: &mut Client,
     text: &str,
     model: &Chosen,
     task: &str,
+    recording: Option<RecordingParams>,
     o: &mut Out<'_>,
 ) -> Result<Session, u8> {
     let _ = writeln!(o.err, "{STARTING}");
-    let params = json!({
+    let mut params = json!({
         "manifest": text,
         "lifetime": "connection",
         "model": model.params(),
         "harness": { "task": task },
     });
+    if let Some(r) = recording {
+        // Moved, not copied: the request wipes each text of its parameters.
+        params["recording"] = Value::Object(Map::from_iter([
+            ("key".to_owned(), Value::String(r.key)),
+            ("locked".to_owned(), Value::String(r.locked)),
+            (
+                "public_key_sha256".to_owned(),
+                Value::String(r.public_key_sha256),
+            ),
+        ]));
+    }
     call(c, method::SESSIONS_CREATE, params).map_err(|e| failed(&e, &mut *o.err))
 }
 
@@ -364,7 +396,7 @@ fn nothing_else(c: &mut Client) -> Result<(), Error> {
 /// `sally manifest summary <file> --model <name|sha256>`: the manifest's summary, as without the
 /// flag, then the lines that a run with that model adds to its block, then, last, `accept <hex>`:
 /// what `sally run`'s `--accept-manifest` takes. A block with a line that cannot be shown has no
-/// value.
+/// value, and neither has a manifest that asks for a recording while no key for one is configured.
 pub fn summary(
     connect: impl FnOnce() -> Result<Client, Error>,
     path: &Path,
@@ -386,10 +418,15 @@ fn summarized(
     let (text, valid, env) = validated(path, files, o)?;
     let reference = &valid.manifest.manifest().model.reference;
     let asked = asked_for(reference, Some(model)).map_err(|why| refused(why, o))?;
+    // As for the run: one with no key for its recording has no value that accepts it.
+    let key = key_for(valid.manifest.manifest(), files.config).map_err(|why| {
+        let _ = writeln!(o.err, "sally: {}", clean::line(&why).text);
+        EXIT_FAILED
+    })?;
     let mut c = connect().map_err(|e| failed(&e, &mut *o.err))?;
     let model = choose(&mut c, &asked, o)?;
     review(&valid, &env, o.err);
-    let more = besides(&model);
+    let more = besides(&model, key.as_ref());
     let block = block_with(&valid, &more);
     let mut p = Printer::new(o);
     p.text(&sally_core::manifest::summary(&valid.manifest));
@@ -400,6 +437,9 @@ fn summarized(
         return Ok(unshowable(p.o.err, &dirty));
     }
     p.line(&["The value below accepts this text, this model and its templates. It does not cover the task."]);
+    if key.is_some() {
+        p.line(&["It does not cover the key for the recording."]);
+    }
     let value: Digest = accept_value(&text, &model.digest, &model.templates);
     p.line(&["accept ", value.as_hex()]);
     Ok(p.code())

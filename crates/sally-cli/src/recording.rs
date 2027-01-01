@@ -1,6 +1,7 @@
 //! `sally recording setup`: has `sally-keys` make the owner's key pair for recordings of a session's
 //! conversation ([`program`]), puts the public half into `config.toml` and the private half, locked
-//! with a passphrase, into a new file that the user names. Nothing is recorded yet.
+//! with a passphrase, into a new file that the user names. What a recorded session's create takes
+//! from it is in [`session`].
 //!
 //! It leaves both halves or neither. The private half is written first and tried, by opening a
 //! sample with its file; only a pair that works is configured, and when it cannot be, the file goes
@@ -23,6 +24,7 @@ use crate::{EXIT_FAILED, EXIT_OK, EXIT_REFUSED, clean};
 
 pub mod keys;
 pub mod program;
+pub mod session;
 
 use keys::{PublicKey, SessionKey};
 use program::{MAX_FILE_BYTES, Pair, Program, ProgramError};
@@ -60,7 +62,8 @@ pub fn setup(s: Setup<'_>, o: &mut Out<'_>) -> u8 {
          private key: {}, locked with your passphrase\n\
          Write the SHA-256 down, and keep this file off this computer: a lost key means lost \
          recordings, and so does a lost passphrase.\n\
-         Nothing is recorded yet: there is no command for it.",
+         A run is recorded when its manifest has `audit.record: conversation`. No command opens a \
+         recording yet.",
         public.fingerprint(),
         shown(config),
         shown(key_file),
@@ -359,4 +362,4 @@ fn read_key_file(path: &Path) -> Result<Vec<u8>, String> {
 
 #[cfg(test)]
 #[path = "recording_tests.rs"]
-mod tests;
+pub(crate) mod tests;

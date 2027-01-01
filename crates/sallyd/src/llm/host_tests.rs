@@ -9,9 +9,10 @@ use std::time::Duration;
 
 use super::*;
 use crate::approvals::Client;
+use crate::llm::body;
 use crate::llm::server::{BURST, BackendError, StreamItem};
 use crate::rpc::listen::Server as _;
-use crate::rpc::testkit::{FakeModel, Sink, WAIT, event, joined, llm_of, recorder};
+use crate::rpc::testkit::{FakeModel, Sink, WAIT, event, joined, llm_of, llm_with, recorder};
 
 const CLIENT: Client = Client { uid: 1000, pid: 7 };
 
@@ -446,6 +447,27 @@ async fn rt_inf_10_a_hosts_refused_body_is_denied_and_marked() {
     assert_eq!(entry["client"], json!({"uid": 1000, "pid": 7}));
     assert_eq!(f.fake.seen.lock().unwrap().len(), 1);
     served(2).await;
+}
+
+/// A chat from the host is always streamed, so a server that serves whole replies only refuses it
+/// by name, and asks nothing. Control: `a_refused_body_is_denied_and_marked`, whose last chat is
+/// answered by a server that serves both.
+#[tokio::test]
+async fn a_hosts_chat_is_refused_where_no_stream_is_served() {
+    let f = fx();
+    let whole_only = Fx {
+        llm: llm_with(&f.fake, f.door.record().clone(), false),
+        ..f
+    };
+    let (end, texts) = whole_only.chat("hi").await;
+    assert_eq!((end, texts.len()), (HostEnd::Refused("no-stream"), 0));
+    assert_eq!(whole_only.sink.events(), ["llm.deny"]);
+    let entry = whole_only.sink.last("llm.deny");
+    assert_eq!(
+        (&entry["reason"], &entry["field"]),
+        (&json!("no-stream"), &json!("stream"))
+    );
+    assert!(whole_only.fake.seen.lock().unwrap().is_empty());
 }
 
 /// A refusal whose `llm.deny` cannot be written is not told. Control:

@@ -22,8 +22,8 @@ use std::path::Path;
 
 use super::host::HostPattern;
 use super::types::{
-    Approvals, AuditLevel, BuiltinTool, FetchWrites, Manifest, McpApproval, McpServer, MountMode,
-    Network, NetworkMode, Runtime, ShellPolicy,
+    Approvals, AuditLevel, AuditRecord, BuiltinTool, FetchWrites, Manifest, McpApproval, McpServer,
+    MountMode, Network, NetworkMode, Runtime, ShellPolicy,
 };
 use super::validate::{EgressRule, ResolvedMount, ValidatedManifest, data_can_leave};
 use crate::text;
@@ -561,6 +561,15 @@ fn runtime_lines(m: &Manifest) -> Vec<String> {
         AuditLevel::Actions => Some(
             "is audited at reduced detail (every action, connection, intercepted HTTP request \
              line and file read is still recorded; inference response metadata is not)."
+                .to_owned(),
+        ),
+    });
+    lines.extend(match m.audit.record {
+        AuditRecord::None => None,
+        AuditRecord::Conversation => Some(
+            "records its conversation: all that the model is sent and says is kept on this \
+             computer, locked for the key in your configuration. The audit log and staged files \
+             are not locked."
                 .to_owned(),
         ),
     });

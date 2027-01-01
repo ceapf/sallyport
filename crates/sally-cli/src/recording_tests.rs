@@ -11,10 +11,10 @@ const FILE: &str = "file";
 
 /// A private folder under the target folder: every folder above a `config.toml` is checked, and
 /// `/tmp` would fail.
-struct Scratch(PathBuf);
+pub(crate) struct Scratch(PathBuf);
 
 impl Scratch {
-    fn new(tag: &str) -> Self {
+    pub(crate) fn new(tag: &str) -> Self {
         let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/recording-unit");
         std::fs::create_dir_all(&base).unwrap();
         let base = std::fs::canonicalize(&base).unwrap();
@@ -33,20 +33,31 @@ impl Scratch {
     }
 
     /// The stand-in for `sally-keys` answers with `answer` from now on.
-    fn answering(&self, answer: &str) {
+    pub(crate) fn answering(&self, answer: &str) {
         keys_program(&self.0.join("bin"), answer);
     }
 
-    fn program(&self) -> Program {
+    pub(crate) fn program(&self) -> Program {
         Program::in_folder(&self.0.join("bin"))
     }
 
+    /// What the stand-in was given for `step`, the last time.
+    pub(crate) fn given(&self, step: &str) -> Vec<u8> {
+        std::fs::read(self.0.join("bin").join(step)).unwrap()
+    }
+
+    /// Its configuration has `key`.
+    pub(crate) fn configure(&self, key: &str) {
+        let text = format!("[recording]\npublic_key = \"{key}\"\n");
+        self.put(&self.config(), &text);
+    }
+
     /// The steps the stand-in was started for.
-    fn steps(&self) -> String {
+    pub(crate) fn steps(&self) -> String {
         std::fs::read_to_string(self.0.join("bin/args")).unwrap_or_default()
     }
 
-    fn config(&self) -> PathBuf {
+    pub(crate) fn config(&self) -> PathBuf {
         self.0.join("conf/config.toml")
     }
 
@@ -137,6 +148,13 @@ fn good(s: &Scratch) -> Did {
     set_up(s, &s.key(), &[Ok(PASS), Ok(PASS)], || {})
 }
 
+/// What a setup in `s` that goes well prints.
+pub(crate) fn printed_by_setup(s: &Scratch) -> String {
+    let did = good(s);
+    assert_eq!(did.code, EXIT_OK, "{}", did.err);
+    did.out
+}
+
 fn configured(s: &Scratch) -> PublicKey {
     let key = read_config(&s.config()).unwrap().recording.public_key;
     PublicKey::parse(&key.unwrap()).unwrap()
@@ -166,7 +184,7 @@ fn a_setup_leaves_a_pair_that_works() {
         &s.key().display().to_string(),
         "keep this file off this computer",
         "a lost key means lost recordings",
-        "Nothing is recorded yet",
+        "when its manifest has `audit.record: conversation`",
     ] {
         assert!(did.out.contains(said), "{said}: {}", did.out);
     }

@@ -1,16 +1,14 @@
 //! What `sally` itself holds of the keys for recordings: the public half as the text it is in
 //! `config.toml`, and a session's key. What is done with them is `sally-keys`' part
-//! ([`super::program`]). No command makes a recording yet.
+//! ([`super::program`]).
 
 use std::fmt;
 
 use rustix::rand::{GetRandomFlags, getrandom};
-use sally_core::config::is_recording_key;
+use sally_core::config::{is_recording_key, recording_key_fingerprint};
 use sally_core::model::hash::Digest;
 use sally_core::secrets::Secret;
 use zeroize::Zeroizing;
-
-use crate::consent::digest;
 
 /// The length of a session's key.
 pub const SESSION_KEY_BYTES: usize = 32;
@@ -35,7 +33,7 @@ impl PublicKey {
     /// The SHA-256 of the text.
     #[must_use]
     pub fn fingerprint(&self) -> Digest {
-        digest(&self.0)
+        recording_key_fingerprint(&self.0)
     }
 }
 
@@ -69,7 +67,8 @@ impl SessionKey {
     }
 
     /// The key that `bytes` are.
-    pub(super) fn of(bytes: &[u8; SESSION_KEY_BYTES]) -> Self {
+    #[must_use]
+    pub fn of(bytes: &[u8; SESSION_KEY_BYTES]) -> Self {
         // From the slice straight into the box: no copy on the stack that nothing wipes.
         Self(Secret::new(Box::from(bytes.as_slice())))
     }

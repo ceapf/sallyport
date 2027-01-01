@@ -8,7 +8,8 @@ use super::*;
 use crate::approve::{GUTTER, Size, layout};
 use crate::consent::{QUESTION, digest};
 use crate::marked::SizeOf;
-use crate::testkit::{Fake, noting};
+use crate::recording::tests::{Scratch, printed_by_setup};
+use crate::testkit::{Fake, STAND_IN_KEY, noting};
 
 type Reply = (Vec<Value>, Result<Value, Value>);
 
@@ -124,6 +125,10 @@ struct On<'a> {
     columns: [Option<u16>; 2],
     /// The bytes standard output and standard error take.
     room: [usize; 2],
+    /// Where `config.toml` and `sally-keys` are; `None`: there is neither.
+    keys: Option<&'a Scratch>,
+    /// The key that somebody else puts into `config.toml` once `sallyd` is connected to.
+    then_key: Option<&'a str>,
 }
 
 /// Both streams on one terminal of 80 columns.
@@ -139,6 +144,8 @@ impl Default for On<'_> {
             typed: Some(("yes\n", 80)),
             columns: [None; 2],
             room: [usize::MAX; 2],
+            keys: None,
+            then_key: None,
         }
     }
 }
@@ -211,6 +218,9 @@ fn ran(tag: &str, replies: Vec<Reply>, on: &On<'_>) -> Ran {
     let connected = Cell::new(false);
     let connect = || {
         connected.set(true);
+        if let Some(key) = on.then_key {
+            on.keys.expect("a place for the key").configure(key);
+        }
         Client::connect(&fake.path)
     };
     let code = {
@@ -227,6 +237,10 @@ fn ran(tag: &str, replies: Vec<Reply>, on: &On<'_>) -> Ran {
             err: on.columns[1].map(|_| b),
         };
         let digest = model_digest();
+        let config = on
+            .keys
+            .map_or("/nonexistent/config.toml".into(), Scratch::config);
+        let keys = || Ok(on.keys.expect("asked for the program").program());
         let ask = Ask {
             manifest: &file.0,
             model: on
@@ -236,8 +250,9 @@ fn ran(tag: &str, replies: Vec<Reply>, on: &On<'_>) -> Ran {
             task: on.task,
             files: Files {
                 store: Path::new("/nonexistent/secrets.toml"),
-                config: Path::new("/nonexistent/config.toml"),
+                config: &config,
             },
+            keys: &keys,
             terminal: on.typed.map(|_| &mut terminal),
             sizes,
         };
@@ -287,6 +302,183 @@ fn accepted(text: &str) -> String {
     accept_value(text, &parse(&model_digest()), &parse(&templates()))
         .as_hex()
         .to_owned()
+}
+
+// ---- a run that is recorded ----------------------------------------------------------------------
+
+/// A manifest that asks for a recording has its create bring a session's key, once the launch was
+/// agreed to; its member has the three parts and no other. Control: [`a_run_sends_what_it_showed`],
+/// whose create has no such member.
+#[test]
+fn a_recorded_run_sends_a_locked_key() {
+    let s = Scratch::new("agent-recorded");
+    s.configure(STAND_IN_KEY);
+    let text = format!("{OPEN}audit:\n  record: conversation\n");
+    let on = On {
+        text: &text,
+        keys: Some(&s),
+        ..On::default()
+    };
+    let r = followed("a-recorded", vec![finished()], vec![changes(&[], 0)], &on);
+    assert_eq!(r.code, EXIT_OK, "{}", r.err);
+    assert!(r.tty.contains("records its conversation"), "{}", r.tty);
+    let recording = r.requests[1]["params"]["recording"].as_object().unwrap();
+    let names: Vec<_> = recording.keys().map(String::as_str).collect();
+    assert_eq!(names, ["key", "locked", "public_key_sha256"]);
+    let fingerprint = digest(STAND_IN_KEY);
+    assert_eq!(recording["public_key_sha256"], fingerprint.as_hex());
+    // The stand-in locks a key to itself.
+    assert_eq!(recording["locked"], recording["key"]);
+    let key = recording["key"].as_str().unwrap();
+    assert!(!(r.screen + &r.tty).contains(key));
+
+    let no = On {
+        typed: Some(("no\n", 80)),
+        ..on
+    };
+    let steps = s.steps();
+    let r = ran("a-recorded-no", vec![inspected()], &no);
+    assert_eq!(
+        (r.code, r.methods()),
+        (EXIT_REFUSED, vec!["models.inspect"])
+    );
+    assert_eq!(s.steps(), steps, "a refused launch makes no key");
+}
+
+/// The line of a run's block, or of a summary, that names the key for its recording.
+fn key_line(text: &str) -> Option<&str> {
+    text.lines().find(|l| l.starts_with("Recorded for"))
+}
+
+/// The block of a recorded run, and the summary of one, show the start of the configured public
+/// key's SHA-256 before anything starts: another key in the configuration shows another value.
+/// Control: in-test, first, the key that a setup made shows the first 16 characters of what that
+/// setup printed. A run that is not recorded has no such line.
+#[test]
+fn a_recorded_run_shows_which_key_it_is_for() {
+    const OTHER_KEY: &str = "age1pq1qqqqqq";
+    let s = Scratch::new("agent-key-shown");
+    let printed = printed_by_setup(&s);
+    let (_, noted) = printed.split_once("public key: SHA-256 ").unwrap();
+    let recorded = format!("{OPEN}audit:\n  record: conversation\n");
+    let shown = |tag: &str, text: &str, accept: Option<&str>| {
+        let on = On {
+            text,
+            keys: Some(&s),
+            accept,
+            typed: accept.is_none().then_some(("no\n", 80)),
+            ..On::default()
+        };
+        let busy = (vec![], Err(refusal("busy")));
+        let r = ran(tag, vec![inspected(), busy], &on);
+        let block = if accept.is_some() { &r.err } else { &r.tty };
+        let summary = summary_in(tag, text, &model_digest(), vec![inspected()], &s.config());
+        assert_eq!(summary.0, EXIT_OK, "{}", summary.2);
+        assert_eq!(
+            key_line(&summary.1),
+            key_line(block),
+            "{tag}: {}",
+            summary.1
+        );
+        key_line(block).map(str::to_owned)
+    };
+    let line = |start: &str| {
+        Some(format!(
+            "Recorded for the key whose SHA-256 begins {start}: compare it with the one you noted \
+             at `sally recording setup`."
+        ))
+    };
+    assert_eq!(
+        shown("a-key", &recorded, None),
+        line(&noted[..16]),
+        "control"
+    );
+    assert_eq!(shown("a-key-plain", OPEN, None), None);
+
+    s.configure(OTHER_KEY);
+    let other = digest(OTHER_KEY).as_hex()[..16].to_owned();
+    assert_ne!(other, noted[..16]);
+    assert_eq!(shown("a-key-other", &recorded, None), line(&other));
+    let value = accepted(&recorded);
+    assert_eq!(shown("a-key-flag", &recorded, Some(&value)), line(&other));
+}
+
+/// The key that a run shows is the one that it is locked for and that its create names, whatever is
+/// in `config.toml` by the time of the question. Control: in-test, the file has another one by
+/// then, which the next run shows.
+#[test]
+fn a_recorded_run_is_locked_for_the_key_it_showed() {
+    const OTHER_KEY: &str = "age1pq1qqqqqq";
+    let s = Scratch::new("agent-key-once");
+    s.configure(STAND_IN_KEY);
+    let text = format!("{OPEN}audit:\n  record: conversation\n");
+    let on = On {
+        text: &text,
+        keys: Some(&s),
+        then_key: Some(OTHER_KEY),
+        ..On::default()
+    };
+    let run = |tag: &str| {
+        let r = followed(tag, vec![finished()], vec![changes(&[], 0)], &on);
+        assert_eq!(r.code, EXIT_OK, "{}", r.err);
+        let named = r.requests[1]["params"]["recording"]["public_key_sha256"].clone();
+        (key_line(&r.tty).unwrap().to_owned(), named)
+    };
+    for (tag, key) in [("a-key-first", STAND_IN_KEY), ("a-key-then", OTHER_KEY)] {
+        let (shown, named) = run(tag);
+        let fingerprint = digest(key);
+        assert_eq!(named, fingerprint.as_hex(), "{tag}");
+        let start = format!("begins {}:", &fingerprint.as_hex()[..16]);
+        assert!(shown.contains(&start), "{tag}: {shown}");
+        let given = s.given("lock");
+        assert!(
+            given.windows(key.len()).any(|w| w == key.as_bytes()),
+            "{tag}"
+        );
+    }
+}
+
+/// The value that accepts a run covers neither the task nor the key for its recording, and the
+/// summary says so; without a key it is refused as the run is.
+#[test]
+fn a_summary_of_a_recorded_run_says_what_its_value_leaves_out() {
+    let s = Scratch::new("agent-sum-key");
+    let recorded = format!("{OPEN}audit:\n  record: conversation\n");
+    let of = |tag: &str, text: &str| {
+        summary_in(tag, text, &model_digest(), vec![inspected()], &s.config())
+    };
+    let (code, out, err) = of("a-sum-none", &recorded);
+    assert_eq!((code, out.as_str()), (EXIT_FAILED, ""));
+    assert!(err.contains("sally recording setup"), "{err}");
+    assert!(!err.contains("not started"), "{err}");
+
+    s.configure(STAND_IN_KEY);
+    let left_out = "It does not cover the key for the recording.";
+    let (_, out, _) = of("a-sum-key", &recorded);
+    assert!(
+        out.contains("It does not cover the task.") && out.contains(left_out),
+        "{out}"
+    );
+    let (_, out, _) = of("a-sum-plain", OPEN);
+    assert!(!out.contains(left_out), "{out}");
+}
+
+/// Without a key for recordings the run is not asked about, and `sallyd` is not called.
+#[test]
+fn a_run_that_cannot_be_recorded_is_not_asked_about() {
+    let s = Scratch::new("agent-no-key");
+    let text = format!("{OPEN}audit:\n  record: conversation\n");
+    let on = On {
+        text: &text,
+        keys: Some(&s),
+        ..On::default()
+    };
+    let r = ran("a-no-key", vec![inspected()], &on);
+    assert_eq!(
+        (r.code, r.connected, r.tty.as_str()),
+        (EXIT_FAILED, false, "")
+    );
+    assert!(r.err.contains("sally recording setup"), "{}", r.err);
 }
 
 // ---- what is asked, shown and sent ---------------------------------------------------------------
@@ -558,6 +750,18 @@ fn the_accept_value_is_for_one_text_one_model_and_its_templates() {
 
 /// `sally manifest summary --model` for `text` and the flag `model`: the code, stdout, stderr.
 fn summary_of(tag: &str, text: &str, model: &str, replies: Vec<Reply>) -> (u8, String, String) {
+    let none = Path::new("/nonexistent/config.toml");
+    summary_in(tag, text, model, replies, none)
+}
+
+/// [`summary_of`], with `config` as `config.toml`.
+fn summary_in(
+    tag: &str,
+    text: &str,
+    model: &str,
+    replies: Vec<Reply>,
+    config: &Path,
+) -> (u8, String, String) {
     let file = File::holding(tag, text);
     let fake = noting(tag, replies);
     let (mut out, mut err) = (Vec::new(), Vec::new());
@@ -567,15 +771,17 @@ fn summary_of(tag: &str, text: &str, model: &str, replies: Vec<Reply>) -> (u8, S
     };
     let files = Files {
         store: Path::new("/nonexistent/secrets.toml"),
-        config: Path::new("/nonexistent/config.toml"),
+        config,
     };
-    let code = summary(
-        || Client::connect(&fake.path),
-        &file.0,
-        model,
-        files,
-        &mut o,
-    );
+    let connected = Cell::new(false);
+    let connect = || {
+        connected.set(true);
+        Client::connect(&fake.path)
+    };
+    let code = summary(connect, &file.0, model, files, &mut o);
+    if !connected.get() {
+        gone(fake);
+    }
     let utf8 = |b| String::from_utf8(b).unwrap();
     (code, utf8(out), utf8(err))
 }

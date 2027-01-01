@@ -22,6 +22,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use sally_core::paths::Paths;
 use sally_proto::{ErrorData, MAX_FRAME};
 use serde_json::{Value, json};
+use zeroize::{Zeroize as _, Zeroizing};
 
 /// Frames read but not yet taken: the reader waits when this many are queued.
 /// TODO(#112): fold requested/closed pairs instead, so a busy session cannot get a reading
@@ -264,15 +265,38 @@ impl Client {
 }
 
 /// A request frame, newline included. `sallyd` refuses a longer frame and closes; this says so
-/// instead, sending nothing.
-fn request(id: i64, method: &str, params: Value) -> Result<Vec<u8>, Error> {
-    let req = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
-    let mut line = serde_json::to_vec(&req).map_err(|_| Error::Unexpected)?;
+/// instead, sending nothing. The frame and the texts of `params` are wiped: a create may hold the
+/// key of a recording. What a growing frame leaves behind is not.
+fn request(id: i64, method: &str, params: Value) -> Result<Zeroizing<Vec<u8>>, Error> {
+    let mut req = envelope(id, method, params);
+    let line = serde_json::to_vec(&req);
+    wipe(&mut req);
+    let mut line = Zeroizing::new(line.map_err(|_| Error::Unexpected)?);
     if line.len() > MAX_FRAME {
         return Err(Error::RequestTooLarge);
     }
     line.push(b'\n');
     Ok(line)
+}
+
+/// The request with `params` moved into it: inside `json!` they would be copied, and the texts of
+/// the first ones dropped as they are.
+fn envelope(id: i64, method: &str, params: Value) -> Value {
+    let mut req = json!({"jsonrpc": "2.0", "id": id, "method": method});
+    if let Some(members) = req.as_object_mut() {
+        members.insert("params".to_owned(), params);
+    }
+    req
+}
+
+/// Wipes every text of `v`, the names of its members aside.
+fn wipe(v: &mut Value) {
+    match v {
+        Value::String(text) => text.zeroize(),
+        Value::Array(all) => all.iter_mut().for_each(wipe),
+        Value::Object(all) => all.values_mut().for_each(wipe),
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
 }
 
 /// Writes `frame` whole on `w`, holding `writing` (a poisoned lock still serializes). A broken

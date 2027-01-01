@@ -564,6 +564,7 @@ async fn serve(
         hub,
         sessions_dir: Arc::new(sessions_dir),
         env: Arc::new(env),
+        config: Arc::new(dirs.paths.config_file()),
         // The names a manifest may grant: read afresh for each validation,
         // from the store `sally secrets` writes and the egress reads values from.
         secrets: Arc::new(dirs.paths.secrets_file()),

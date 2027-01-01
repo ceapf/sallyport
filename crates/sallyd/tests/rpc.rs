@@ -130,6 +130,7 @@ fn serve_model(
         model: "local-model".into(),
         context: 4096,
         schemas: SchemaLimits::default(),
+        streams: true,
     };
     Arc::new(Llm::new(Arc::clone(model), record, settings)).listen(
         bind(&sockets.join("llm.sock")).unwrap(),

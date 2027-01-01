@@ -63,7 +63,8 @@ enum Cmd {
         #[command(subcommand)]
         cmd: SecretsCmd,
     },
-    /// Recording a session's conversation: the key for it. Nothing is recorded yet.
+    /// Recording a session's conversation: the key for it. A `sally run` is recorded when its
+    /// manifest has `audit.record: conversation`.
     Recording {
         #[command(subcommand)]
         cmd: RecordingCmd,
@@ -96,7 +97,8 @@ enum Cmd {
         /// The value `sally manifest summary --model` prints last, over the manifest's text, the
         /// model and its chat templates: the run's consent in place of a typed yes. Off a
         /// terminal, a run needs it. The value says you have read this exact manifest. Never use a
-        /// value that came with the manifest, and never compute it in the line that launches.
+        /// value that came with the manifest, and never compute it in the line that launches. It
+        /// covers neither the task nor the key that a recorded run is locked for.
         #[arg(long = "accept-manifest", value_name = "SHA256")]
         accept_manifest: Option<String>,
         /// The task.
@@ -181,7 +183,8 @@ enum ManifestCmd {
         file: PathBuf,
         /// The model of a `sally run`, by its name or its SHA-256: sallyd is asked for it, and the
         /// last line is the value that `sally run` takes, over the text, the model and its chat
-        /// templates.
+        /// templates. A manifest that asks for a recording has none while no key is configured
+        /// (`sally recording setup` makes one).
         #[arg(long)]
         model: Option<String>,
     },
@@ -237,7 +240,8 @@ enum RecordingCmd {
     /// a lost key, or a lost passphrase, means lost recordings. Write down the public key's
     /// SHA-256 that is printed: a key that somebody else put into config.toml has another one.
     /// A key that is configured already is never replaced; the command then prints its SHA-256.
-    /// Nothing is recorded yet.
+    /// Only a session whose manifest has `audit.record: conversation` is recorded. No command opens
+    /// a recording yet.
     Setup {
         /// The new file for the private key. A name that exists is refused, and so is the folder of
         /// config.toml. Stopped half way (Ctrl-C), the command can leave the file: it is of no use.
@@ -455,6 +459,7 @@ fn run_agent(
                 store: &store,
                 config: &config,
             },
+            keys: &recording::program::Program::beside_sally,
             terminal,
             sizes: sizes(),
         };

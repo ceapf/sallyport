@@ -338,6 +338,7 @@ mod tests {
     use super::super::body::{LeftOut, check};
     use super::super::schema::SchemaLimits;
     use super::*;
+    use crate::recording::Recorded;
 
     fn err(text: &str) -> String {
         Script::parse(text).unwrap_err().to_string()
@@ -350,6 +351,7 @@ mod tests {
             max_tokens: 16,
             messages: 1,
             left_out: LeftOut::default(),
+            recorded: Recorded::default(),
         }
     }
 

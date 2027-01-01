@@ -8,7 +8,9 @@ use std::time::Duration;
 use sally_core::hf::names::{RepoId, RepoPath};
 use sally_core::manifest::{FetchWrites, ShellPolicy, Validated};
 use sally_core::secrets::Secret;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, DuplexStream, ReadHalf, WriteHalf, split};
+use tokio::io::{
+    AsyncBufReadExt, AsyncReadExt, BufReader, DuplexStream, ReadHalf, WriteHalf, split,
+};
 
 use super::*;
 use crate::approvals::action::{Action, ActionKey, Bound};
@@ -49,6 +51,8 @@ struct Fake {
     held: StdMutex<Option<Arc<tokio::sync::Notify>>>,
     /// Starts answer only once their client left.
     until_left: std::sync::atomic::AtomicBool,
+    /// Another session is there, so that none that is to be recorded may start.
+    others: std::sync::atomic::AtomicBool,
     /// What a stop of a listed session answers (`None`: stopped).
     stop_fails: StdMutex<Option<String>>,
     stopped: StdMutex<Vec<String>>,
@@ -111,6 +115,13 @@ impl SessionSet for Arc<Fake> {
 
     fn has_harness(&self, id: &str) -> bool {
         self.harnessed.lock().unwrap().iter().any(|h| h == id)
+    }
+
+    fn may_start(&self, recorded: bool) -> Result<(), crate::session::NotAlone> {
+        if recorded && self.others.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(crate::session::NotAlone::Others);
+        }
+        Ok(())
     }
 
     fn driver(&self, id: &str) -> Option<Arc<Driver>> {
@@ -333,6 +344,8 @@ fn fx_of(
         hub: Arc::clone(&hub),
         sessions_dir: Arc::new(sessions_dir),
         env: Arc::new(env()),
+        // No file: no key for recordings.
+        config: Arc::new("/nonexistent/config.toml".into()),
         secrets: Arc::new(secrets),
         crash: crate::daemon::crash::CrashReporter::channel().0,
         library: Arc::new(std::sync::Mutex::new(library)),
@@ -2019,6 +2032,18 @@ fn a_refusal_text_at_its_bound_is_masked_before_its_cut() {
         },
         || Redactor::new([("Y", value)]),
     );
+}
+
+/// The connection is read through the reader that wipes what was taken: a create can bring the key
+/// of a recording. No test can look into a buffer of the running server, so this one looks at the
+/// source.
+#[test]
+fn the_connection_is_read_through_the_wiping_reader() {
+    let source = include_str!("control.rs");
+    let readers = source.matches("let mut reader = ").count();
+    assert_eq!(readers, 1);
+    assert!(source.contains("let mut reader = Wiping::over(r);"));
+    assert!(!source.contains("BufReader"), "another reader");
 }
 
 #[path = "control_chat_tests.rs"]

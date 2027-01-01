@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde_json::{Map, Value};
 
 use super::schema::{SchemaLimits, Schemas};
+use crate::recording::Recorded;
 use crate::rpc::json::{self, Bounds, Refused, Strict};
 /// For `tests/llm_body_peak.rs`, which places its bodies at the limits.
 #[doc(hidden)]
@@ -105,6 +106,9 @@ pub enum Reason {
     NotOne,
     /// A token limit above the session's context, or both token-limit members at once.
     TokenLimit,
+    /// A stream was asked for where whole replies alone are served. Not of [`check`], which knows
+    /// no session: of the server's settings.
+    NoStream,
 }
 
 impl Reason {
@@ -122,6 +126,7 @@ impl Reason {
             Self::NonTextPart => "non-text-part",
             Self::NotOne => "n-must-be-1",
             Self::TokenLimit => "token-limit",
+            Self::NoStream => "no-stream",
         }
     }
 }
@@ -198,6 +203,8 @@ pub struct Chat {
     pub messages: usize,
     /// What the backend leaves out of the reply, for the entry that tells of it.
     pub left_out: LeftOut,
+    /// Where the backend tells which frames of the session's recording have it, for that entry too.
+    pub recorded: Recorded,
 }
 
 /// Bytes of a model's reasoning that are left out of its reply. Clones count together: the
@@ -252,6 +259,7 @@ pub fn check(bytes: &[u8], context: u64, schemas: SchemaLimits) -> Result<Chat, 
             max_tokens,
             messages,
             left_out: LeftOut::default(),
+            recorded: Recorded::default(),
         }),
         Err(fault) => {
             // The tree goes before the refused key's string grows by its path.

@@ -11,6 +11,7 @@ pub mod secrets;
 pub mod taking;
 pub mod types;
 
+mod alone;
 mod cause;
 mod channel;
 mod instance;
@@ -19,6 +20,7 @@ mod registry;
 mod rounds;
 mod supervise;
 
+pub use alone::NotAlone;
 pub use cause::ClientLeft;
 pub use instance::{AttachError, AttachRefusal};
 pub use model::{LLM_SOCK, ModelStart};

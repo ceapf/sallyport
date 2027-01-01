@@ -2,6 +2,7 @@
 
 use std::io;
 
+use crate::recording::RecordFault;
 use crate::sandbox::SessionId;
 
 /// Random bytes in a session id: 64 bits, written as 16 lowercase hex digits.
@@ -37,6 +38,21 @@ pub enum StopReason {
     /// The session's harness ended by itself, for whatever reason; `harness.exit` says how. One
     /// `sallyd` ended does not end its session so.
     HarnessExit,
+    /// A frame of the session's recording could not be written, or its file is not as it was
+    /// written: the chat it was for was not sent, or not answered.
+    RecordFailed,
+    /// The largest answer to the next chat would not have fit in the session's recording: that chat
+    /// was not sent.
+    RecordFull,
+}
+
+impl From<RecordFault> for StopReason {
+    fn from(fault: RecordFault) -> Self {
+        match fault {
+            RecordFault::Failed => Self::RecordFailed,
+            RecordFault::Full => Self::RecordFull,
+        }
+    }
 }
 
 impl StopReason {
@@ -53,6 +69,8 @@ impl StopReason {
             Self::Disconnect => "disconnect",
             Self::ModelLost => "model-lost",
             Self::HarnessExit => "harness-exit",
+            Self::RecordFailed => RecordFault::Failed.as_str(),
+            Self::RecordFull => RecordFault::Full.as_str(),
         }
     }
 }
@@ -109,6 +127,8 @@ mod tests {
             (StopReason::Disconnect, "disconnect"),
             (StopReason::ModelLost, "model-lost"),
             (StopReason::HarnessExit, "harness-exit"),
+            (RecordFault::Failed.into(), "record-failed"),
+            (RecordFault::Full.into(), "record-full"),
         ];
         for (r, s) in all {
             assert_eq!(r.as_str(), s);

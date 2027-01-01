@@ -1,5 +1,6 @@
 //! A create and its connection: a client that leaves before the reply ends the start, and what
-//! the control log then says; a start that failed names its session.
+//! the control log then says; a start that failed names its session; a create beside another
+//! session.
 
 use std::sync::atomic::Ordering::SeqCst;
 
@@ -12,6 +13,27 @@ fn params(bound: bool) -> Value {
     } else {
         json!({"manifest": MANIFEST})
     }
+}
+
+/// Beside another session, only a create that is to be recorded is refused for it, and before its
+/// other refusals. Control: with no other session the same create is refused for its missing model.
+#[tokio::test]
+async fn only_a_create_that_is_recorded_is_refused_beside_another_session() {
+    let recorded = json!({"manifest": format!("{MANIFEST}audit:\n  record: conversation\n")});
+    let f = fx("create-beside");
+    let mut w = f.connect();
+    let r = w.call("sessions.create", recorded.clone()).await;
+    assert_eq!(reason(&r), "recording-needs-model");
+
+    f.fake.others.store(true, SeqCst);
+    let r = w.call("sessions.create", recorded).await;
+    assert_eq!(reason(&r), "recording-not-alone");
+    assert_eq!(
+        f.sink.last("session.refuse")["reason"],
+        "recording-not-alone"
+    );
+    let r = w.call("sessions.create", params(false)).await;
+    assert_eq!(r["result"]["id"], "s-new", "{r}");
 }
 
 /// The signal of the one start `f` saw, once it began.

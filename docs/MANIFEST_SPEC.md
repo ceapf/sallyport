@@ -71,6 +71,7 @@ approvals:
 
 audit:
   level: full                     # full | actions — detail, never coverage (SI-4); see below
+  record: none                    # none | conversation: the chats with the model, locked; see below
 
 policy:                           # reserved for v2 signed org policies; parsed and ignored in v1
   signed_by: null
@@ -116,6 +117,15 @@ denied, written by the supervisor, a discard and both loops that stop a containe
 once per stop and only while the container may still be there: the strict probe answers
 present or unknown, and absent writes none; ARCHITECTURE §3.5), and model import. The audit writer
 refuses the detail mark on any other event.
+
+`audit.record: conversation` keeps every chat with the session's model in a file of its own, locked
+for the key that `sally recording setup` configured: the exact bytes that the engine was sent, and
+its raw answer. The audit log and staged files are not locked. It is an `inconsistent` **error**
+beside `audit.level: actions`, whose log would not say what the recording holds, and beside any
+`secrets` entry. A recorded session needs a model of the library and serves whole replies only: a
+harness of your own that asks for a stream is refused, `no-stream`. The block of a recorded run
+shows the first 16 characters of the SHA-256 of the key it is locked for, as `sally manifest
+summary --model` does: compare them with what the setup printed.
 
 ### 1.1 Approval gates, acknowledgements, and `[data-can-leave]` (SI-5)
 
@@ -237,7 +247,9 @@ it only reports). In order:
     changed under the same name no longer matches. Those lines are no manifest, so the value is
     never the hash of one: `sally run` refuses the text's own hash, saying so, and
     `sally session start` and `sally sandbox run` refuse this value. It does not cover the task,
-    which the user types in the same line. Every mount host must be written as its folder here too.
+    which the user types in the same line, nor the key that a recorded run is locked for, which the
+    block shows. A manifest that asks for a recording has no such value while no key is configured
+    (exit 2). Every mount host must be written as its folder here too.
 - **A chat.** `sally chat` starts a session from a manifest of its own, which grants nothing: no
   mount, network, secret or tool. It needs the same consent, by the same block and the same
   question, with the model's name, its SHA-256 and that of its chat templates among the lines,
@@ -691,6 +703,7 @@ yet (TODO(#231)).
 | `[data-can-leave]` | validator warning + `summary()` first line + UI | validate | warning (never blocks) |
 | `approvals.timeout/max_pending` | `sallyd::approvals`; new prompts also limited to one per 2 s, burst `max_pending` (ARCHITECTURE §4.2) | each request | expire → deny; over either bound → `denied: approval-flood`, one `approval.deny` each + one `approval.flood` per episode |
 | `audit.level` | `sally-core::audit` filter | each event | — |
+| `audit.record` | validator (`rest.rs`), for the two settings it cannot stand beside; `sallyd::session`, for what the create and the live sessions decide | validate + launch | reject; refuse, nothing launched |
 | `policy.*` | parsed, ignored (v1) | — | — |
 
 ## 4. Validation output
@@ -752,7 +765,8 @@ never on message text); the field path uses `a.b[0].c` form.
 | `protected-path` | writable mount inside `.git`; also the broker's denial code for protected-path writes |
 | `socket-in-mount` | launch-time bounded scan found a Unix socket in a mount tree (sandbox driver, task 6) |
 | `data-can-leave` | private data and an outward channel coexist (warning) |
-| `inconsistent` / `risky` | warnings only |
+| `inconsistent` | warning; an error for a stale acknowledgement (§1.1) and for `audit.record` beside a setting it cannot stand with |
+| `risky` | warning only |
 
 TODO(#58): export `Code` through `sally-proto` (`ts-rs`) so the UI gets the code set as a
 generated type. Deferred from Task 7 to M5 (a Task 7 design decision).
