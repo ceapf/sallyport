@@ -11,6 +11,7 @@ use serde_json::json;
 
 use crate::client::{Client, Error};
 use crate::commands::{Out, Printer, call, failed};
+use crate::marked::tell;
 use crate::secrets::ARGV_WARNING;
 use crate::{EXIT_FAILED, EXIT_REFUSED};
 
@@ -27,11 +28,8 @@ fn model_line(p: &mut Printer<'_, '_>, m: &Model) {
 pub fn import(c: &mut Client, file: &Path, sha256: Option<&str>, o: &mut Out<'_>) -> u8 {
     let absolute = std::path::absolute(file);
     let Some(path) = absolute.as_deref().ok().and_then(Path::to_str) else {
-        let shown = crate::clean::line(&file.display().to_string()).text;
-        let _ = writeln!(
-            o.err,
-            "sally: {shown}: not a UTF-8 path that can be made absolute"
-        );
+        let why = "not a UTF-8 path that can be made absolute";
+        tell(o.err, &format!("sally: {}: {why}", file.display()));
         return EXIT_FAILED;
     };
     let mut params = json!({ "path": path });

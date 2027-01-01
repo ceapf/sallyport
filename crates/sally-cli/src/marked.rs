@@ -1,19 +1,24 @@
-//! Text of a model or a sandbox on the user's terminal, drawn to be told from `sally`'s own: each
-//! row is printed with a mark before it, [`GUTTER`] or, for the later rows of one item, `  : `.
-//! None of `sally`'s lines starts with either. A row is broken here before a terminal that tells its
-//! width would break it, so a long line puts no row without a mark on its screen.
+//! Text that a third party chose on the user's terminal, drawn to be told from `sally`'s own. The
+//! first row of an item or a line says whose it is: behind [`GUTTER`] it is a third party's, a
+//! model's or a sandbox's for one; without a mark it is `sally`'s own. A row behind `  : ` goes on
+//! with the one above it, in both.
+//!
+//! So a line of `sally`'s own that quotes a manifest ([`own`]) begins with words of `sally`'s, and
+//! no text of the manifest begins a row that has no mark. A row is broken here before a terminal
+//! that tells its width would break it, so a long line puts no row without a mark on its screen.
 //! [`crate::streams`] says where a row can lack it all the same.
 
 use std::io::{self, Write};
 
 use sally_core::text::escaped_rows;
 
-use crate::EXIT_REFUSED;
 use crate::approve::{GUTTER, MIN_COLUMNS, Size};
+use crate::{EXIT_REFUSED, clean};
 
-/// The mark of an item's rows after its first, as long as [`GUTTER`]. A third party can choose
-/// where a row ends and what the next one says, so one item is told from two by the mark alone,
-/// which no text can print. None of `sally`'s lines starts with it.
+/// The mark of a row that goes on with the one above it, as long as [`GUTTER`]: the rows after the
+/// first of an item, and of a line of `sally`'s own that quotes a manifest ([`own`]). A third party
+/// can choose where a row ends and what the next one says, so one item is told from two by the mark
+/// alone, which no text can print. No line of `sally`'s starts with it.
 const MORE: &str = "  : ";
 
 /// A stream that `sally` writes its own lines on, which knows whether it is a terminal: a third
@@ -38,8 +43,7 @@ impl Sink for Vec<u8> {
 #[must_use]
 pub fn rows_of(escaped: &str) -> Vec<String> {
     // At least `text::LONGEST_UNIT`, as `escaped_rows` asks (`approve_layout_tests.rs`).
-    let held = MIN_COLUMNS.saturating_sub(GUTTER.len().saturating_add(1));
-    let rows = escaped_rows(escaped, held);
+    let rows = escaped_rows(escaped, room(MIN_COLUMNS));
     rows.iter().map(|r| format!("{GUTTER}{r}")).collect()
 }
 
@@ -79,6 +83,79 @@ pub(crate) fn item(w: &mut dyn Sink, escaped: &str) -> io::Result<()> {
     done.and(rows.end())
 }
 
+/// Writes `line`, one of `sally`'s own that passed the clean-check and can quote a manifest, on
+/// `w`: as [`own_lines`] does it for the terminal that `w` is, and as it is anywhere else.
+///
+/// # Errors
+/// The stream takes no more.
+pub(crate) fn own(w: &mut dyn Sink, line: &str) -> io::Result<()> {
+    let size = w.terminal();
+    own_lines(w, size, &[line])
+}
+
+/// Says `line`, one of `sally`'s own that can quote a manifest or a path, on `err`: checked, and
+/// as [`own`] writes it. What `err` does not take is lost, as every line there.
+pub(crate) fn tell(err: &mut dyn Sink, line: &str) {
+    let _ = own(err, &clean::line(line).text);
+}
+
+/// Writes `lines`, each one of `sally`'s own as in [`own`], on `w`. On a terminal of `size` each is
+/// broken before the terminal would break it, and its rows after the first stand behind [`MORE`].
+/// A line that is a marked row already ([`rows_of`]) keeps its mark, and is broken after it. With
+/// no `size` each is written as it is.
+///
+/// # Errors
+/// The stream takes no more.
+pub(crate) fn own_lines(
+    w: &mut dyn Write,
+    size: Option<Size>,
+    lines: &[impl AsRef<str>],
+) -> io::Result<()> {
+    let mut shown = String::new();
+    for line in lines.iter().map(AsRef::as_ref) {
+        match size.map(|s| room(usize::from(s.columns))) {
+            Some(width) => {
+                let (mark, rest) = line
+                    .strip_prefix(GUTTER)
+                    .map_or(("", line), |rest| (GUTTER, rest));
+                shown.push_str(mark);
+                shown.push_str(&broken(rest, width));
+            }
+            None => shown.push_str(line),
+        }
+        shown.push('\n');
+    }
+    let done = w.write_all(shown.as_bytes()).and_then(|()| w.flush());
+    if done.is_err() && size.is_some() {
+        // A part of a line may be there: what comes next starts a row of its own.
+        let _ = w.write_all(b"\n").and_then(|()| w.flush());
+    }
+    done
+}
+
+/// The most characters a row holds beside a mark on a terminal of `columns`: with it one fewer than
+/// those, as a terminal that wraps eagerly moves to the next row on the last one. A terminal whose
+/// size is not known, 0, is taken for the narrowest a question is asked on.
+fn room(columns: usize) -> usize {
+    let columns = match columns {
+        0 => MIN_COLUMNS,
+        known => known,
+    };
+    columns
+        .saturating_sub(GUTTER.len().saturating_add(1))
+        .max(1)
+}
+
+/// `escaped` in rows of at most `width` characters, those after the first behind [`MORE`]. No row
+/// ends inside an escape that a row can hold.
+fn broken(escaped: &str, width: usize) -> String {
+    let rows: Vec<String> = escaped_rows(escaped, width)
+        .iter()
+        .flat_map(|row| cut(row, width))
+        .collect();
+    rows.join(&format!("\n{MORE}"))
+}
+
 /// `row` in pieces of at most `width` characters: an escape that is longer than a row of a very
 /// narrow terminal is cut here and not by the terminal.
 fn cut(row: &str, width: usize) -> Vec<String> {
@@ -110,20 +187,10 @@ impl<'w, 's> Rows<'w, 's> {
         }
     }
 
-    /// The most characters a row holds after its mark: with it one fewer than the terminal's
-    /// columns, as a terminal that wraps eagerly moves to the next row on the last one. A terminal
-    /// whose size is not known is taken for a narrow one.
+    /// The most characters a row holds after its mark ([`room`]), with the size read now.
     fn width(&self) -> usize {
-        let Some(size) = self.size else {
-            return usize::MAX;
-        };
-        let columns = match usize::from(size().columns) {
-            0 => MIN_COLUMNS,
-            known => known,
-        };
-        columns
-            .saturating_sub(GUTTER.len().saturating_add(1))
-            .max(1)
+        let room_now = |size: SizeOf<'_>| room(usize::from(size().columns));
+        self.size.map_or(usize::MAX, room_now)
     }
 
     /// Writes `text`, which passed the clean-check (printable ASCII and newlines), after what is
@@ -190,15 +257,8 @@ impl<'w, 's> Rows<'w, 's> {
     /// As [`Self::text`].
     pub(crate) fn item(&mut self, escaped: &str) -> io::Result<()> {
         let ended = self.open.take().map_or("", |_| "\n");
-        let width = self.width();
-        let rows: Vec<String> = escaped_rows(escaped, width)
-            .iter()
-            .flat_map(|row| cut(row, width))
-            .collect();
-        self.put(&format!(
-            "{ended}{GUTTER}{}\n",
-            rows.join(&format!("\n{MORE}"))
-        ))
+        let rows = broken(escaped, self.width());
+        self.put(&format!("{ended}{GUTTER}{rows}\n"))
     }
 
     /// Ends the open row, if there is one: what follows is not the text's.
@@ -218,7 +278,7 @@ impl<'w, 's> Rows<'w, 's> {
 mod tests {
     use super::*;
 
-    use crate::testkit::{FailsOnce, Full};
+    use crate::testkit::{FailsOnce, Full, Screen};
 
     /// What `pieces` look like on a terminal of `columns` (`None`: not a terminal).
     fn drawn(columns: Option<u16>, pieces: &[&str]) -> String {
@@ -355,6 +415,77 @@ mod tests {
         let long = "x".repeat(36);
         let rows = format!("  | {}\n  : x\n", "x".repeat(35));
         assert_eq!(as_item(Some(0), &long), rows);
+    }
+
+    /// What `lines` of `sally`'s own look like on a terminal of `columns` (`None`: not a terminal).
+    fn as_own(columns: Option<u16>, lines: &[&str]) -> String {
+        let mut out = Vec::new();
+        let size = columns.map(|columns| Size { columns, rows: 24 });
+        own_lines(&mut out, size, lines).unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
+    /// A line of `sally`'s own begins without a mark, and each later row of it has the second one,
+    /// at every width. Off a terminal it is one line.
+    #[test]
+    fn the_rows_of_a_line_of_sallys_own_after_its_first_are_marked() {
+        for (columns, line, rows) in [
+            (None, "own: \"123456 78\"", "own: \"123456 78\"\n"),
+            (Some(10), "", "\n"),
+            (Some(10), "own: ", "own: \n"),
+            (Some(10), "own: Recap", "own: \n  : Recap\n"),
+            (Some(10), "own\\x1bcd", "own\n  : \\x1bc\n  : d\n"),
+            // A row that has a mark already keeps it, and no line is broken inside it.
+            (Some(10), "  | 12345", "  | 12345\n"),
+            (Some(10), "  | 123456", "  | 12345\n  : 6\n"),
+            (Some(6), "  | 12", "  | 1\n  : 2\n"),
+            (Some(8), "a\\x1bb", "a\n  : \\x1\n  : b\n  : b\n"),
+            (Some(1), "ab", "a\n  : b\n"),
+        ] {
+            assert_eq!(as_own(columns, &[line]), rows, "{columns:?} {line}");
+        }
+        assert_eq!(
+            as_own(Some(10), &["one", "own: two"]),
+            "one\nown: \n  : two\n"
+        );
+        // Of an unknown size: as on the narrowest terminal a question is asked on.
+        for columns in [0, 40] {
+            let rows = format!("{}\n  : x\n", "x".repeat(35));
+            assert_eq!(as_own(Some(columns), &[&"x".repeat(36)]), rows);
+        }
+    }
+
+    /// [`own`] breaks a line for the terminal that its stream is, and leaves it whole on one that
+    /// is none; what the stream does not take is an error, its flush included.
+    #[test]
+    fn a_line_of_sallys_own_is_broken_for_the_stream_it_is_written_on() {
+        let long = "x".repeat(46);
+        let mut screen = Screen::default();
+        own(&mut screen, &long).unwrap();
+        let rows = format!("{}\n  : x\n", "x".repeat(45));
+        assert_eq!(String::from_utf8(screen.0).unwrap(), rows);
+        let mut plain = Vec::new();
+        own(&mut plain, &long).unwrap();
+        assert_eq!(String::from_utf8(plain).unwrap(), format!("{long}\n"));
+        assert!(own(&mut Full(5), &long).is_err());
+        assert!(own_lines(&mut Held, None, &["a"]).is_err());
+    }
+
+    /// A line of `sally`'s own that the terminal did not take whole is ended by itself, so that the
+    /// next one does not run past the width. Off a terminal nothing is added.
+    #[test]
+    fn a_line_of_sallys_own_after_one_that_failed_starts_a_row_of_its_own() {
+        for left in 0.."own: \n  : 1234\n".len() {
+            let out = FailsOnce::after(left);
+            let mut w = &out;
+            assert!(own(&mut w, "own: 1234").is_err(), "{left}");
+            own(&mut w, "own: 5678").unwrap();
+            let shown = out.shown();
+            assert!(shown.ends_with("\nown: \n  : 5678\n"), "{left}: {shown}");
+        }
+        let out = FailsOnce::after(3);
+        assert!(own_lines(&mut &out, None, &["1234"]).is_err());
+        assert_eq!(out.shown(), "123");
     }
 
     /// An item that the stream does not take whole is an error.

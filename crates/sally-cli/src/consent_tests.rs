@@ -7,8 +7,9 @@ use sally_core::manifest::{HostEnv, load};
 
 use super::*;
 use crate::approve::Size;
+use crate::testkit::{Full, rejoined, same_on_terminals};
 
-/// The launch gate never reads the terminal's size.
+/// A terminal that does not tell its size.
 fn no_size() -> Size {
     Size {
         columns: 0,
@@ -345,9 +346,15 @@ impl Drop for Gone {
 
 /// [`launch_text`] off a terminal: the result and what `err` holds.
 fn launch_off(path: &Path, accept: Option<&str>) -> (Result<String, u8>, String) {
+    let mut err = Vec::new();
+    let r = launch_to(path, accept, &mut err);
+    (r, String::from_utf8(err).unwrap())
+}
+
+/// [`launch_text`] with no terminal to ask on, its lines written on `err`.
+fn launch_to(path: &Path, accept: Option<&str>, err: &mut dyn Sink) -> Result<String, u8> {
     let store = path.with_file_name("no-store");
     let config = path.with_file_name("no-config.toml");
-    let mut err = Vec::new();
     let g = Gate {
         files: Files {
             store: &store,
@@ -356,8 +363,57 @@ fn launch_off(path: &Path, accept: Option<&str>) -> (Result<String, u8>, String)
         accept,
         terminal: None,
     };
-    let r = launch_text(path, g, &mut err);
-    (r, String::from_utf8(err).unwrap())
+    launch_text(path, g, err)
+}
+
+/// What a launch says on standard error, its block when a value is given and each reason of a
+/// refusal that can quote the manifest or a path, is broken into marked rows when that is a
+/// terminal, and is the same as elsewhere.
+#[test]
+fn what_a_launch_says_on_standard_error_is_broken_into_marked_rows_on_a_terminal() {
+    let (risky, text, _gone) = manifest_file("rows", RISKY);
+    let dir = risky.parent().unwrap().to_owned();
+    let mount = |name: &str, host: &str, mode: &str| {
+        let text = format!(
+            "{HEAD}filesystem:\n  mounts:\n    - {{host: \"{host}\", guest: /workspace/p, mode: \
+             {mode}}}\n"
+        );
+        let path = dir.join(name);
+        std::fs::write(&path, &text).unwrap();
+        (path, digest(&text).as_hex().to_owned())
+    };
+    let (own, name) = (dir.to_str().unwrap(), dir.file_name().unwrap());
+    let marked = "a\u{202e}b";
+    for folder in ["p", marked] {
+        std::fs::create_dir(dir.join(folder)).unwrap();
+    }
+    let (inside, _) = mount("inside.yaml", own, "rw");
+    let (hidden, _) = mount("hidden.yaml", &format!("{own}/{marked}"), "ro");
+    let around = format!("{own}/../{}/p", name.to_str().unwrap());
+    let (elsewhere, by_hash) = mount("elsewhere.yaml", &around, "ro");
+    let large = dir.join("large.yaml");
+    std::fs::write(
+        &large,
+        "#".repeat(sally_core::manifest::MAX_MANIFEST_BYTES + 1),
+    )
+    .unwrap();
+    let absent = dir.join("absent.yaml");
+    let right = digest(&text).as_hex().to_owned();
+    for (path, accept, says) in [
+        (&risky, Some(right.as_str()), "\nRecap: 8 lines above; "),
+        (&inside, None, "sally: "),
+        (&hidden, None, "text that cannot be shown, first: "),
+        (&elsewhere, Some(&by_hash), "\nsally: filesystem.mounts[0]."),
+        (&large, None, "larger than "),
+        (&absent, None, "sally: "),
+    ] {
+        let ([_, whole], [_, rows]) = same_on_terminals(|o| {
+            let started = launch_to(path, accept, o.err);
+            assert_eq!(started.is_ok(), *path == risky, "{}", path.display());
+        });
+        assert!(whole.contains(says), "{says}: {whole}");
+        assert!(rows.contains("\n  : "), "{says}: {rows}");
+    }
 }
 
 #[test]
@@ -407,13 +463,26 @@ fn off_a_terminal_a_given_hash_must_name_the_text_read() {
     assert_eq!(launch_off(&gone, None).0, Err(EXIT_FAILED));
 }
 
-/// [`launch_text`] on a terminal whose input is `typed`: the result, what the terminal shows,
-/// and how many times typed-ahead input was discarded.
+/// [`launch_text`] on a terminal that does not tell its size and whose input is `typed`: the
+/// result, what the terminal shows with its broken lines whole again, and how many times
+/// typed-ahead input was discarded.
 fn launch_on(
     path: &Path,
     accept: Option<&str>,
     typed: &[u8],
 ) -> (Result<String, u8>, String, usize) {
+    let (r, shown, flushes, _) = launch_on_wide(path, accept, typed, 0);
+    (r, rejoined(&shown), flushes)
+}
+
+/// [`launch_on`] a terminal of `columns`: the result, the rows it shows, the discards, and what
+/// `err` holds.
+fn launch_on_wide(
+    path: &Path,
+    accept: Option<&str>,
+    typed: &[u8],
+    columns: u16,
+) -> (Result<String, u8>, String, usize, String) {
     let store = path.with_file_name("no-store");
     let config = path.with_file_name("no-config.toml");
     let mut input = Cursor::new(typed.to_vec());
@@ -424,7 +493,7 @@ fn launch_on(
         Ok(())
     };
     let mut err = Vec::new();
-    let mut size = no_size;
+    let mut size = || Size { columns, rows: 24 };
     let r = {
         let mut t = Tty {
             input: &mut input,
@@ -442,7 +511,91 @@ fn launch_on(
         };
         launch_text(path, g, &mut err)
     };
-    (r, String::from_utf8(output).unwrap(), flushes.get())
+    let [shown, err] = [output, err].map(|text| String::from_utf8(text).unwrap());
+    (r, shown, flushes.get(), err)
+}
+
+/// A terminal that is too narrow for the marked rows would break them itself, so no block is shown
+/// there and nothing is asked. Where nothing is asked, by the hash, its width does not matter.
+/// Control: the narrowest one that holds them, and one that does not tell its size, are asked on,
+/// and no row there is one that the narrowest would break.
+#[test]
+fn a_question_needs_a_terminal_that_holds_the_rows_above_it() {
+    let (risky, text, _gone) = manifest_file("thin", RISKY);
+    let right = digest(&text).as_hex().to_owned();
+    for columns in [1, 39] {
+        let (r, shown, discards, err) = launch_on_wide(&risky, None, b"yes\n", columns);
+        assert_eq!(r, Err(EXIT_REFUSED), "{columns}");
+        assert_eq!((shown.as_str(), discards), ("", 0), "{columns}");
+        let says = "sally: the terminal is narrower than 40 columns; not started\n";
+        assert_eq!(err, says, "{columns}");
+        let by_hash = launch_on_wide(&risky, Some(&right), b"", columns);
+        assert_eq!(by_hash.0, Ok(text.clone()), "{columns}: {}", by_hash.3);
+    }
+    for columns in [40, 0] {
+        let (r, shown, _, err) = launch_on_wide(&risky, None, b"yes\n", columns);
+        assert_eq!(r, Ok(text.clone()), "{columns}: {err}");
+        let rows = shown.strip_suffix(QUESTION).unwrap();
+        assert!(rows.lines().all(|l| l.len() < 40), "{columns}: {rows}");
+        assert!(rows.contains("\n  : "), "{columns}: {rows}");
+    }
+    // A wider one has longer rows: it is that terminal's own width that counts.
+    let (_, shown, _, _) = launch_on_wide(&risky, None, b"no\n", 60);
+    let longest = shown.strip_suffix(QUESTION).unwrap().lines().map(str::len);
+    assert_eq!(longest.max(), Some(59), "{shown}");
+}
+
+/// A launch is refused when its terminal does not take the block, or the question below it, whole,
+/// and a `yes` that is there is not read: from a file, and `sally`'s own. The reason says which
+/// it was. Control: with room for both, the `yes` starts it.
+#[test]
+fn a_launch_that_the_terminal_does_not_show_whole_is_refused() {
+    let (path, text, _gone) = manifest_file("full", RISKY);
+    let whole = launch_on_wide(&path, None, b"no\n", 0).1.len();
+    let block = whole - QUESTION.len();
+    let taken = "sally: the terminal did not take what the launch grants: ";
+    for (space, says) in [
+        (block - 1, Some(taken)),
+        (block, Some("sally: not started\n")),
+        (whole - 1, Some("sally: not started\n")),
+        (whole, None),
+    ] {
+        for own in [false, true] {
+            let store = path.with_file_name("no-store");
+            let config = path.with_file_name("no-config.toml");
+            let files = Files {
+                store: &store,
+                config: &config,
+            };
+            let mut input = Cursor::new(b"yes\n".to_vec());
+            let mut terminal = Tty {
+                input: &mut input,
+                output: &mut Full(space),
+                flush: &mut || Ok(()),
+                size: &mut no_size,
+            };
+            let mut err = Vec::new();
+            let came = if own {
+                own_launch(&text, &[], files, &mut terminal, &mut err)
+            } else {
+                let g = Gate {
+                    files,
+                    accept: None,
+                    terminal: Some(&mut terminal),
+                };
+                launch_text(&path, g, &mut err).map(|_| ())
+            };
+            let err = String::from_utf8(err).unwrap();
+            let at = format!("{space} of {whole}, own: {own}: {err}");
+            let refused = says.map_or(Ok(()), |_| Err(EXIT_REFUSED));
+            assert_eq!(came, refused, "{at}");
+            assert!(err.starts_with(says.unwrap_or_default()), "{at}");
+            // One reason: nothing is asked behind a block that was not taken.
+            assert_eq!(err.lines().count(), usize::from(says.is_some()), "{at}");
+            let read = if says.is_none() { 4 } else { 0 };
+            assert_eq!(input.position(), read, "{at}");
+        }
+    }
 }
 
 #[test]

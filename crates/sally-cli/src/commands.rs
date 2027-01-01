@@ -1,7 +1,7 @@
 //! The commands besides `approve`: one call each, its result printed after the clean-check.
 //! Each returns the process's exit code ([`EXIT_OK`](crate::EXIT_OK) and the others).
 
-use std::io::Read as _;
+use std::io::{self, Read as _};
 use std::path::Path;
 
 use sally_core::manifest::MAX_MANIFEST_BYTES;
@@ -30,11 +30,17 @@ pub struct Out<'a> {
 pub(crate) struct Printer<'a, 'b> {
     pub(crate) o: &'a mut Out<'b>,
     dirty: bool,
+    /// Some of what [`Self::own`] and [`Self::own_text`] printed was not taken.
+    lost: bool,
 }
 
 impl<'a, 'b> Printer<'a, 'b> {
     pub(crate) fn new(o: &'a mut Out<'b>) -> Self {
-        Self { o, dirty: false }
+        Self {
+            o,
+            dirty: false,
+            lost: false,
+        }
     }
 
     /// `parts` put together, each checked by itself.
@@ -52,6 +58,42 @@ impl<'a, 'b> Printer<'a, 'b> {
     pub(crate) fn line(&mut self, parts: &[&str]) {
         let s = self.checked(parts);
         let _ = writeln!(self.o.out, "{s}");
+    }
+
+    /// [`Self::line`] for a line that can quote a manifest: broken into rows on a terminal
+    /// ([`marked::own`]).
+    pub(crate) fn own(&mut self, parts: &[&str]) {
+        let s = self.checked(parts);
+        self.lost |= marked::own(self.o.out, &s).is_err();
+    }
+
+    /// The lines of `t`, each as [`Self::own`] prints it, checked: elsewhere than on a terminal what
+    /// [`Self::text`] prints, but nothing for an empty text.
+    pub(crate) fn own_text(&mut self, t: &str) {
+        let c = clean::text(t);
+        self.dirty |= !c.clean;
+        let lines: Vec<&str> = c.text.lines().collect();
+        let size = self.o.out.terminal();
+        self.lost |= marked::own_lines(self.o.out, size, &lines).is_err();
+    }
+
+    /// Ends the review of a launch with `lines`, the last of which has the value that accepts it:
+    /// each as [`Self::own`] prints it, and only if all before it was taken, of what [`Self::own`]
+    /// and [`Self::own_text`] printed (no other method may print a part of a review) and of what was
+    /// `reviewed` on standard error. What was not shown is not to be accepted unseen. The exit code.
+    pub(crate) fn value(&mut self, reviewed: &io::Result<()>, lines: &[&[&str]]) -> u8 {
+        self.lost |= reviewed.is_err();
+        for line in lines {
+            if !self.lost {
+                self.own(line);
+            }
+        }
+        if self.lost {
+            let why = "sally: this could not all be shown; do not accept a launch by it";
+            marked::tell(self.o.err, why);
+            return EXIT_FAILED;
+        }
+        self.code()
     }
 
     /// One line with a third party's `words` in it, each part of the three checked. On a terminal
@@ -172,13 +214,13 @@ fn session_line(p: &mut Printer<'_, '_>, s: &Session) {
         (ModelKind::Scripted, Some(sha)) => {
             let turns = s.model.turns.unwrap_or_default().to_string();
             let tail = ["  scripted, driven, ", &turns, " turns, sha256 ", sha];
-            p.line(&[base.as_slice(), tail.as_slice()].concat());
+            p.own(&[base.as_slice(), tail.as_slice()].concat());
         }
         // The digest its library stores it under.
         (ModelKind::Library, Some(sha)) => {
-            p.line(&[base.as_slice(), &["  model sha256 ", sha]].concat());
+            p.own(&[base.as_slice(), &["  model sha256 ", sha]].concat());
         }
-        (ModelKind::None | ModelKind::Scripted | ModelKind::Library, _) => p.line(&base),
+        (ModelKind::None | ModelKind::Scripted | ModelKind::Library, _) => p.own(&base),
     }
 }
 
@@ -187,8 +229,7 @@ fn session_line(p: &mut Printer<'_, '_>, s: &Session) {
 /// scripted model declared driven; prints the session.
 pub fn session_start(c: &mut Client, text: &str, script: Option<&Path>, o: &mut Out<'_>) -> u8 {
     let unreadable = |path: &Path, msg: &str, o: &mut Out<'_>| {
-        let shown = clean::line(&path.display().to_string()).text;
-        let _ = writeln!(o.err, "sally: {shown}: {msg}");
+        marked::tell(o.err, &format!("sally: {}: {msg}", path.display()));
         EXIT_FAILED
     };
     let mut params = json!({"manifest": text});

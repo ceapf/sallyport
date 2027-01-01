@@ -9,7 +9,7 @@ use crate::approve::{GUTTER, Size, layout};
 use crate::consent::{QUESTION, digest};
 use crate::marked::{Sink, SizeOf};
 use crate::recording::tests::{Scratch, printed_by_setup};
-use crate::testkit::{Fake, STAND_IN_KEY, noting};
+use crate::testkit::{FailsOnce, Fake, Full, STAND_IN_KEY, noting, rejoined, same_on_terminals};
 
 type Reply = (Vec<Value>, Result<Value, Value>);
 
@@ -381,16 +381,16 @@ fn a_recorded_run_shows_which_key_it_is_for() {
         };
         let busy = (vec![], Err(refusal("busy")));
         let r = ran(tag, vec![inspected(), busy], &on);
-        let block = if accept.is_some() { &r.err } else { &r.tty };
+        let block = rejoined(if accept.is_some() { &r.err } else { &r.tty });
         let summary = summary_in(tag, text, &model_digest(), vec![inspected()], &s.config());
         assert_eq!(summary.0, EXIT_OK, "{}", summary.2);
         assert_eq!(
             key_line(&summary.1),
-            key_line(block),
+            key_line(&block),
             "{tag}: {}",
             summary.1
         );
-        key_line(block).map(str::to_owned)
+        key_line(&block).map(str::to_owned)
     };
     let line = |start: &str| {
         Some(format!(
@@ -507,7 +507,7 @@ fn a_run_sends_what_it_showed() {
     };
     let r = ran("a-sends", replies, &on);
     assert_eq!(r.code, EXIT_OK, "{}", r.err);
-    let block = r.tty.strip_suffix(QUESTION).unwrap();
+    let block = rejoined(r.tty.strip_suffix(QUESTION).unwrap());
     let lines: Vec<&str> = block.lines().collect();
     let [.., title, name, sha, tpl, approvals, recap] = &lines[..] else {
         panic!("{block}")
@@ -830,6 +830,95 @@ fn the_summary_with_a_model_ends_with_the_value_a_run_takes() {
             r.err
         );
     }
+}
+
+/// On a terminal the summary with a model says the same, its long lines broken into rows with a
+/// mark, so that no text of the manifest's or of the model's stands where the value does.
+#[test]
+fn the_summary_with_a_model_is_broken_into_marked_rows_on_a_terminal() {
+    let argument = "x".repeat(60);
+    let server = format!("{OPEN}tools:\n  mcp:\n    - {{name: x, command: [srv, {argument}]}}\n");
+    let file = File::holding("a-sum-rows", &server);
+    let summarized = |name: &'static str| {
+        same_on_terminals(|o| {
+            let one = inspected_as(name, &model_digest(), &templates());
+            let fake = noting("a-sum-rows", vec![one]);
+            let files = Files {
+                store: Path::new("/nonexistent/secrets.toml"),
+                config: Path::new("/nonexistent/config.toml"),
+            };
+            let connect = || Client::connect(&fake.path);
+            summary(connect, &file.0, &model_digest(), files, o);
+        })
+    };
+    let ([whole, _], [rows, _]) = summarized("m.gguf");
+    assert!(whole.contains(&argument), "{whole}");
+    let (above, value) = rows.rsplit_once("\naccept ").unwrap();
+    assert_eq!(value.matches("\n  : ").count(), 1, "{value}");
+    for line in ["  its SHA-256 is ", "Approvals ", "The value below "] {
+        let (_, after) = above.split_once(&format!("\n{line}")).unwrap();
+        assert!(after.lines().nth(1).unwrap().starts_with("  : "), "{line}");
+    }
+    let ([_, err], [_, rows]) = summarized("a\\u{202e}b");
+    assert!(err.starts_with("sally: a launch cannot show "), "{err}");
+    assert!(rows.contains("\n  : "), "{rows}");
+}
+
+/// The summary with a model gives no value either when it was not shown whole: cut on a terminal, in
+/// a file on a full disk, or with an acknowledged risk on standard error that was cut. Control: the
+/// same manifest shown whole has its value. (Each place of a cut: `commands_tests.rs`.)
+#[test]
+fn a_summary_with_a_model_that_is_not_shown_whole_gives_no_value() {
+    let any = format!(
+        "{OPEN}network:\n  mode: proxy\n  acknowledge_unrestricted_egress: true\n  \
+         allow:\n    - host: \"*\"\n"
+    );
+    let file = File::holding("a-sum-cut", &any);
+    let run = |out: &mut dyn Sink, err: &mut dyn Sink| {
+        let fake = noting("a-sum-cut", vec![inspected()]);
+        let files = Files {
+            store: Path::new("/nonexistent/secrets.toml"),
+            config: Path::new("/nonexistent/config.toml"),
+        };
+        let connect = || Client::connect(&fake.path);
+        summary(
+            connect,
+            &file.0,
+            &model_digest(),
+            files,
+            &mut Out { out, err },
+        )
+    };
+    let said = "sally: this could not all be shown; do not accept a launch by it\n";
+    let text = |b| String::from_utf8(b).unwrap();
+
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    assert_eq!(run(&mut out, &mut err), EXIT_OK);
+    let (out, err) = (text(out), text(err));
+    assert!(out.ends_with(&format!("\naccept {}\n", accepted(&any))));
+    assert!(
+        err.contains("acknowledged: ") && !err.contains(said),
+        "{err}"
+    );
+
+    let (out, mut err) = (FailsOnce::after(200), Vec::new());
+    assert_eq!(run(&mut &out, &mut err), EXIT_FAILED);
+    let shown = rejoined(&out.shown());
+    assert!(!shown.contains("accept "), "{shown}");
+    assert!(text(err).ends_with(said));
+
+    let mut err = Vec::new();
+    assert_eq!(run(&mut Full(100), &mut err), EXIT_FAILED);
+    assert!(text(err).ends_with(said));
+
+    let (mut out, err) = (Vec::new(), FailsOnce::after(5));
+    assert_eq!(run(&mut out, &mut &err), EXIT_FAILED);
+    let out = text(out);
+    assert!(
+        out.contains("Runs with the model") && !out.contains("accept "),
+        "{out}"
+    );
+    assert!(rejoined(&err.shown()).ends_with(said));
 }
 
 /// A summary starts nothing, so its refusal of a model that the manifest does not name says nothing

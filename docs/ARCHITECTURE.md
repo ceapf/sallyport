@@ -1486,9 +1486,9 @@ request is `-32000` with `data`
     another notification than its own session's output or end stops the run as out of turn. What
     is typed meanwhile is read by nobody. When `sally run`, `sally chat`, `sally drill` or
     `sally sandbox run` without `--stdin` returns, whatever its exit code, it discards the unread
-    input of its terminal (`/dev/tty`), so the shell after it does not take that for a command. It does so only when one
-    of its standard streams is a terminal and its process group is the one in the foreground there:
-    a run in the background leaves the input to whoever uses the terminal.
+    input of its terminal (`/dev/tty`), so the shell after it does not take that for a command. It
+    does so only when one of its standard streams is a terminal and its process group is the one in
+    the foreground there: a run in the background leaves the input to whoever uses the terminal.
     A terminal narrower than 40 columns is refused, the one asked on too. A paused reader of its
     output ends the run and stops the session once a write of `sallyd`'s blocks for 10 s, which
     takes output enough to back up that far. The user starts `sally approve` first: while none
@@ -1689,14 +1689,19 @@ so none starts a row as a line of `sally`'s: what a tool gave or the script says
 `sally session drive`, the paths of `sally session changes` and of the staged changes that
 `sally run` lists, what a refusal by `sallyd` quotes, a model's name, chat templates and their keys
 in `sally models`, and the entries of `sally audit tail`. The first row of an item has the mark
-`  | ` and each later one `  : `, which no text can print there, so one item is not read as two. A
+`  | ` and each later one `  : `, which no text can print there, so one item is not read as two.
+What `sally` says of a manifest, the block of a launch and a session's line included, is lines of its
+own that quote it: the first row of each has no mark and starts with words of `sally`'s or with the
+session's id, and each later one has `  : ` (`marked::own`); a model's name in the block stands on
+rows that begin with `  | `. A launch does not ask on a terminal of fewer than 40 columns. A
 terminal of less than 6 columns has no room for a mark and a character, and breaks the rows itself;
 one that does not tell its size is taken for 40 columns, and does so if it has fewer. An item's rows
 are all cut for one reading of the size, so a terminal made narrower while it is written breaks the
-later ones. After a write that a terminal did not take whole, the next one on either of `sally`'s two
-streams starts a new row, and nothing of the failed one comes later (sally-cli `stdio.rs`). Off a
-terminal each stands in its line, unbroken and with no mark. TODO(#130): readable non-ASCII text
-passed through on a terminal known to take it.
+later ones. After a write that a terminal did not take whole, the next one on either of the two
+output streams that a command is given starts a new row, and nothing of the failed one comes later
+(sally-cli `stdio.rs`). The help, the errors before a command starts and the hidden prompt do not go
+through these two. Off a terminal each quoted text stands in its line, unbroken and with no mark.
+TODO(#130): readable non-ASCII text passed through on a terminal known to take it.
 
 ### 4.2 `agent.sock` — untrusted client (the harness). **Method table is a strict allowlist.**
 

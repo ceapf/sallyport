@@ -1,13 +1,16 @@
 #![allow(clippy::unwrap_used)]
 
-use sally_proto::ErrorData;
+use std::io;
 
-use super::{Out, Printer, failed};
-use crate::client::Error;
+use sally_proto::ErrorData;
+use serde_json::json;
+
+use super::{Out, Printer, failed, session_line, session_start};
+use crate::client::{Client, Error};
 use crate::marked::Sink;
 use crate::streams::{OwnLines, Shown};
-use crate::testkit::Screen;
-use crate::{EXIT_OK, EXIT_REFUSED};
+use crate::testkit::{FailsOnce, Screen, daemon, same_on_terminals};
+use crate::{EXIT_FAILED, EXIT_OK, EXIT_REFUSED};
 
 /// What `failed` prints of a refusal with `detail` and `errors` on `err`.
 fn refused(detail: Option<&str>, errors: &[&str], err: &mut dyn Sink) {
@@ -108,6 +111,105 @@ fn quoted_words_stand_below_their_line_on_a_terminal() {
     let rows = "name of  end\n  | a b\n  | c\n  | d\n  | \n  | e\n  | \\\\\\x1b\n  | f\n  | \\x1b\n  \
                 | \\x1b\n  | g\n  | \\x1b\n  | \\x1b\n";
     assert_eq!(String::from_utf8(out.0).unwrap(), rows);
+}
+
+/// The lines of a text that quotes a manifest are written as they are off a terminal, an empty one
+/// among them, and are broken on one. One byte that cannot be shown is told for good.
+#[test]
+fn a_text_that_quotes_a_manifest_is_the_same_off_a_terminal() {
+    let long = "x".repeat(46);
+    let print = |out: &mut dyn Sink| {
+        let mut err = Vec::new();
+        let mut o = Out { out, err: &mut err };
+        let mut p = Printer::new(&mut o);
+        p.own_text(&format!("a\n\n{long}\n"));
+        assert_eq!(p.code(), EXIT_OK);
+        p.own_text("b\x1b");
+        assert_eq!(p.code(), EXIT_REFUSED);
+        p.own_text("\x1b");
+        p.own_text("c");
+        assert_eq!(p.code(), EXIT_REFUSED);
+    };
+    let mut out = Vec::new();
+    print(&mut out);
+    let lines = format!("a\n\n{long}\nb\\x1b\n\\x1b\nc\n");
+    assert_eq!(String::from_utf8(out).unwrap(), lines);
+    let mut out = Screen::default();
+    print(&mut out);
+    let rows = lines.replace(&long, &format!("{}\n  : x", "x".repeat(45)));
+    assert_eq!(String::from_utf8(out.0).unwrap(), rows);
+}
+
+/// The value that accepts a launch ends what was shown whole. Cut anywhere, the rest of the review
+/// is not printed, its value least of all, and the exit is a failure; so it is when what went to
+/// standard error before was not taken.
+#[test]
+fn a_value_ends_only_a_review_that_was_shown_whole() {
+    let print = |out: &mut dyn Sink, reviewed: &io::Result<()>| {
+        let mut err = Vec::new();
+        let mut o = Out { out, err: &mut err };
+        let mut p = Printer::new(&mut o);
+        p.own_text("abc\ndef");
+        let code = p.value(reviewed, &[&["it"], &["ok ", "12"]]);
+        (code, String::from_utf8(err).unwrap())
+    };
+    let whole = "abc\ndef\nit\nok 12\n";
+    let said = "sally: this could not all be shown; do not accept a launch by it\n";
+    for left in 0..whole.len() {
+        let out = FailsOnce::after(left);
+        let (code, err) = print(&mut &out, &Ok(()));
+        assert_eq!((code, err.as_str()), (EXIT_FAILED, said), "{left}");
+        // The last cut takes the end of the last line alone.
+        let shown = out.shown();
+        let last = left == whole.len() - 1;
+        assert_eq!(shown.contains("ok 12"), last, "{left}: {shown}");
+        assert!(shown.len() <= left + 1, "{left}: {shown}");
+    }
+    let mut out = Screen::default();
+    assert_eq!(print(&mut out, &Ok(())), (EXIT_OK, String::new()));
+    assert_eq!(String::from_utf8(out.0).unwrap(), whole);
+    let mut out = Vec::new();
+    let lost = Err(io::ErrorKind::StorageFull.into());
+    assert_eq!(print(&mut out, &lost), (EXIT_FAILED, said.to_owned()));
+    assert_eq!(String::from_utf8(out).unwrap(), "abc\ndef\n");
+}
+
+/// A session's line holds the name that its manifest gives it: it is broken like every line that
+/// quotes one, whichever model the session has.
+#[test]
+fn a_sessions_line_is_broken_on_a_terminal() {
+    let none = json!({"kind": "none", "driven": false});
+    let library = json!({"kind": "library", "driven": false, "sha256": "ab".repeat(32)});
+    let scripted = json!({"kind": "scripted", "driven": true, "sha256": "cd".repeat(32),
+                          "turns": 2});
+    for model in [none, library, scripted] {
+        let s = json!({"id": "s-1", "manifest": "a".repeat(64), "container": "sp-w-s-1",
+                       "state": "running", "model": model});
+        let s = serde_json::from_value(s).unwrap();
+        let ([whole, _], [rows, _]) = same_on_terminals(|o| {
+            session_line(&mut Printer::new(o), &s);
+        });
+        assert_eq!(whole.lines().count(), 1, "{whole}");
+        assert!(rows.contains("\n  : "), "{rows}");
+    }
+}
+
+/// The path of a script that cannot be read can be a name that somebody else chose: it begins no
+/// row of its own, and nothing is sent.
+#[test]
+fn a_scripts_path_is_broken_on_a_terminal() {
+    let script = std::env::temp_dir().join(format!("sp-cli-no-{}", "x".repeat(50)));
+    let ([_, whole], [_, rows]) = same_on_terminals(|o| {
+        // It would answer, so that it notes a request if one came.
+        let mut fake = daemon("script-path", vec![Ok(json!({}))]);
+        let mut c = Client::connect(&fake.path).unwrap();
+        assert_eq!(session_start(&mut c, "", Some(&script), o), EXIT_FAILED);
+        drop(c);
+        assert!(fake.requests().is_empty());
+    });
+    assert!(whole.starts_with("sally: "), "{whole}");
+    assert_eq!(whole.lines().count(), 1, "{whole}");
+    assert!(rows.contains("\n  : "), "{rows}");
 }
 
 /// A text with a byte that cannot be shown makes the printer's code refused, and stays so after

@@ -12,14 +12,18 @@
 //!    escape of a control, a direction control or a byte that is not UTF-8, or an escape no
 //!    escaper writes (RT-MAN-05), refuses the launch (1), naming the first such line, escaped,
 //!    and why.
-//!    Warnings and acknowledged risks decide only which lines follow the summary.
+//!    Warnings and acknowledged risks decide only which lines follow the summary. On a terminal a
+//!    line that is longer than a row is broken here, and its later rows are marked, so no text of
+//!    the manifest begins a row that is not ([`crate::marked`]).
 //! 5. Every launch needs consent. A given `--accept-manifest` is the consent, on a terminal too:
 //!    it must name the SHA-256 of the text read (1 otherwise, never a question instead), and
 //!    every mount host must be written as the folder it resolved to (1 otherwise): the hash
 //!    names the text, not the folders. No launch output prints the hash of what was read.
 //! 6. With no flag, on a terminal (stdin is one and `/dev/tty` opens) the consent is exactly
 //!    `yes` typed after the question, with typed-ahead input discarded (if it cannot be, nothing
-//!    is read: 1). Off a terminal, a launch with no flag is refused (1).
+//!    is read: 1). A terminal that is narrower than the marked rows need is not asked on (1), and
+//!    shows no block; one that does not take the block and the question whole is not read from (1).
+//!    Off a terminal, a launch with no flag is refused (1).
 //!
 //! `sally run` ([`crate::agent`]) starts a model of the library too. Between steps 3 and 4 it asks
 //! `sallyd` which model that is; the block names it, and the consent covers it: a given
@@ -42,6 +46,7 @@ use sally_core::text;
 use crate::approve::Tty;
 use crate::commands::read_manifest;
 use crate::local::{Files, validated_text};
+use crate::marked::{Sink, check_width, own, own_lines, tell};
 use crate::{EXIT_FAILED, EXIT_REFUSED, clean};
 
 /// The question asked on a terminal.
@@ -72,7 +77,7 @@ pub struct Gate<'a, 't> {
 /// # Errors
 /// The exit code: 2 for a malformed flag or a manifest that cannot be read or inspected, 1 for
 /// a refusal.
-pub fn launch_text(manifest: &Path, g: Gate<'_, '_>, err: &mut dyn Write) -> Result<String, u8> {
+pub fn launch_text(manifest: &Path, g: Gate<'_, '_>, err: &mut dyn Sink) -> Result<String, u8> {
     let accept = parse_accept(g.accept, REVIEW, err)?;
     let read = read_checked(manifest, g.files, err)?;
     consent(&read, &[], &Covers::Text, accept.as_ref(), g.terminal, err)?;
@@ -168,15 +173,18 @@ pub(crate) fn consent(
     what: &Covers<'_>,
     accept: Option<&Digest>,
     terminal: Option<&mut Tty<'_>>,
-    err: &mut dyn Write,
+    err: &mut dyn Sink,
 ) -> Result<(), u8> {
     let holds = "the manifest's summary holds text that cannot be shown";
     let lines = block_or_refusal(&read.valid, besides, holds, err)?;
     // The terminal is used only when a question follows: with no flag.
     let mut terminal = terminal.filter(|_| accept.is_none());
     match terminal.as_mut() {
-        Some(t) => show(&lines, t.output),
-        None => show(&lines, err),
+        Some(t) => show_to_ask(&lines, t, err)?,
+        None => {
+            let size = err.terminal();
+            let _ = own_lines(err, size, &lines);
+        }
     }
     let matches = accept.map(|given| *given == what.value(&read.text));
     match decide(terminal.is_some(), matches) {
@@ -188,7 +196,7 @@ pub(crate) fn consent(
         Verdict::ByHash => {
             let hosts = read.valid.manifest.check_hosts_as_written(&read.env.home);
             hosts.map_err(|e| {
-                let _ = writeln!(err, "sally: {}", clean::line(&e.to_string()).text);
+                tell(err, &format!("sally: {e}"));
                 EXIT_REFUSED
             })
         }
@@ -216,20 +224,27 @@ fn block_or_refusal(
     v: &Validated,
     besides: &[String],
     holds: &str,
-    err: &mut dyn Write,
+    err: &mut dyn Sink,
 ) -> Result<Vec<String>, u8> {
     block_with(v, besides).map_err(|dirty| {
-        let _ = writeln!(err, "sally: {holds}, first: {dirty}; not started");
+        let _ = own(err, &format!("sally: {holds}, first: {dirty}; not started"));
         EXIT_REFUSED
     })
 }
 
-/// Writes the block's `lines` on `w`.
-fn show(lines: &[String], w: &mut dyn Write) {
-    for l in lines {
-        let _ = writeln!(w, "{l}");
-    }
-    let _ = w.flush();
+/// Shows the block's `lines` on `terminal`, where the question follows. One that is too narrow for
+/// marked rows would break them itself, just above the question: nothing is shown there, and the
+/// launch is refused on `err`. So is one whose block the terminal did not take whole.
+fn show_to_ask(lines: &[String], terminal: &mut Tty<'_>, err: &mut dyn Write) -> Result<(), u8> {
+    let size = (terminal.size)();
+    check_width(size, err)?;
+    own_lines(terminal.output, Some(size), lines).map_err(|e| {
+        let _ = writeln!(
+            err,
+            "sally: the terminal did not take what the launch grants: {e}; not started"
+        );
+        EXIT_REFUSED
+    })
 }
 
 /// `yes`: whether the question was answered so; any other answer is a refusal, and says so.
@@ -248,19 +263,20 @@ fn started(yes: bool, err: &mut dyn Write) -> Result<(), u8> {
 /// broken into rows is broken between its escapes ([`crate::marked::rows_of`]).
 ///
 /// # Errors
-/// The exit code, its reason on `err`: 1 for any answer but `yes`, or a line that cannot be shown
-/// (nothing is asked then); as [`validated_text`] for a manifest this host refuses.
+/// The exit code, its reason on `err`: 1 for any answer but `yes`, and with nothing asked for a line
+/// that cannot be shown, a terminal that is too narrow and a block that it does not take whole; as
+/// [`validated_text`] for a manifest this host refuses.
 pub fn own_launch(
     text: &str,
     besides: &[String],
     files: Files<'_>,
     terminal: &mut Tty<'_>,
-    err: &mut dyn Write,
+    err: &mut dyn Sink,
 ) -> Result<(), u8> {
     let (v, _) = validated_text(text, files, err)?;
     let holds = "this launch names what cannot be shown";
     let lines = block_or_refusal(&v, besides, holds, err)?;
-    show(&lines, terminal.output);
+    show_to_ask(&lines, terminal, err)?;
     started(asked_yes(terminal), err)
 }
 
@@ -323,22 +339,21 @@ pub(crate) fn parse_accept(
 pub(crate) fn read_checked(
     manifest: &Path,
     files: Files<'_>,
-    err: &mut dyn Write,
+    err: &mut dyn Sink,
 ) -> Result<Checked, u8> {
     let place = ManifestPlace::inspect(manifest).map_err(|e| {
-        let _ = writeln!(err, "sally: {}", clean::line(&e.to_string()).text);
+        tell(err, &format!("sally: {e}"));
         EXIT_FAILED
     })?;
     // TODO(#254): read by path after the inspection; one open by descriptor with a
     // regular-file check and an identity compare comes with the hop-by-hop resolution.
     let text = read_manifest(place.file()).map_err(|e| {
-        let msg = clean::line(&format!("{}: {e}", place.file().display())).text;
-        let _ = writeln!(err, "sally: {msg}");
+        tell(err, &format!("sally: {}: {e}", place.file().display()));
         EXIT_FAILED
     })?;
     let (valid, env) = validated_text(&text, files, err)?;
     if let Err(e) = valid.manifest.check_place(&place) {
-        let _ = writeln!(err, "sally: {}", clean::line(&e.to_string()).text);
+        tell(err, &format!("sally: {e}"));
         return Err(EXIT_REFUSED);
     }
     Ok(Checked { text, valid, env })
@@ -415,19 +430,20 @@ pub fn digest(text: &str) -> Digest {
 }
 
 /// Asks [`QUESTION`] on `t`, typed-ahead input discarded first: `true` only for a line that is
-/// exactly `yes` after trimming. Typed-ahead input that cannot be discarded (nothing is read
-/// then), the end of input, a failed read and a line over [`MAX_ANSWER`] bytes are `false`.
-/// After any answer but `yes`, what is left of the input is discarded too, so a refused paste
-/// does not reach the shell after `sally` exits.
+/// exactly `yes` after trimming. A question that `t` does not take and typed-ahead input that
+/// cannot be discarded (nothing is read then), the end of input, a failed read and a line over
+/// [`MAX_ANSWER`] bytes are `false`. After any answer but `yes`, what is left of the input is
+/// discarded too, so a refused paste does not reach the shell after `sally` exits.
 pub fn asked_yes(t: &mut Tty<'_>) -> bool {
-    let _ = write!(t.output, "{QUESTION}");
-    let _ = t.output.flush();
     let mut line = Vec::new();
-    let read = (t.flush)().and_then(|()| {
-        (&mut *t.input)
-            .take(MAX_ANSWER.saturating_add(1))
-            .read_until(b'\n', &mut line)
-    });
+    let read = write!(t.output, "{QUESTION}")
+        .and_then(|()| t.output.flush())
+        .and_then(|()| (t.flush)())
+        .and_then(|()| {
+            (&mut *t.input)
+                .take(MAX_ANSWER.saturating_add(1))
+                .read_until(b'\n', &mut line)
+        });
     let yes = match read {
         Ok(_) if line.ends_with(b"\n") => String::from_utf8(line).is_ok_and(|s| s.trim() == "yes"),
         _ => false,

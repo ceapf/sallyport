@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 
 use crate::client::{Client, Error};
 use crate::commands::{Out, call, failed};
-use crate::marked::rows_of;
+use crate::marked::{rows_of, tell};
 use crate::{EXIT_REFUSED, clean};
 
 /// How a manifest's `model.ref` names a model of the library.
@@ -113,7 +113,6 @@ pub(crate) fn choose(c: &mut Client, asked: &str, o: &mut Out<'_>) -> Result<Cho
 fn named(c: &mut Client, name: &str, o: &mut Out<'_>) -> Result<Digest, u8> {
     let all: Models =
         call(c, method::MODELS_LIST, json!({})).map_err(|e| failed(&e, &mut *o.err))?;
-    let shown = clean::line(name).text;
     let same: Vec<&str> = all
         .models
         .iter()
@@ -124,14 +123,15 @@ fn named(c: &mut Client, name: &str, o: &mut Out<'_>) -> Result<Digest, u8> {
         (true, [one]) => {
             return Digest::parse(one).map_err(|_| failed(&Error::Unexpected, &mut *o.err));
         }
-        (true, []) => format!("no model is listed as {shown} (see `sally models list`)"),
-        (true, _) => format!("more than one model is listed as {shown}; name one by its SHA-256:"),
+        (true, []) => format!("no model is listed as {name} (see `sally models list`)"),
+        (true, _) => format!("more than one model is listed as {name}; name one by its SHA-256:"),
         (false, _) => format!(
             "the library's list is too long to be sent whole, so which models are listed as \
-             {shown} is not known; name the model by its SHA-256"
+             {name} is not known; name the model by its SHA-256"
         ),
     };
-    let _ = writeln!(o.err, "sally: {why}");
+    // The name was typed here, but may have been copied from whoever named the file.
+    tell(o.err, &format!("sally: {why}"));
     for digest in &same {
         let _ = writeln!(o.err, "  {}", clean::line(digest).text);
     }

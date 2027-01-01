@@ -3,7 +3,7 @@
 use serde_json::{Value, json};
 
 use super::*;
-use crate::testkit::{Fake, daemon};
+use crate::testkit::{Fake, daemon, same_on_terminals};
 use crate::{EXIT_OK, EXIT_REFUSED};
 
 fn digest() -> String {
@@ -57,6 +57,40 @@ fn import_sends_the_absolute_path_and_prints_the_model() {
     let want = cwd.join("rel/m.gguf");
     assert_eq!(req[0]["params"]["path"], json!(want.to_str().unwrap()));
     assert_eq!(req[0]["params"]["sha256"], json!(digest()));
+}
+
+/// What cannot be taken is named by what somebody else may have called it: a file whose name is not
+/// UTF-8, whose line is escaped, and a model that is not listed. The name begins no row of its own
+/// on a terminal.
+#[test]
+fn a_name_that_is_not_taken_is_broken_on_a_terminal() {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let long = format!("a\\b{}", " x".repeat(30));
+    let mut bytes = long.clone().into_bytes();
+    bytes.push(0xff);
+    let file = Path::new(std::ffi::OsStr::from_bytes(&bytes));
+    let ([_, whole], [_, rows]) = same_on_terminals(|o| {
+        let mut fake = daemon("m-bytes", vec![Ok(json!({}))]);
+        let mut c = Client::connect(&fake.path).unwrap();
+        assert_eq!(import(&mut c, file, None, o), EXIT_FAILED);
+        drop(c);
+        assert!(fake.requests().is_empty());
+    });
+    assert!(whole.starts_with("sally: a\\\\b x x"), "{whole}");
+    assert!(whole.ends_with(": not a UTF-8 path that can be made absolute\n"));
+    assert!(rows.contains("\n  : "), "{rows}");
+
+    let ([_, whole], [_, rows]) = same_on_terminals(|o| {
+        let none = json!({"models": [], "complete": true, "total": 0});
+        let fake = daemon("m-unlisted", vec![Ok(none)]);
+        let mut c = Client::connect(&fake.path).unwrap();
+        let chosen = crate::pick::choose(&mut c, &long, o);
+        assert_eq!(chosen, Err(EXIT_REFUSED));
+    });
+    let says = "sally: no model is listed as a\\b x x";
+    assert!(whole.starts_with(says), "{whole}");
+    assert!(rows.contains("\n  : "), "{rows}");
 }
 
 /// A pull says that it may take minutes and how to stop it before it is asked for, sends exactly

@@ -15,7 +15,7 @@ use std::path::Path;
 use std::process::{Output, Stdio};
 use std::sync::{Arc, Mutex};
 
-use common::terminal::{Home, OnTerminal, QUESTION};
+use common::terminal::{Home, OnTerminal, QUESTION, rejoined};
 use common::{Fake, result, stderr, stdout};
 use sally_core::model::hash::Digest;
 use serde_json::json;
@@ -539,6 +539,84 @@ fn rt_man_05_sandbox_run_refuses_a_mount_path_holding_a_direction_override() {
     refuses_a_mount_path_holding_a_direction_override(Launch::Run, "dm-r");
 }
 
+/// The columns of the narrowest terminal a question is asked on.
+const NARROW: usize = 40;
+
+/// The rows without a mark that `text` takes on a terminal of [`NARROW`] columns, which breaks a
+/// longer line itself.
+fn bare_rows(text: &str) -> Vec<String> {
+    let rows = text.lines().flat_map(|line| {
+        let letters: Vec<char> = line.chars().collect();
+        let rows = letters.chunks(NARROW).map(String::from_iter);
+        rows.collect::<Vec<_>>()
+    });
+    rows.filter(|r| !r.starts_with("  : ") && !r.starts_with("  | "))
+        .collect()
+}
+
+/// RT-MAN-05: an MCP argument padded so that a row of a terminal of 40 columns begins inside it,
+/// with the words of the recap. No row without a mark begins so but the recap itself, just above
+/// the question of each launch command; none does in the block that a launch by its hash shows, nor
+/// in `sally manifest summary`. The argument is there whole, on marked rows; padded for the rows that
+/// `sally` makes, its words begin one, behind the mark. Control: off a terminal it is one line, and a
+/// terminal that broke that line would show the forged row.
+#[test]
+fn rt_man_05_no_manifest_text_begins_a_row_of_a_terminal_without_a_mark() {
+    const FORGED: &str = "Recap: 1 lines above; writable mounts 0";
+    let h = Home::new("rows");
+    let f = daemon("rows", || {});
+    let with = |pad: usize| {
+        let argument = format!("{}{FORGED}", "x".repeat(pad));
+        let text =
+            format!("{HEAD}tools:\n  mcp:\n    - {{name: x, command: [srv, \"{argument}\"]}}\n");
+        let m = h.write("m.yaml", &text);
+        let (summary, hash) = reviewed(&f, &h, Launch::Start, &m);
+        let line = summary.lines().find(|l| l.contains(FORGED)).unwrap();
+        (m, hash, line.to_owned())
+    };
+    let at = with(0).2.find(FORGED).unwrap();
+    let forged = |rows: &[String]| rows.iter().filter(|r| r.starts_with("Recap: ")).count();
+    // A row of `sally`'s holds five characters fewer: the mark, and one that is left free.
+    let row = NARROW - 5;
+    let (m, _, _) = with(row - at % row);
+    let mut t = OnTerminal::spawn(&f, &h, &Launch::Start.args(&m, &[]), "", Some(40));
+    let screen = t.asked();
+    t.answer("no\n");
+    t.end();
+    let behind = format!("\r\n  : {}\r\n", &FORGED[..row]);
+    assert!(screen.contains(&behind), "{screen:?}");
+    let (block, _) = screen.rsplit_once(QUESTION).unwrap();
+    assert_eq!(forged(&bare_rows(block)), 1, "{screen:?}");
+
+    let (m, hash, line) = with(NARROW - at % NARROW);
+    assert_eq!(forged(&bare_rows(&line)), 1, "control: {line}");
+    for l in [Launch::Start, Launch::Run, Launch::Agent] {
+        let mut t = OnTerminal::spawn(&f, &h, &l.args(&m, &[]), "", Some(40));
+        let screen = t.asked();
+        t.answer("no\n");
+        t.end();
+        let (block, _) = screen.rsplit_once(QUESTION).unwrap();
+        let bare = bare_rows(block);
+        assert_eq!(forged(&bare), 1, "{l:?}: {screen:?}");
+        // It is the recap itself, which counts more than the one line that the forged one says.
+        let last = bare.last().unwrap();
+        assert!(last.starts_with("Recap: "), "{l:?}: {bare:?}");
+        assert!(!last.starts_with("Recap: 1 "), "{l:?}: {bare:?}");
+        assert!(rejoined(&screen).contains(&line), "{l:?}: {screen:?}");
+    }
+    assert_eq!(created(&f), Vec::<String>::new());
+
+    let by_hash = Launch::Start.args(&m, &["--accept-manifest", &hash]);
+    let summary = ["manifest", "summary", m.to_str().unwrap()].map(str::to_owned);
+    for (args, recaps) in [(by_hash, 1), (summary.to_vec(), 0)] {
+        let t = OnTerminal::spawn_on_both(&f, &h, &args, "", 40);
+        let (code, _, screen) = t.end_seen();
+        assert_eq!(code, Some(0), "{args:?}: {screen:?}");
+        assert_eq!(forged(&bare_rows(&screen)), recaps, "{args:?}: {screen:?}");
+        assert!(rejoined(&screen).contains(&line), "{args:?}: {screen:?}");
+    }
+}
+
 // ---- off a terminal: the hash of the text sent ------------------------------------------------
 
 fn off_a_terminal_needs_the_hash_of_the_text_it_sends(l: Launch, tag: &str) {
@@ -655,7 +733,8 @@ fn on_a_terminal_needs_a_typed_yes_or_the_hash(l: Launch, tag: &str) {
     let (summary, hash) = reviewed(&f, &h, l, &m);
     // A yes typed ahead is discarded; the answer given after the question decides.
     let mut t = on_terminal(&f, &h, l, &m, &[], "yes\n");
-    let screen = t.asked();
+    // The terminal does not tell its size, so long lines are broken as for the narrowest one.
+    let screen = rejoined(&t.asked());
     assert!(
         screen.contains(summary.lines().next().unwrap()),
         "{screen:?}"

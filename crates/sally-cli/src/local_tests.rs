@@ -8,7 +8,7 @@ use sally_core::manifest::{AuditLevel, MAX_MANIFEST_BYTES};
 use serde_json::json;
 
 use super::*;
-use crate::testkit::Screen;
+use crate::testkit::{FailsOnce, Full, Screen, rejoined, same_on_terminals};
 
 const VALID: &str = "apiVersion: sallyport/v1\nkind: Manifest\nname: t\nmodel:\n  ref: any\n";
 
@@ -267,6 +267,43 @@ fn a_direction_override_in_a_mount_path_is_shown_escaped_and_starts_nothing() {
     );
 }
 
+/// What was not shown whole is not accepted unseen: a summary that the terminal took only in part
+/// has no hash below it, says so and exits 2. So does one whose warning on standard error was cut,
+/// and one that goes to a file on a full disk. (Each place of a cut: `commands_tests.rs`.)
+#[test]
+fn a_summary_that_is_not_shown_whole_gives_no_hash() {
+    let (s, m, _, _gone) = mounting("cut", "p");
+    let (store, config) = (s.store(), s.config());
+    let hash = consent::digest(&std::fs::read_to_string(&m).unwrap());
+    let run = |out: &mut dyn Sink, err: &mut dyn Sink| {
+        manifest_summary(&m, files(&store, &config), &mut Out { out, err })
+    };
+    let said = "sally: this could not all be shown; do not accept a launch by it\n";
+    let (out, mut err) = (FailsOnce::after(400), Vec::new());
+    assert_eq!(run(&mut &out, &mut err), EXIT_FAILED);
+    let (shown, err) = (out.shown(), String::from_utf8(err).unwrap());
+    assert!(!rejoined(&shown).contains(hash.as_hex()), "{shown}");
+    assert!(err.ends_with(said), "{err}");
+
+    let (mut out, err) = (Vec::new(), FailsOnce::after(5));
+    assert_eq!(run(&mut out, &mut &err), EXIT_FAILED);
+    let out = String::from_utf8(out).unwrap();
+    assert!(
+        out.contains("can read") && !out.contains("sha256 "),
+        "{out}"
+    );
+    // What comes after the cut warning is said all the same.
+    let err = rejoined(&err.shown());
+    assert!(
+        err.contains("write the host as that folder\n") && err.ends_with(said),
+        "{err}"
+    );
+
+    let mut err = Vec::new();
+    assert_eq!(run(&mut Full(100), &mut err), EXIT_FAILED);
+    assert!(String::from_utf8(err).unwrap().ends_with(said));
+}
+
 /// A long path of letters outside ASCII pushes the warning past the diagnostic cut (300
 /// characters, each letter written as an 8-byte escape): the cut ends before an escape, never
 /// inside one, so the block still reads and the manifest can be accepted.
@@ -284,6 +321,55 @@ fn a_long_non_ascii_mount_path_is_cut_between_escapes_and_can_be_accepted() {
     let (code, out, err) = run(|o| manifest_summary(&m, files(&s.store(), &s.config()), o));
     assert_eq!(code, EXIT_OK, "{err}");
     assert!(out.contains("sha256 "), "{out}");
+}
+
+/// Every line that `manifest validate` and `manifest summary` print can hold what a manifest or a
+/// path says. On a terminal each that is longer than a row is broken with a mark before its later
+/// rows, so none of them reads as the `valid` line or as the hash; the lines are the same ones.
+#[test]
+fn what_is_said_of_a_manifest_is_broken_into_marked_rows_on_a_terminal() {
+    let (s, shown, _, _gone) = mounting("rows", "p");
+    let (bad, hidden, _, _gone) = mounting("rows-bad", "a\u{202e}b");
+    let mut refused = std::fs::read_to_string(&shown).unwrap();
+    refused.push_str("bogus: 1\n");
+    let refused = s.file("refused.yaml", &refused);
+    let absent = s.0.join("absent.yaml");
+    let config = s.file("bad.toml", "nothing = 1\n");
+    let (at, at_bad) = ((s.store(), s.config()), (bad.store(), bad.config()));
+    let summary = |file: &Path, (store, config): &(PathBuf, PathBuf)| {
+        same_on_terminals(|o| {
+            manifest_summary(file, files(store, config), o);
+        })
+    };
+    let validate = |file: &Path, (store, config): &(PathBuf, PathBuf)| {
+        same_on_terminals(|o| {
+            manifest_validate(file, files(store, config), o);
+        })
+    };
+    // Each line of these is long, so each has a row with the mark, on the stream it is written on.
+    let marked = |stream: &str| stream.matches("\n  : ").count();
+    let (whole, rows) = summary(&shown, &at);
+    assert!(whole[0].starts_with("[data-can-leave] "), "{whole:?}");
+    assert!(whole[1].contains("warning: network.allow: "), "{whole:?}");
+    assert!(whole[1].contains(".host is written "), "{whole:?}");
+    let (hash, _) = rows[0].rsplit_once("\n  : ").unwrap();
+    assert!(hash.contains("\nsha256 "), "{hash}");
+    assert!(whole[1].lines().count() == 2 && marked(&rows[1]) > 2);
+
+    let (whole, rows) = validate(&shown, &at);
+    assert!(whole[0].contains("[data-can-leave]"), "{whole:?}");
+    assert!(rows[0].ends_with("\nvalid (sallyd checks again when a session sta\n  : rts)\n"));
+
+    for (stream, starts) in [
+        (validate(&hidden, &at_bad), "sally: a launch cannot show "),
+        (validate(&refused, &at), "error: bogus: "),
+        (validate(&absent, &at), "sally: /"),
+        (validate(&shown, &(s.store(), config)), "sally: "),
+    ] {
+        let ([_, err], [_, rows]) = stream;
+        assert!(err.starts_with(starts), "{starts}: {err}");
+        assert!(marked(&rows) > 0, "{starts}: {rows}");
+    }
 }
 
 /// A store that cannot be read fails a manifest naming a secret with 2 (could
