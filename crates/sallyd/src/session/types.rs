@@ -17,7 +17,8 @@ pub enum StopReason {
     /// `runtime.timeout` ran out, counted from the workspace's `podman init`; `session.timeout`
     /// is audited before the kill, or the kill goes on after 1 s without an answer from the log.
     Timeout,
-    /// A session task panicked; `session.crash` is audited first, within the same second.
+    /// A session task panicked; `session.crash` is audited first, or the kill goes on after 1 s
+    /// without an answer from the log, as for `Timeout`.
     Crash,
     /// `sallyd` is shutting down (SIGTERM, SIGINT).
     Shutdown,

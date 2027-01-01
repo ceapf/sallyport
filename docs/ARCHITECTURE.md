@@ -2004,7 +2004,7 @@ sequenceDiagram
     D->>LIB: promote the verified file (the tail only)
     alt any check fails
         LIB->>LIB: delete the partial (a short one is kept to resume)
-        D->>D: audit model.refuse(reason, and the digest of the bytes on a mismatch)
+        D->>D: audit model.refuse(reason, and a digest on a mismatch or for a bad blob in place)
         D-->>U: error with reason
     else ok
         LIB->>D: the gate: audit model.import (not written: nothing changes, no reply)
