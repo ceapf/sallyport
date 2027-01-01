@@ -4,8 +4,8 @@
 # or a folder in the binary's place it installs nothing, and with a wrong sum it never opens the
 # archive. The download is https only, also after a redirect, with a size and a time limit and no
 # proxy of the caller's. A tool that it does not know is refused before anything is fetched. Also
-# checks that ci.yml takes both tools from it, and images.yml cargo-nextest with ci.yml's version and
-# sum. No network: curl is a stand-in. Runs via `make test-scripts`.
+# checks that ci.yml takes both tools from it, and images.yml and nightly.yml cargo-nextest with
+# ci.yml's version and sum. No network: curl is a stand-in. Runs via `make test-scripts`.
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -149,9 +149,9 @@ tool=none
 refused "no argument" "usage"
 refused "an empty tool" "unknown tool" "" 1.2.3 "$(printf '0%.0s' {1..64})" "$tmp/to"
 
-# ci.yml and images.yml: the four jobs that use a tool take it from the script, with the version and
-# the sum above them, look at what they got, and build neither. A line is compared whole, but for its
-# indentation.
+# ci.yml, images.yml and nightly.yml: the six jobs that use a tool take it from the script, with the
+# version and the sum above them, look at what they got, and build neither. A line is compared whole,
+# but for its indentation.
 workflows="$root/.github/workflows"
 job() { awk -v j="  $1:" '/^  [a-z]/ { on = ($0 == j) } on' "$workflows/$file.yml"; }
 # takes <job> <tool> <its variables' prefix> <the line that looks at the version>, in $file.yml
@@ -171,17 +171,23 @@ takes() {
   nextest='run: cargo nextest --version | grep -Fw "$CARGO_NEXTEST_VERSION"'
   file=images
   takes images cargo-nextest CARGO_NEXTEST "$nextest"
+  file=nightly
+  takes mutants cargo-nextest CARGO_NEXTEST "$nextest"
+  takes mutants-wide cargo-nextest CARGO_NEXTEST "$nextest"
   file=ci
   takes rust cargo-nextest CARGO_NEXTEST "$nextest"
   takes redteam-part cargo-nextest CARGO_NEXTEST "$nextest"
   takes fuzz-part cargo-fuzz CARGO_FUZZ \
     'run: cargo "+$FUZZ_NIGHTLY" fuzz --version | grep -Fw "$CARGO_FUZZ_VERSION"'
 }
-# One version and one sum in both files: a sum that was looked at in one is the other's too.
-tool="ci.yml and images.yml"
+# One version and one sum in the three files: a sum that was looked at in one is the others' too.
 pins() { grep -E '^  CARGO_NEXTEST_(VERSION|SHA256): ' "$workflows/$1.yml"; }
-[ "$(pins ci | wc -l)" -eq 2 ] || bad "ci.yml has not one version and one sum of cargo-nextest"
-[ "$(pins images)" = "$(pins ci)" ] || bad "they pin cargo-nextest differently"
+tool="ci.yml"
+[ "$(pins ci | wc -l)" -eq 2 ] || bad "it has not one version and one sum of cargo-nextest"
+for file in images nightly; do
+  tool="ci.yml and $file.yml"
+  [ "$(pins "$file")" = "$(pins ci)" ] || bad "they pin cargo-nextest differently"
+done
 
 [ "$fail" -eq 0 ] && echo "install_release_test: ok"
 exit "$fail"

@@ -3482,8 +3482,8 @@ cache decides a gate, because a poisoned cache entry would print whatever versio
 Tools are built with `cargo install --locked --version <pinned>`, but for cargo-nextest in the
 `rust` and `redteam-part` jobs and cargo-fuzz in `fuzz-part`: there `scripts/install-release.sh`
 takes the project's own release binary, once its archive has the SHA-256 that `ci.yml` commits, and
-fails on any other sum. The `images` job of `images.yml` takes cargo-nextest the same way, with the
-same version and sum):
+fails on any other sum. The `images` job of `images.yml` and the nightly's mutation jobs take
+cargo-nextest the same way, with the same version and sum):
 
 | Job | Gate |
 |---|---|
