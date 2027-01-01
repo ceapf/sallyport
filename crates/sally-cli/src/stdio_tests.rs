@@ -126,8 +126,9 @@ fn nothing_is_added_off_a_terminal() {
     assert_eq!(screen.shown(), "x");
 }
 
-/// A write that a signal interrupts has written nothing: it is done again, and the row goes on. One
-/// that takes nothing and names no error is a failed one.
+/// A write that a signal interrupts has written nothing: it is done again, and the row goes on, as
+/// it does after one of no text. One that takes nothing of a text and names no error is a failed
+/// one, that of the newline before a new row too: the text is not written without it.
 #[test]
 fn an_interrupted_write_cuts_nothing() {
     struct Once(Option<io::Result<usize>>, Vec<u8>);
@@ -147,10 +148,14 @@ fn an_interrupted_write_cuts_nothing() {
     let Both { out: mut a, err: b } = Both::of(Once(None, Vec::new()), Full(0));
     a.write_all(b"ab").unwrap();
     a.w.0 = Some(Err(io::ErrorKind::Interrupted.into()));
-    a.write_all(b"cd").unwrap();
+    a.write_all(b"c").unwrap();
+    assert_eq!(a.write(b"").unwrap(), 0);
+    a.write_all(b"d").unwrap();
     assert_eq!(a.w.1, b"abcd");
-    a.w.0 = Some(Ok(0));
-    assert!(a.write_all(b"ef").is_err());
+    for text in [b"ef", b"xy"] {
+        a.w.0 = Some(Ok(0));
+        assert!(a.write_all(text).is_err());
+    }
     a.write_all(b"gh").unwrap();
     assert_eq!(a.w.1, b"abcd\ngh");
     assert!(a.flush().is_err());
