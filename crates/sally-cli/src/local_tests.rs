@@ -8,7 +8,7 @@ use sally_core::manifest::{AuditLevel, MAX_MANIFEST_BYTES};
 use serde_json::json;
 
 use super::*;
-use crate::testkit::{Screen, same_on_terminals};
+use crate::testkit::{FailsOnce, Full, Screen, rejoined, same_on_terminals};
 
 const VALID: &str = "apiVersion: sallyport/v1\nkind: Manifest\nname: t\nmodel:\n  ref: any\n";
 
@@ -265,6 +265,43 @@ fn a_direction_override_in_a_mount_path_is_shown_escaped_and_starts_nothing() {
         err.contains(said) && err.contains("it holds \\u{202e}"),
         "{err}"
     );
+}
+
+/// What was not shown whole is not accepted unseen: a summary that the terminal took only in part
+/// has no hash below it, says so and exits 2. So does one whose warning on standard error was cut,
+/// and one that goes to a file on a full disk. (Each place of a cut: `commands_tests.rs`.)
+#[test]
+fn a_summary_that_is_not_shown_whole_gives_no_hash() {
+    let (s, m, _, _gone) = mounting("cut", "p");
+    let (store, config) = (s.store(), s.config());
+    let hash = consent::digest(&std::fs::read_to_string(&m).unwrap());
+    let run = |out: &mut dyn Sink, err: &mut dyn Sink| {
+        manifest_summary(&m, files(&store, &config), &mut Out { out, err })
+    };
+    let said = "sally: this could not all be shown; do not accept a launch by it\n";
+    let (out, mut err) = (FailsOnce::after(400), Vec::new());
+    assert_eq!(run(&mut &out, &mut err), EXIT_FAILED);
+    let (shown, err) = (out.shown(), String::from_utf8(err).unwrap());
+    assert!(!rejoined(&shown).contains(hash.as_hex()), "{shown}");
+    assert!(err.ends_with(said), "{err}");
+
+    let (mut out, err) = (Vec::new(), FailsOnce::after(5));
+    assert_eq!(run(&mut out, &mut &err), EXIT_FAILED);
+    let out = String::from_utf8(out).unwrap();
+    assert!(
+        out.contains("can read") && !out.contains("sha256 "),
+        "{out}"
+    );
+    // What comes after the cut warning is said all the same.
+    let err = rejoined(&err.shown());
+    assert!(
+        err.contains("write the host as that folder\n") && err.ends_with(said),
+        "{err}"
+    );
+
+    let mut err = Vec::new();
+    assert_eq!(run(&mut Full(100), &mut err), EXIT_FAILED);
+    assert!(String::from_utf8(err).unwrap().ends_with(said));
 }
 
 /// A long path of letters outside ASCII pushes the warning past the diagnostic cut (300

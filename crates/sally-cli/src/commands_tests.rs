@@ -1,5 +1,7 @@
 #![allow(clippy::unwrap_used)]
 
+use std::io;
+
 use sally_proto::ErrorData;
 use serde_json::json;
 
@@ -7,7 +9,7 @@ use super::{Out, Printer, failed, session_line, session_start};
 use crate::client::{Client, Error};
 use crate::marked::Sink;
 use crate::streams::{OwnLines, Shown};
-use crate::testkit::{Screen, daemon, same_on_terminals};
+use crate::testkit::{FailsOnce, Screen, daemon, same_on_terminals};
 use crate::{EXIT_FAILED, EXIT_OK, EXIT_REFUSED};
 
 /// What `failed` prints of a refusal with `detail` and `errors` on `err`.
@@ -136,6 +138,40 @@ fn a_text_that_quotes_a_manifest_is_the_same_off_a_terminal() {
     print(&mut out);
     let rows = lines.replace(&long, &format!("{}\n  : x", "x".repeat(45)));
     assert_eq!(String::from_utf8(out.0).unwrap(), rows);
+}
+
+/// The value that accepts a launch ends what was shown whole. Cut anywhere, the rest of the review
+/// is not printed, its value least of all, and the exit is a failure; so it is when what went to
+/// standard error before was not taken.
+#[test]
+fn a_value_ends_only_a_review_that_was_shown_whole() {
+    let print = |out: &mut dyn Sink, reviewed: &io::Result<()>| {
+        let mut err = Vec::new();
+        let mut o = Out { out, err: &mut err };
+        let mut p = Printer::new(&mut o);
+        p.own_text("abc\ndef");
+        let code = p.value(reviewed, &[&["it"], &["ok ", "12"]]);
+        (code, String::from_utf8(err).unwrap())
+    };
+    let whole = "abc\ndef\nit\nok 12\n";
+    let said = "sally: this could not all be shown; do not accept a launch by it\n";
+    for left in 0..whole.len() {
+        let out = FailsOnce::after(left);
+        let (code, err) = print(&mut &out, &Ok(()));
+        assert_eq!((code, err.as_str()), (EXIT_FAILED, said), "{left}");
+        // The last cut takes the end of the last line alone.
+        let shown = out.shown();
+        let last = left == whole.len() - 1;
+        assert_eq!(shown.contains("ok 12"), last, "{left}: {shown}");
+        assert!(shown.len() <= left + 1, "{left}: {shown}");
+    }
+    let mut out = Screen::default();
+    assert_eq!(print(&mut out, &Ok(())), (EXIT_OK, String::new()));
+    assert_eq!(String::from_utf8(out.0).unwrap(), whole);
+    let mut out = Vec::new();
+    let lost = Err(io::ErrorKind::StorageFull.into());
+    assert_eq!(print(&mut out, &lost), (EXIT_FAILED, said.to_owned()));
+    assert_eq!(String::from_utf8(out).unwrap(), "abc\ndef\n");
 }
 
 /// A session's line holds the name that its manifest gives it: it is broken like every line that

@@ -399,7 +399,8 @@ fn nothing_else(c: &mut Client) -> Result<(), Error> {
 /// `sally manifest summary <file> --model <name|sha256>`: the manifest's summary, as without the
 /// flag, then the lines that a run with that model adds to its block, then, last, `accept <hex>`:
 /// what `sally run`'s `--accept-manifest` takes. A block with a line that cannot be shown has no
-/// value, and neither has a manifest that asks for a recording while no key for one is configured.
+/// value, and neither has a manifest that asks for a recording while no key for one is configured,
+/// nor a review that was not taken whole where it was written ([`Printer::value`]).
 pub fn summary(
     connect: impl FnOnce() -> Result<Client, Error>,
     path: &Path,
@@ -428,7 +429,7 @@ fn summarized(
     })?;
     let mut c = connect().map_err(|e| failed(&e, &mut *o.err))?;
     let model = choose(&mut c, &asked, o)?;
-    review(&valid, &env, o.err);
+    let reviewed = review(&valid, &env, o.err);
     let more = besides(&model, key.as_ref());
     let block = block_with(&valid, &more);
     let mut p = Printer::new(o);
@@ -439,16 +440,17 @@ fn summarized(
     if let Err(dirty) = block {
         return Ok(unshowable(p.o.err, &dirty));
     }
-    p.own(&[
+    let value: Digest = accept_value(&text, &model.digest, &model.templates);
+    let accept = ["accept ", value.as_hex()];
+    let mut lines: Vec<&[&str]> = vec![&[
         "The value below accepts this text, this model and its templates. ",
         "It does not cover the task.",
-    ]);
+    ]];
     if key.is_some() {
-        p.own(&["It does not cover the key for the recording."]);
+        lines.push(&["It does not cover the key for the recording."]);
     }
-    let value: Digest = accept_value(&text, &model.digest, &model.templates);
-    p.own(&["accept ", value.as_hex()]);
-    Ok(p.code())
+    lines.push(&accept);
+    Ok(p.value(&reviewed, &lines))
 }
 
 #[cfg(test)]

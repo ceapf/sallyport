@@ -288,7 +288,9 @@ Without `--model`, `sally manifest summary` ends with the line `sha256 <hex>`, t
 computes the hash it passes accepts the manifest unread, as a hash that ships with one does; so
 the flags' help says never to do that. Its stderr carries the warnings and acknowledged risks a
 launch shows, and any mount host not written as its folder. A manifest whose launch block holds a
-line that cannot be shown (as above) prints no hash and exits 1.
+line that cannot be shown (as above) prints no hash and exits 1. Any other whose summary was not
+taken whole where it was written, or whose stderr was not, says so, prints no hash and exits 2.
+With `--model` both hold for the value after `accept`.
 
 Not covered (#255): what is shown, and what a typed `yes` or a hash accepts, comes from the CLI's
 own validation under its own host facts. `sallyd` validates the text it is sent again under its

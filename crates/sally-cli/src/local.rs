@@ -6,6 +6,7 @@
 //! again, against the host facts it read at start, when a session starts. At a launch the same
 //! validation ([`validated_text`]) is a gate that can only refuse ([`crate::consent`]).
 
+use std::io;
 use std::path::Path;
 
 use sally_core::audit::{HeadStatus, VerifyErrorKind, VerifyReport, tail, verify};
@@ -115,34 +116,34 @@ pub(crate) fn unshowable(err: &mut dyn Sink, dirty: &str) -> u8 {
 /// warnings and acknowledged risks a launch shows go to `err`, so a review sees everything the
 /// hash accepts, and so does a mount host not written as the folder it is (a launch accepted by
 /// the hash alone refuses it). A manifest whose launch block holds a line that cannot be shown
-/// starts nothing: no hash for it, and 1.
+/// starts nothing: no hash for it, and 1. Nor is there one when some of this was not taken where it
+/// was written: 2.
 pub fn manifest_summary(path: &Path, files: Files<'_>, o: &mut Out<'_>) -> u8 {
     let (text, v, env) = match validated(path, files, o) {
         Ok(v) => v,
         Err(code) => return code,
     };
-    review(&v, &env, o.err);
+    let reviewed = review(&v, &env, o.err);
     let shown = consent::block(&v);
     let mut p = Printer::new(o);
     p.own_text(&summary(&v.manifest));
     match shown {
-        Ok(_) => {
-            p.own(&["sha256 ", consent::digest(&text).as_hex()]);
-            p.code()
-        }
+        Ok(_) => p.value(&reviewed, &[&["sha256 ", consent::digest(&text).as_hex()]]),
         Err(dirty) => unshowable(p.o.err, &dirty),
     }
 }
 
 /// What a review of `v` says on `err` besides its summary: each warning and acknowledged risk, and
 /// a mount host that is not written as the folder it is.
-pub(crate) fn review(v: &Validated, env: &HostEnv, err: &mut dyn Sink) {
-    for l in consent::besides_summary(v) {
-        marked::tell(err, &l);
-    }
-    if let Err(e) = v.manifest.check_hosts_as_written(&env.home) {
-        marked::tell(err, &e.to_string());
-    }
+///
+/// # Errors
+/// `err` did not take all of it.
+pub(crate) fn review(v: &Validated, env: &HostEnv, err: &mut dyn Sink) -> io::Result<()> {
+    let hosts = v.manifest.check_hosts_as_written(&env.home);
+    let said = consent::besides_summary(v).into_iter();
+    said.chain(hosts.err().map(|e| e.to_string()))
+        .map(|line| marked::own(err, &clean::line(&line).text))
+        .fold(Ok(()), io::Result::and)
 }
 
 /// `sally audit verify`: 0 verified; 1 the log failed verification (the first
