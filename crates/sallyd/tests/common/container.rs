@@ -1961,8 +1961,8 @@ pub async fn exec(r: &Running, script: &str) -> (i32, String) {
 /// passed on that.
 pub const ANSWERED: &str = "the-command-ran";
 
-/// `script`, which prints [`ANSWERED`] once it succeeded. A failure keeps its exit code and prints
-/// none.
+/// `script`, which prints [`ANSWERED`] once its last command succeeded. A failure there keeps its
+/// exit code and prints none; a script of several commands chains them with `&&`.
 #[allow(dead_code)] // Not every test file has a command with an empty answer.
 pub fn marked(script: &str) -> String {
     format!("{script} && echo {ANSWERED}")

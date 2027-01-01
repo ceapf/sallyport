@@ -1931,8 +1931,8 @@ fn rt_ag_09_a_busy_walk_does_not_delay_another_sessions_floor() {
             mounts(&[mount("~/code/other", "/workspace/o", "staged")])
         ));
         let busy = x.launch(&tree, "busy").await.unwrap();
-        let script = "cd /workspace/o; for d in $(seq 1 100); do mkdir t$d; \
-             (cd t$d; seq 1 2000 | xargs touch); done";
+        let script = "cd /workspace/o && for d in $(seq 1 100); do mkdir t$d && \
+             (cd t$d && seq 1 2000 | xargs touch) || exit 1; done";
         succeeded(sh(&busy, &marked(script)).await);
         let rw =
             x.f.load(&mounts(&[mount("~/code/myproject", "/workspace/p", "rw")]));

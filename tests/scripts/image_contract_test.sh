@@ -259,7 +259,8 @@ for file in images/pins images/pins-gpu images/bases images/env images/contract 
   listed "$file" || bad "the list lacks $file"
 done
 # The helper's two modules are watched as one file each: a part split off, into a folder or beside
-# them, must join the list. A `*` of git's matches a `/` too.
+# them, must join the list, and then the ones that are left out here. A `*` of git's matches a `/`
+# too.
 parts="$(cd "$root" && git ls-files -- 'crates/sallyd/src/daemon/helper*' 'crates/sallyd/src/sandbox/hermetic*' \
   ':!crates/sallyd/src/daemon/helper.rs' ':!crates/sallyd/src/sandbox/hermetic.rs' \
   ':!crates/sallyd/src/sandbox/hermetic_tests.rs')"
