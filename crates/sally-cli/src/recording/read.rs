@@ -261,7 +261,8 @@ const HELD: &str = "a session is starting, or a container of a start that failed
 /// that is there and has a session, or does not say, refuses it all the same.
 ///
 /// What this does not see: a session whose start `sallyd` is still checking, one that begins later,
-/// and for a file a `sallyd` whose folder that variable does not name.
+/// and for a file a `sallyd` whose folder that variable does not name, or whose sessions run while
+/// nobody listens (TODO(#683): whether a file of this computer is to need its answer).
 fn alone(
     source: Source<'_>,
     connect: &mut dyn FnMut() -> Result<Client, Error>,
