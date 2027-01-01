@@ -160,14 +160,15 @@ for `[recording]` alone, so that a key set up while it runs is the one it compar
 whole file has to parse for that. If it does not, after a change made while `sallyd` runs, `sallyd`
 refuses a create that is to be recorded, `recording-config`, unless something before that refused it
 already, and starts others as before; `sally` reads the file for every launch, so it launches
-nothing then. The reader opens `/` and then each folder of the path in turn on descriptors,
-following no link (`RESOLVE_NO_SYMLINKS`); each folder must be owned by root or the user and not
-writable by group or others, the owner and write rules of the folders above a configured binary.
-No link is followed anywhere on the path, a root-owned one included, which is stricter than a
-configured binary's check (that judges a link by its target's folders): a host whose home or XDG
-folder is reached through a link (an image-based distribution's `/home`, a home moved to another
-disk) is refused at start naming the link, and so is a folder on the way that group or others
-can write (a `002` umask can leave one), even when the file itself is missing. The file is opened
+nothing then; for one that is to be recorded it reads it once more, for the recording key. The
+reader opens `/` and then each folder of the path in turn on descriptors, following no link
+(`RESOLVE_NO_SYMLINKS`); each folder must be owned by root or the user and not writable by group or
+others, the owner and write rules of the folders above a configured binary. No link is followed
+anywhere on the path, a root-owned one included, which is stricter than a configured binary's check
+(that judges a link by its target's folders): a host whose home or XDG folder is reached through a
+link (an image-based distribution's `/home`, a home moved to another disk) is refused at start
+naming the link, and so is a folder on the way that group or others can write (a `002` umask can
+leave one), even when the file itself is missing. The file is opened
 beneath the last folder, again following no link, and must be a regular file owned by the user,
 not writable by group or others, with one hard link, within a size bound (64 KiB and 4 KiB), read
 one byte past it. A failure refuses the start (the CLI: the command) naming the file and the
@@ -213,25 +214,26 @@ the launch `digest-mismatch`; nothing is pulled. An inference launch is refused 
 unless `engine_commit` is there and is the commit that the model checks were written for
 (`sally_core::model::ENGINE_COMMIT`): another engine may read a file otherwise than the parser
 that passed it. A launch takes no image alone, but one value that holds an image and the
-commit named beside it (`Bundled::engine`, `Bundled::card_engine`); outside the tests only the lock's reader makes a
-`Bundled`. The image must name the same commit itself, as 40 lowercase hex digits in its label
-`sallyport.engine-commit`, read by digest from the local store: a lock and an image that do not
-belong together are refused `engine-mismatch` too, and so is an image without the label. A second
-label, `sallyport.engine-kind`, stands on the graphics card's engine image alone, with the value
-`card`: an engine for the processor is refused `engine-mismatch` when its image has that label,
-whatever it says, and one for the graphics card when its image does not say `card`.
+commit named beside it (`Bundled::engine`, `Bundled::card_engine`); outside the tests only the
+lock's reader makes a `Bundled`. The image must name the same commit itself, as 40 lowercase hex
+digits in its label `sallyport.engine-commit`, read by digest from the local store: a lock and an
+image that do not belong together are refused `engine-mismatch` too, and so is an image without the
+label. A second label, `sallyport.engine-kind`, stands on the graphics card's engine image alone,
+with the value `card`: an engine for the processor is refused `engine-mismatch` when its image has
+that label, whatever it says, and one for the graphics card when its image does not say `card`.
 
 A fifth key, `inference-gpu`, in the same form, names the engine image for the graphics card. It
 stands only in a lock that `make images-gpu` wrote. `sallyd` reads the key and counts its digest
 among the bundled ones. A session whose engine runs on the card gets this image, and every other the
 `inference` one; neither stands in for the other. A `sallyd` that does not know the key refuses its
-start with such a lock, so `sallyd` is updated before such a lock is installed. The image has its engine from the same source at the same commit,
-compiled with NVIDIA's CUDA 12.9. A program that is to load the driver cannot be static, so the
-image holds the loader and five C libraries beside the engine (`images/inference-gpu/files`); what
-the engine needs of CUDA is linked into it. It declares two variables, `PATH` and
-`LD_LIBRARY_PATH=/usr/lib/wsl/lib`, and carries the label `sallyport.engine-kind=card` too, which
-the processor's image must not have. Its network inputs stand in a file of their own,
-`images/pins-gpu`, so nothing of it changes what the other images are built from.
+start with such a lock, so `sallyd` is updated before such a lock is installed. The image has its
+engine from the same source at the same commit, compiled with NVIDIA's CUDA 12.9. A program that is
+to load the driver cannot be static, so the image holds the loader and five C libraries beside the
+engine (`images/inference-gpu/files`); what the engine needs of CUDA is linked into it. It declares
+two variables, `PATH` and `LD_LIBRARY_PATH=/usr/lib/wsl/lib`, and carries the label
+`sallyport.engine-kind=card` too, which the processor's image must not have. Its network inputs
+stand in a file of their own, `images/pins-gpu`, so nothing of it changes what the other images are
+built from.
 
 Every bundled image must also carry this `sallyd`'s contract number, exactly, in its label
 `sallyport.contract` (`images/contract`, `sally_core::image_contract::IMAGE_CONTRACT`), else the
@@ -240,8 +242,8 @@ two. Bundled are an image taken as a role's default, an inference image, and any
 `images.lock` names a digest, whatever name, role and digest it has in the manifest (podman can list
 two for one image). Any other image that a manifest names needs no such label, since it brings its
 own entry; one that has the label is held to the same number, because it is most likely a bundled
-image that the lock no longer names, or one that starts from such an image. All three labels are the word of whoever built the image.
-They find a mix-up, not a forged image.
+image that the lock no longer names, or one that starts from such an image. All three labels are the
+word of whoever built the image. They find a mix-up, not a forged image.
 
 The number goes up in two cases: when what `sallyd` expects of an image changes, and when a security
 fix changes what goes into an image. It is one number for all bundled images. After the second case
@@ -268,8 +270,8 @@ policy (`Allowed`), an **allowlist**:
   only the role's exact name/value pairs plus `expose_env` placeholders, and the harness's
   `SALLY_TASK` by its name alone, §3.3); `--device` is refused everywhere, and `--mount`
   everywhere but in the engine on the graphics card, which has it once, as one fixed text for
-  `/dev/dxg` (§3.3); `--workdir /` (that value only, as
-  two tokens), `--image-volume=ignore` and a bare `--no-healthcheck` are required, and every other health-check option is refused;
+  `/dev/dxg` (§3.3); `--workdir /` (that value only, as two tokens), `--image-volume=ignore` and a
+  bare `--no-healthcheck` are required, and every other health-check option is refused;
 - every option at most once (mounts, variables, `--security-opt` and `--ulimit` kinds included;
   `--tmpfs` once per target: `/tmp` in every role, and the socket directory besides it in the
   inference role only), no bind and tmpfs at, above or below the same path,
@@ -1268,22 +1270,22 @@ request is `-32000` with `data`
   anything else is not admitted (`-32602`).
 - `{kind: "library", digest, templates}`: a model of the library, by its SHA-256 and that of its
   chat templates as `models.inspect` answers it, 64 lowercase hex digits each. Before the file is
-  read: `model.ref` other than
-  `any`, or `library://` with that very digest, is `model-ref` (a name is not resolved yet,
-  TODO(#210)); no `inference` image in `images.lock`, or with `gpu_layers: all` no `inference-gpu`
-  image, is `no-default-image`; each is a `session.refuse`. Then the library hands the model off
-  (§3.5): the row and the blob under its lock, every check without it. A refusal there is one `model.refuse {method, reason, digest,
-  client}` with the library's own reason, and no session entry. From that hand-off's own parse of
-  the header come the context, the manifest's `model.context` lowered to the model's training
-  context, and the engine's memory for it, at most 75% of the host's, else `model-unfit`: the
-  context is not lowered to make it fit, and a model whose header does not say its shape or
-  training context is `model-unfit` too. With `gpu_layers: all` the same estimate is then held to
-  `[gpu] memory`; above it is `model-unfit` too, and the reply's `detail`, not the entry, names that
-  setting. The engine's own memory limit is the estimate, on the card as on the processor. A card
-  that cannot be used fails the start: nothing goes on with the processor instead. The processors
-  are the host's less one, 1 to 8. The hash stops when the create ends for any reason: a client that leaves during it is one
-  `session.refuse` `start-failed`, cause `disconnect`, unless a check still found a fault, which
-  is then the `model.refuse` above. `session.start` carries `model: {kind, driven: false, sha256,
+  read: `model.ref` other than `any`, or `library://` with that very digest, is `model-ref` (a name
+  is not resolved yet, TODO(#210)); no `inference` image in `images.lock`, or with
+  `gpu_layers: all` no `inference-gpu` image, is `no-default-image`; each is a `session.refuse`.
+  Then the library hands the model off (§3.5): the row and the blob under its lock, every check
+  without it. A refusal there is one `model.refuse {method, reason, digest, client}` with the
+  library's own reason, and no session entry. From that hand-off's own parse of the header come the
+  context, the manifest's `model.context` lowered to the model's training context, and the engine's
+  memory for it, at most 75% of the host's, else `model-unfit`: the context is not lowered to make
+  it fit, and a model whose header does not say its shape or training context is `model-unfit` too.
+  With `gpu_layers: all` the same estimate is then held to `[gpu] memory`; above it is `model-unfit`
+  too, and the reply's `detail`, not the entry, names that setting. The engine's own memory limit is
+  the estimate, on the card as on the processor. A card that cannot be used fails the start: nothing
+  goes on with the processor instead. The processors are the host's less one, 1 to 8. The hash stops
+  when the create ends for any reason: a client that leaves during it is one `session.refuse`
+  `start-failed`, cause `disconnect`, unless a check still found a fault, which is then the
+  `model.refuse` above. `session.start` carries `model: {kind, driven: false, sha256,
   context, templates, cpus, memory}`; the reply and `sessions.list` show the first four. The
   session is started as §5.4, step 7, says.
 - `sessions.create` with a `harness: {task}`: the session gets a harness too (§5.4, step 8), and
@@ -2275,14 +2277,14 @@ further effect):
    a shutdown takes that answer for the end of the attempts and `sallyd` exits. An entry of the
    harness or the instance that a whole round could not write is given up once its container is
    gone, with an oplog line naming it. Residual risk: a removal of either that hangs still delays the
-   answer to the stop, and a shutdown, as a workspace's does (a second signal exits at once): by
-   the rest of the round it hangs in and one more, each three attempts of four `podman rm` of up
-   to 120 s, with podman's other calls between them; the model slot stays held meanwhile. Each
-   container gets one full round after the request, except a workspace held by operations still
-   running, which may get none (#96). A later round, begun after its container's own pause, does
-   not delay the answer: it may still run when a shutdown is answered, and the exit cuts it. That
-   exit is non-zero and names the session, and the next start's sweep removes what is left;
-   conmon's backstop also ends each container. If
+   answer to the stop, and a shutdown, as a workspace's does (a second signal exits at once, unless
+   a thread waits in the kernel where no signal ends it): by the rest of the round it hangs in and
+   one more, each three attempts of four `podman rm` of up to 120 s, with podman's other calls
+   between them; the model slot stays held meanwhile. Each container gets one full round after the
+   request, except a workspace held by operations still running, which may get none (#96).
+   A later round, begun after its container's own pause, does not delay the answer: it may still run
+   when a shutdown is answered, and the exit cuts it. That exit is non-zero and names the session,
+   and the next start's sweep removes what is left; conmon's backstop also ends each container. If
    podman or the disk is stuck for all of them, only conmon's backstop ends them.
    The harness's side and the instance's also end one the supervisor was not handed (§3.5). Step 1
    shut the door: a later launch for the session is refused `no-session`, and so is a harness's

@@ -26,10 +26,10 @@
 //! once which containers it is removing and has not confirmed gone (a failed launch's cleanup
 //! still retrying or abandoned at its cap, the stop of a container nobody holds); shutdown
 //! waits for none of them. A container not confirmed gone, a session's or one the launcher is
-//! removing, or a panic, makes `sallyd` exit non-zero; so does a second
-//! signal during the shutdown, at once. A session's container that
-//! `sallyd` cannot stop because it was killed outright is bounded by conmon's `--timeout`
-//! backstop (#92): it ends `runtime.timeout` + 689 s after its `podman init`;
+//! removing, or a panic, makes `sallyd` exit non-zero; so does a second signal during the shutdown,
+//! at once, unless a thread waits in the kernel where no signal ends it: that one holds the exit.
+//! A session's container that `sallyd` cannot stop because it was killed outright is bounded by
+//! conmon's `--timeout` backstop (#92): it ends `runtime.timeout` + 689 s after its `podman init`;
 //! the next start's orphan sweep removes the workspace, harness and inference containers and
 //! probes still left; step 4 removes `sessions/` and `control.sock` in the runtime directory.
 
@@ -623,7 +623,7 @@ async fn serve(
     // graphics driver's files has, which is none of a session's threads. None of them has a lock
     // of `sallyd`'s, so the next start waits for none. The runtime directory's lock goes when `run`
     // returns. Other blocking work can keep the audit log's after that: an entry whose write hangs,
-    // or an import whose file does.
+    // or an import whose file does. No line names either yet (TODO(#674) for the import).
     let say_what_stays = || {
         for (line, threads) in
             super::what_stays(launcher.threads_left(), launcher.card_look_hangs())

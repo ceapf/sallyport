@@ -26,7 +26,9 @@ exception: `make redteam` fails when the ignored `rt_` tests are anything but ex
   `crates/sallyd/…`); "none yet" means the row lands in a later milestone (its M column). A Test
   column may also name a file whose tests the row cites under another name.
   `make redteam` runs every test whose name starts `rt_` (`REDTEAM_FILTER` in the `Makefile`)
-  with cargo-nextest, and fails when cgroup v2 is missing or nothing is selected.
+  with cargo-nextest, and fails when cgroup v2 is missing or nothing is selected. Those of
+  `crates/sallyd/tests/card_rows.rs` are the exception: they need the graphics card, and only
+  `make redteam-gpu` runs them (section GPU).
 - **Names.** `scripts/suite_names.py`, run by `make test-scripts`, holds the tests, this document
   and `THREAT_MODEL.md` to each other. A test counts as named here only by its full name, or by a
   brace form that writes it out; a shortened name (`…`, `*`, or one that ends in `_`) must match a

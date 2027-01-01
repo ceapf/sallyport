@@ -136,7 +136,8 @@ pub struct Model {
     /// `library://<name-or-sha256>` or `any` (user picks at launch).
     #[serde(rename = "ref")]
     pub reference: String,
-    /// Context length in tokens; clamped later by model metadata and VRAM.
+    /// Context length in tokens; lowered later to the model's training context, never to make the
+    /// engine fit into memory.
     #[serde(default = "default_context")]
     pub context: u32,
     /// Where the model's layers run: `auto` and 0 are the processor, `all` is the graphics card.
