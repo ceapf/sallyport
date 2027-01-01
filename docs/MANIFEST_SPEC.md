@@ -237,10 +237,10 @@ that text; at launch, the CLI's own validation is a refusing gate (for `sally ma
   the question, with typed-ahead input discarded; a terminal that tells a width of fewer than 40
   columns is refused before the block is shown (exit 1), as it would break the marked rows
   itself; one that does not take the block and the question whole is refused too, and nothing is
-  read from it (exit 1); off a terminal a launch with no flag is refused (exit 1). So a text changed after review (by a session that can write the folder that
-  holds it, through this manifest's mounts or another's) launches only with consent given for that
-  text; the consent is then the only defence, so a `yes` given without re-reading the
-  summary launches the rewrite. A hash that ships with a manifest (a script, a README line)
+  read from it (exit 1); off a terminal a launch with no flag is refused (exit 1). So a text
+  changed after review (by a session that can write the folder that holds it, through this
+  manifest's mounts or another's) launches only with consent given for that text; the consent is
+  then the only defence, so a `yes` given without re-reading the summary launches the rewrite. A hash that ships with a manifest (a script, a README line)
   launches it with no question; the summary is still printed; none planned.
 - **A run with a model.** `sally run --manifest <file> [--model <name|sha256>] "<task>"`, or with
   `--task-file <file>` in place of the task, starts a model of the library and a harness beside
