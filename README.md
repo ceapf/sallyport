@@ -90,8 +90,9 @@ Each milestone's goal and state are in [`docs/MILESTONES.md`](docs/MILESTONES.md
 
 ## Platform
 
-Linux first; Windows via WSL2. Requires rootless Podman ≥ 4.9 on cgroup v2, and an NVIDIA GPU
-with the Container Toolkit (CDI) for GPU inference. `scripts/doctor.sh` checks a host.
+Linux first; Windows via WSL2. Requires rootless Podman ≥ 4.9 on cgroup v2. Inference on a
+graphics card needs an NVIDIA card under WSL2 with its Windows driver; the NVIDIA Container Toolkit
+is not used. `scripts/doctor.sh` checks a host.
 
 ## Building
 

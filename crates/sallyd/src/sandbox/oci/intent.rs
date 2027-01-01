@@ -5,6 +5,7 @@
 
 use std::path::PathBuf;
 
+use crate::sandbox::engine::EngineKind;
 use crate::sandbox::task::Task;
 use crate::sandbox::types::{Role, UserIds};
 
@@ -31,6 +32,9 @@ pub enum Wanted {
         /// Work directory.
         work: String,
     },
+    /// The one `--mount` (`card::DEVICE_MOUNT`): the graphics card's device, for its engine and no
+    /// other container. A variant of its own, so that every `-v` keeps `nodev`.
+    Device,
 }
 
 /// The argv's intent for one container.
@@ -62,14 +66,14 @@ pub struct Intent {
     /// The harness's task, whose variable the argv names alone; not in `env`, whose values a
     /// `Debug` shows. A harness has one, no other role does.
     pub task: Option<Task>,
-    /// `-v` mounts, in order.
+    /// `-v` mounts, and the card's `--mount`, in order.
     pub mounts: Vec<Wanted>,
     /// The image reference.
     pub image: String,
     /// The command after the image.
     pub command: Vec<String>,
-    /// A GPU: no builder sets it, and the verifier refuses it (#116).
-    pub gpu: bool,
+    /// What the engine of an inference container computes on, the processor in every other role.
+    pub kind: EngineKind,
 }
 
 impl Intent {
@@ -92,7 +96,7 @@ impl Intent {
             mounts: Vec::new(),
             image: String::new(),
             command: Vec::new(),
-            gpu: false,
+            kind: EngineKind::Processor,
         }
     }
 }

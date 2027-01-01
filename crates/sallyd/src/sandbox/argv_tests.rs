@@ -83,8 +83,11 @@ fn the_inference_image_holds_the_engine_on_its_path() {
         .filter(|l| !l.starts_with('#'))
         .collect();
     // What the build gives the image is exactly what a launch lets it declare.
-    let allowed = crate::sandbox::engine::IMAGE_ENV.map(|(name, value)| format!("{name}={value}"));
-    assert_eq!(variables, allowed);
+    let allowed = crate::sandbox::engine::image_env(EngineKind::Processor);
+    let allowed = allowed
+        .iter()
+        .map(|(name, value)| format!("{name}={value}"));
+    assert_eq!(variables, allowed.collect::<Vec<_>>());
     let [path] = variables[..] else {
         panic!("{variables:?}");
     };
@@ -98,25 +101,6 @@ fn the_inference_image_holds_the_engine_on_its_path() {
         .find(|folder| held(folder));
     assert_eq!(found, Some("/usr/local/bin"));
     assert!(held(entry));
-}
-
-/// RT-AG-16 (#92): the grace is pinned as a literal, and the backstop is
-/// `runtime.timeout` + grace, with overflow refused.
-#[test]
-fn the_backstop_is_the_timeout_plus_689_s() {
-    assert_eq!(BACKSTOP_GRACE, Duration::from_secs(689));
-    let at = |secs| backstop_secs(ManifestDuration::from_secs(secs));
-    assert_eq!(at(60).unwrap(), 749);
-    assert_eq!(at(7200).unwrap(), 7889);
-    assert_eq!(at(0).unwrap(), 689);
-    assert_eq!(at(u64::MAX - 689).unwrap(), u64::MAX);
-    for secs in [u64::MAX - 688, u64::MAX] {
-        let r = at(secs);
-        assert!(
-            matches!(&r, Err(ArgvError::Input(m)) if m.starts_with("runtime.timeout")),
-            "{secs}: {r:?}"
-        );
-    }
 }
 
 /// Each character or segment that would change a `-v`/`--security-opt` argument's meaning
@@ -257,7 +241,11 @@ fn common_args(dir: &Path, runtime_dir: &str) -> CommonArgs {
 fn begin_refuses_each_unclean_path_by_its_label() {
     let (dir, _gone) = scratch("begin");
     let ok = common_args(&dir, "bin");
-    let a = Argv::begin(&ok, "sp-ws-s".to_owned(), Role::Workspace).unwrap();
+    let begin = |c: &CommonArgs| {
+        let name = "sp-ws-s".to_owned();
+        Argv::begin(c, name, Role::Workspace, EngineKind::Processor)
+    };
+    let a = begin(&ok).unwrap();
     let path = |p: &Path| p.to_str().unwrap().to_owned();
     let prefix = [
         "--runtime".to_owned(),
@@ -298,7 +286,7 @@ fn begin_refuses_each_unclean_path_by_its_label() {
             },
         ),
     ] {
-        let Err(e) = Argv::begin(&c, "sp-ws-s".to_owned(), Role::Workspace) else {
+        let Err(e) = begin(&c) else {
             panic!("{label}: accepted");
         };
         assert!(

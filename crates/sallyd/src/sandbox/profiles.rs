@@ -4,42 +4,58 @@
 //! profile; the tests here check the properties independently of the generator. The container
 //! red-team tests are RT-NET-12 (socket families), RT-NET-14 (socket options), RT-FS-17
 //! (namespaces) and RT-FS-24 (seven of the removed calls, in every role).
+//!
+//! The engine on the graphics card has a filter of its own: the processor engine's, but for
+//! `ioctl`. There it may make only the calls to the device that it was seen to make, by number.
 
 use std::io::Write as _;
 use std::os::fd::AsFd;
 
 use rustix::fs::{Mode, OFlags};
 
+use super::engine::EngineKind;
 use super::types::Role;
 
 const WORKSPACE: &str = include_str!("../../../../profiles/seccomp-workspace.json");
 const HARNESS: &str = include_str!("../../../../profiles/seccomp-harness.json");
 const INFERENCE: &str = include_str!("../../../../profiles/seccomp-inference.json");
+const INFERENCE_CARD: &str = include_str!("../../../../profiles/seccomp-inference-gpu.json");
 
-/// The embedded profile of `role`.
+/// Every profile there is: the role, and the engine's kind, which says nothing in another role.
+const PROFILES: [(Role, EngineKind); 4] = [
+    (Role::Workspace, EngineKind::Processor),
+    (Role::Harness, EngineKind::Processor),
+    (Role::Inference, EngineKind::Processor),
+    (Role::Inference, EngineKind::Card),
+];
+
+/// The embedded profile of `role`; `kind` is the engine's and says nothing in another role.
 #[must_use]
-pub fn profile(role: Role) -> &'static str {
+pub fn profile(role: Role, kind: EngineKind) -> &'static str {
     match role {
         Role::Workspace => WORKSPACE,
         Role::Harness => HARNESS,
-        Role::Inference => INFERENCE,
+        Role::Inference => match kind {
+            EngineKind::Processor => INFERENCE,
+            EngineKind::Card => INFERENCE_CARD,
+        },
     }
 }
 
-/// Writes every role's profile into `dir` (a directory Sallyport just created, 0700) as
-/// `seccomp-<role>.json`, mode 0600. Refuses to replace an existing file or follow a symlink.
+/// Writes every profile into `dir` (a directory Sallyport just created, 0700) under its name
+/// ([`Role::profile`]), mode 0600. Refuses to replace an existing file or follow a symlink.
 ///
 /// # Errors
 /// The I/O error, e.g. `EEXIST`.
 pub fn write_profiles(dir: impl AsFd) -> std::io::Result<()> {
-    for role in [Role::Workspace, Role::Harness, Role::Inference] {
+    for (role, kind) in PROFILES {
         let fd = sally_core::fd::openat(
             &dir,
-            role.profile(),
+            role.profile(kind),
             OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW,
             Mode::RUSR | Mode::WUSR,
         )?;
-        std::fs::File::from(fd).write_all(profile(role).as_bytes())?;
+        std::fs::File::from(fd).write_all(profile(role, kind).as_bytes())?;
     }
     Ok(())
 }
@@ -114,12 +130,118 @@ mod tests {
         // Flags in memory seccomp cannot read; ENOSYS makes libc fall back to `clone`.
         "clone3",
     ];
-    const ROLES: [Role; 3] = [Role::Workspace, Role::Harness, Role::Inference];
+    /// Every profile, by its role and its engine's kind: written out here, so that one that the
+    /// product's own list lacks is missed.
+    const EVERY: [(Role, EngineKind); 4] = [
+        (Role::Workspace, EngineKind::Processor),
+        (Role::Harness, EngineKind::Processor),
+        (Role::Inference, EngineKind::Processor),
+        (Role::Inference, EngineKind::Card),
+    ];
 
-    fn rules(role: Role) -> Vec<Value> {
-        let p: Value = serde_json::from_str(profile(role)).unwrap();
+    /// A session's folder gets every profile.
+    #[test]
+    fn the_products_list_is_whole() {
+        assert_eq!(PROFILES, EVERY);
+    }
+
+    fn rules(role: (Role, EngineKind)) -> Vec<Value> {
+        let p: Value = serde_json::from_str(profile(role.0, role.1)).unwrap();
         assert_eq!(p["defaultAction"], "SCMP_ACT_ERRNO", "{role:?}");
+        assert_eq!(p["defaultErrnoRet"], 38, "{role:?}");
         p["syscalls"].as_array().unwrap().clone()
+    }
+
+    fn names(rule: &Value, name: &str) -> bool {
+        rule["names"].as_array().unwrap().iter().any(|n| n == name)
+    }
+
+    /// The calls to the graphics card's device that its engine was seen to make (PROBE_NOTES),
+    /// written out here rather than imported from the generator.
+    const CARD_CALLS: [u64; 19] = [
+        0xc040_4702,
+        0xc028_4704,
+        0xc004_4705,
+        0xc048_4706,
+        0xc020_4707,
+        0xc048_4708,
+        0xc018_4709,
+        0xc038_470a,
+        0xc030_470b,
+        0xc068_470c,
+        0xc020_470d,
+        0xc060_4710,
+        0xc018_4713,
+        0xc030_4718,
+        0xc018_4720,
+        0xc038_4734,
+        0xc018_4736,
+        0xc018_473e,
+        0xc00c_4749,
+    ];
+
+    /// The card's engine may make no `ioctl` but those of [`CARD_CALLS`], each held by the low 32
+    /// bits of the number, which are what the kernel reads. One more is answered and never made:
+    /// 0x5410, which the container's init asks of `/dev/null`, gets 25, the kernel's own answer
+    /// there; on the default 38 the init ends. Every other number gets the default. Control: the
+    /// processor's engine and the other roles have `ioctl` whole, in the one rule of plain names.
+    #[test]
+    fn the_cards_engine_makes_only_the_ioctls_it_was_seen_to_make() {
+        use serde_json::json;
+        let low = |number: u64| {
+            json!([{"index": 1, "value": 0xffff_ffff_u64, "valueTwo": number,
+                    "op": "SCMP_CMP_MASKED_EQ"}])
+        };
+        for role in EVERY {
+            let found: Vec<Value> = rules(role)
+                .into_iter()
+                .filter(|r| names(r, "ioctl"))
+                .collect();
+            if role != (Role::Inference, EngineKind::Card) {
+                assert_eq!(found.len(), 1, "{role:?}");
+                assert!(allows(&found[0], "ioctl") && names(&found[0], "read"));
+                assert!(found[0].get("args").is_none_or(|a| a == &json!([])));
+                continue;
+            }
+            for r in &found {
+                assert_eq!(r["names"], json!(["ioctl"]), "{r}");
+                assert!(r.get("includes").is_none_or(|i| i == &json!({})), "{r}");
+                assert!(r.get("excludes").is_none_or(|i| i == &json!({})), "{r}");
+            }
+            let got: Vec<(&Value, Option<&Value>, &Value)> = found
+                .iter()
+                .map(|r| (&r["action"], r.get("errnoRet"), &r["args"]))
+                .collect();
+            let (allow, errno) = (json!("SCMP_ACT_ALLOW"), json!("SCMP_ACT_ERRNO"));
+            let (notty, asked) = (json!(25), low(0x5410));
+            let made = CARD_CALLS.map(low);
+            let want: Vec<(&Value, Option<&Value>, &Value)> = made
+                .iter()
+                .map(|args| (&allow, None, args))
+                .chain([(&errno, Some(&notty), &asked)])
+                .collect();
+            assert_eq!(got, want);
+        }
+    }
+
+    /// But for `ioctl` the card's filter is the processor's, rule for rule and in the same order.
+    #[test]
+    fn the_cards_filter_differs_from_the_processors_in_ioctl_alone() {
+        let without = |kind: EngineKind| -> Vec<Value> {
+            rules((Role::Inference, kind))
+                .into_iter()
+                .filter_map(|mut r| {
+                    r["names"].as_array_mut().unwrap().retain(|n| n != "ioctl");
+                    (r["names"] != serde_json::json!([])).then_some(r)
+                })
+                .collect()
+        };
+        let processor = without(EngineKind::Processor);
+        assert_eq!(without(EngineKind::Card), processor);
+        assert_eq!(
+            processor.len(),
+            rules((Role::Inference, EngineKind::Processor)).len()
+        );
     }
 
     fn allows(rule: &Value, name: &str) -> bool {
@@ -129,7 +251,7 @@ mod tests {
 
     #[test]
     fn no_rule_of_any_role_allows_a_removed_syscall_under_any_condition() {
-        for role in ROLES {
+        for role in EVERY {
             for rule in rules(role) {
                 // Every non-errno rule is a plain allow: no trace, log or user notification.
                 if rule["action"] != "SCMP_ACT_ERRNO" {
@@ -181,7 +303,7 @@ mod tests {
                 eq(2, protocol),
             ])
         });
-        for role in ROLES {
+        for role in EVERY {
             let got: Vec<Value> = rules(role)
                 .into_iter()
                 .filter(|r| allows(r, "socket"))
@@ -191,7 +313,7 @@ mod tests {
                     r["args"].clone()
                 })
                 .collect();
-            let want: Vec<Value> = match role {
+            let want: Vec<Value> = match role.0 {
                 Role::Inference => vec![unix.clone()],
                 Role::Workspace | Role::Harness => std::iter::once(unix.clone())
                     .chain(ip.clone())
@@ -207,7 +329,7 @@ mod tests {
     /// AF_UNIX, so every other family gets the profile's default error.
     #[test]
     fn socketpair_is_allowed_for_af_unix_only() {
-        for role in ROLES {
+        for role in EVERY {
             let pairs: Vec<Value> = rules(role)
                 .into_iter()
                 .filter(|r| allows(r, "socketpair"))
@@ -261,7 +383,7 @@ mod tests {
     /// is not on the list.
     #[test]
     fn socket_options_are_an_allowlist_of_level_and_option_pairs() {
-        for role in ROLES {
+        for role in EVERY {
             let mut pairs: Vec<(u64, u64)> = rules(role)
                 .into_iter()
                 .filter(|r| allows(r, "setsockopt"))
@@ -310,7 +432,7 @@ mod tests {
             .into_iter()
             .chain([json!([eq(1, 4), eq(2, 0)])])
             .collect();
-        for role in ROLES {
+        for role in EVERY {
             for (name, want) in [("setrlimit", &set[..]), ("prlimit64", &either[..])] {
                 let got: Vec<Value> = rules(role)
                     .into_iter()
@@ -331,7 +453,7 @@ mod tests {
     /// namespace, so no CAP_NET_ADMIN over nf_tables); exactly Docker's mask.
     #[test]
     fn clone_is_allowed_only_without_namespace_flags() {
-        for role in ROLES {
+        for role in EVERY {
             let clone: Vec<Value> = rules(role)
                 .into_iter()
                 .filter(|r| allows(r, "clone"))
@@ -351,8 +473,8 @@ mod tests {
     /// `socketcall`) never matches an allow rule.
     #[test]
     fn only_native_architectures_are_listed() {
-        for role in ROLES {
-            let p: Value = serde_json::from_str(profile(role)).unwrap();
+        for role in EVERY {
+            let p: Value = serde_json::from_str(profile(role.0, role.1)).unwrap();
             let arches: Vec<&str> = p["archMap"]
                 .as_array()
                 .unwrap()
@@ -378,9 +500,9 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let fd = std::fs::File::open(&dir).unwrap();
         write_profiles(&fd).unwrap();
-        for role in ROLES {
-            let p = dir.join(role.profile());
-            assert_eq!(std::fs::read_to_string(&p).unwrap(), profile(role));
+        for (role, kind) in EVERY {
+            let p = dir.join(role.profile(kind));
+            assert_eq!(std::fs::read_to_string(&p).unwrap(), profile(role, kind));
             let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
         }

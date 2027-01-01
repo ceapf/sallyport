@@ -1,5 +1,5 @@
 //! Launch and teardown of the sandboxes (Task 6b, #123; ARCHITECTURE §3.5). Every role
-//! (workspace, harness, CPU inference) goes through one launch path (`launch/start.rs`):
+//! (workspace, harness, inference) goes through one launch path (`launch/start.rs`):
 //! its refusals that need nothing made and its claim, the hermetic podman and
 //! runtime re-check, the role's preparation (this file for the workspace, `launch/harness.rs`,
 //! `launch/inference.rs`), then the one start path. For the workspace, order matters:
@@ -48,11 +48,13 @@ use crate::egress::net::{
 
 use super::argv::workspace_build;
 use super::budget::session_cost;
+use super::card::FindCard;
 use super::dirs::{DirError, MadeDirs, SessionDirs, staged_indices};
 use super::disk::DiskFloor;
 use super::ending::{Ending, Endings, Handing, Heard, Stand};
 use super::floor_threads::Floor;
 use super::images::Chosen;
+use super::look::Looks;
 use super::oci::intent::Built;
 use super::overlap::{ModelRefusal, RoleWork, Sessions, claims};
 use super::podman::Podman;
@@ -74,6 +76,7 @@ mod error;
 mod harness;
 mod inference;
 mod parts;
+mod recheck;
 mod start;
 mod teardown;
 mod unconfirmed;
@@ -94,8 +97,9 @@ pub use parts::{
 pub(crate) use parts::{Directories, Made, abandoned_entry, refusal, stop_failed_entry};
 use parts::{Ended, EndedSlot, OnDrop, Owner, on_drop};
 pub(crate) use parts::{logs_a_failed_round, logs_failed_stop_attempt, role_containers};
+use recheck::Recheck;
 pub use start::RoleRunning;
-use start::{Extra, Launched, Prepared, Recheck, Request};
+use start::{Extra, Launched, Prepared, Request};
 pub use teardown::Sweep;
 
 /// Longest free-text value in an audit entry (CONTRIBUTING.md: nothing above 4 KiB is logged).
@@ -126,7 +130,7 @@ pub trait AuditSink: Send + Sync {
 }
 
 /// Runs blocking work off the async runtime.
-async fn blocking<T: Send + 'static>(
+pub(super) async fn blocking<T: Send + 'static>(
     f: impl FnOnce() -> Result<T, LaunchError> + Send + 'static,
 ) -> Result<T, LaunchError> {
     tokio::task::spawn_blocking(f).await.map_err(join_err)?
@@ -435,6 +439,12 @@ pub struct LauncherParts {
     /// [`crate::daemon::startup::CORE_PATTERN`], tests a file of their own, since only root sets
     /// the host's.
     pub core_pattern: PathBuf,
+    /// How a launch of an engine on the graphics card finds it: `sallyd` passes
+    /// [`super::card::find_card`], tests an answer of their own, since few hosts have a card.
+    pub find_card: FindCard,
+    /// How long each of such a launch's two looks at the driver's files may take: `sallyd` passes
+    /// [`super::card::LOOK_LIMIT`], tests a shorter one.
+    pub look_limit: Duration,
 }
 
 /// Launches and tears down sandboxes for one `sallyd`. Shared as `Arc<Launcher>`.
@@ -458,6 +468,9 @@ pub struct Launcher {
     cleanup: CleanupSchedule,
     spawner: Arc<dyn LaunchSpawner>,
     core_pattern: PathBuf,
+    find_card: FindCard,
+    /// The looks at the graphics driver's files, one at a time and each within its limit.
+    looks: Looks,
     /// By role and id (every role's container has its session's id), the containers
     /// this launcher is removing and has not confirmed gone: a failed launch's probe or
     /// container (in before the first cleanup try, out once both are confirmed gone, never at
@@ -537,6 +550,8 @@ impl Launcher {
             cleanup: p.cleanup,
             spawner: p.spawner,
             core_pattern: p.core_pattern,
+            find_card: p.find_card,
+            looks: Looks::within(p.look_limit),
             unfinished: Unconfirmed::default(),
             kept_leases: Mutex::new(BTreeMap::new()),
             walks: Arc::new(tokio::sync::Semaphore::new(1)),

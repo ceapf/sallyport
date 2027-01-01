@@ -10,7 +10,9 @@ use crate::daemon::bundled::EngineCommit;
 use crate::daemon::startup::StartError;
 use crate::egress::inject::CredentialsError;
 use crate::egress::net::EgressError;
+use crate::sandbox::card::CardError;
 use crate::sandbox::dirs::DirError;
+use crate::sandbox::engine::{EngineKind, KIND_LABEL};
 use crate::sandbox::images::ContractFault;
 use crate::sandbox::inside::Mismatch;
 use crate::sandbox::mount_probe::Refused;
@@ -42,6 +44,24 @@ pub enum EngineFault {
     /// The label names another one.
     #[error("the inference image's label {ENGINE_LABEL} is {}", .0.as_str())]
     LabelOther(EngineCommit),
+}
+
+/// An inference image that is not of the kind its launch asks for, by its label [`KIND_LABEL`]. The
+/// image chose the label's text, so it is never shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum KindFault {
+    /// The processor's engine was asked for, and the image has the label.
+    #[error(
+        "the inference image has the label {KIND_LABEL}, which the processor's engine image has \
+         not: run `make images`, then `make images-install`, then restart sallyd"
+    )]
+    NotTheProcessors,
+    /// The card's engine was asked for, and the label is missing or says something else.
+    #[error(
+        "the inference image's label {KIND_LABEL} does not say that it is the graphics card's: run \
+         `make images-gpu`, then `make images-install`, then restart sallyd"
+    )]
+    NotTheCards,
 }
 
 /// Why a launch failed.
@@ -83,10 +103,10 @@ pub enum LaunchError {
     /// only.
     #[error("image link at a mount destination: {0}")]
     MountLink(Refused),
-    /// The engine's image holds a config file the engine would read (RT-SUP-03), or the way to
-    /// one is a link or cannot be walked, so none can be ruled out: found in the same probe.
-    /// Names the guest path only.
-    #[error("the engine's image may hold no config file: {0}")]
+    /// The engine's image holds something at a path where the engine or its libraries would read
+    /// it, a config file say (RT-SUP-03), or the way there is a link or cannot be walked, so
+    /// nothing can be ruled out: found in the same probe. Names the guest path only.
+    #[error("the engine's image may hold nothing at this path: {0}")]
     EngineConfig(Refused),
     /// The mount-link probe could not be created, inited, read, walked or removed, or ran
     /// another image than the container: the launch never goes on without it.
@@ -140,9 +160,10 @@ pub enum LaunchError {
     /// private.
     #[error("session directory: {0}")]
     NoSession(#[source] DirError),
-    /// GPU inference is refused until M3 (TODO(#116)): only CPU inference launches.
-    #[error("gpu: GPU inference is not supported yet; only CPU inference launches")]
-    GpuUnsupported,
+    /// The graphics card, or its driver, is not as the engine on it needs it, or is no longer what
+    /// was checked. The launch never goes on with the processor instead.
+    #[error(transparent)]
+    Card(#[from] CardError),
     /// A bundled image was built for another contract than this `sallyd`'s, or does not say which
     /// ([`ContractFault`]).
     #[error(
@@ -163,6 +184,9 @@ pub enum LaunchError {
          images`, then `make images-install`, then restart sallyd"
     )]
     EngineMismatch(EngineFault),
+    /// The inference image is the engine of another kind than the launch asks for.
+    #[error(transparent)]
+    EngineKind(#[from] KindFault),
     /// A host object a harness or inference launch pinned changed before `podman init`.
     #[error("pinned path: {0}")]
     Pin(#[from] PinError),
@@ -215,7 +239,9 @@ impl LaunchError {
     #[must_use]
     pub(crate) fn event(&self) -> &'static str {
         match self {
-            Self::MountMismatch(_) => "sandbox.mount_mismatch",
+            Self::MountMismatch(_) | Self::Card(CardError::Container(_)) => {
+                "sandbox.mount_mismatch"
+            }
             Self::ConfigMismatch(_) => "sandbox.config_mismatch",
             Self::Scan(_)
             | Self::Claims(_)
@@ -237,9 +263,16 @@ impl LaunchError {
             | Self::Harness(_)
             | Self::Instance(_)
             | Self::NoSession(_)
-            | Self::GpuUnsupported
+            | Self::Card(
+                CardError::Unsupported(_)
+                | CardError::Driver(_)
+                | CardError::Memory(_)
+                | CardError::Late(_)
+                | CardError::Unended,
+            )
             | Self::ImageMismatch { .. }
             | Self::EngineMismatch(_)
+            | Self::EngineKind(_)
             | Self::Pin(_)
             | Self::Command { .. }
             | Self::Audit(_)
@@ -283,9 +316,9 @@ impl LaunchError {
             Self::Harness(HarnessClaimError::Claimed(_)) => "overlap",
             Self::Instance(InstanceClaimError::Busy(_)) => "model-busy",
             Self::Instance(InstanceClaimError::StuckThreads(_)) => "stuck-threads",
-            Self::GpuUnsupported => "gpu-unsupported",
+            Self::Card(e) => e.reason(),
             Self::ImageMismatch { .. } => "image-mismatch",
-            Self::EngineMismatch(_) => "engine-mismatch",
+            Self::EngineMismatch(_) | Self::EngineKind(_) => "engine-mismatch",
             Self::Pin(_) => "mount-changed",
             Self::Command { .. } => "podman",
             Self::Audit(_) | Self::Unaudited { .. } => "audit",
@@ -331,13 +364,16 @@ pub struct RoleStopError {
     pub error: LaunchError,
 }
 
-/// GPU inference stays refused until M3 (TODO(#116)): the first check of an
-/// inference launch.
-pub(super) fn cpu_only(gpu: bool) -> Result<(), LaunchError> {
-    if gpu {
-        Err(LaunchError::GpuUnsupported)
-    } else {
-        Ok(())
+/// Why an engine that computes on `kind` did not start: one on the card that is not running at the
+/// end of the launch's grace names the card as a possible cause, since such an engine ends by itself
+/// when it cannot use the card, and says why to nobody. One that ends later is not refused here: its
+/// session loses it, and that text does not name the card yet (TODO(#116)).
+pub(super) fn naming_the_card(e: LaunchError, kind: EngineKind) -> LaunchError {
+    match (e, kind) {
+        (LaunchError::NotRunning(why), EngineKind::Card) => LaunchError::NotRunning(format!(
+            "{why}; the graphics card or its driver may be the cause"
+        )),
+        (e, EngineKind::Card | EngineKind::Processor) => e,
     }
 }
 
@@ -368,6 +404,19 @@ pub(super) fn labelled_engine(config: &ImageConfig) -> Result<(), LaunchError> {
         Some(Some(c)) => EngineFault::LabelOther(c),
     };
     Err(LaunchError::EngineMismatch(fault))
+}
+
+/// The image is the engine of `kind`, by its own label [`KIND_LABEL`]: the card's says so, and the
+/// processor's has no such label, whatever it would say. `config` as for [`labelled_engine`].
+pub(super) fn labelled_kind(config: &ImageConfig, kind: EngineKind) -> Result<(), KindFault> {
+    let label = config.labels.as_ref().and_then(|l| l.get(KIND_LABEL));
+    if label.map(String::as_str) == kind.label() {
+        return Ok(());
+    }
+    Err(match kind {
+        EngineKind::Processor => KindFault::NotTheProcessors,
+        EngineKind::Card => KindFault::NotTheCards,
+    })
 }
 
 /// `podman inspect` printed `true <pid>` with the pid checked after `init`.
@@ -429,342 +478,5 @@ pub(super) async fn received<T>(
 }
 
 #[cfg(test)]
-mod tests {
-    #![allow(clippy::unwrap_used)]
-
-    use serde_json::json;
-
-    use super::*;
-    use crate::daemon::crash::JOIN_PANICKED;
-
-    /// A failed command's stderr is its error text whole (trimmed) up to the
-    /// bound, and withheld whole past it: no byte of it, never a cut that a mask could miss.
-    #[test]
-    fn stderr_is_whole_up_to_the_bound_and_withheld_past_it() {
-        let max = 24;
-        assert_eq!(
-            stderr_text(b"  no such container\n", max),
-            "no such container"
-        );
-        let at = "z".repeat(max);
-        assert_eq!(stderr_text(at.as_bytes(), max), at);
-        let over = "z".repeat(max + 1);
-        let withheld = stderr_text(over.as_bytes(), max);
-        assert_eq!(withheld, "stderr withheld: over 24 bytes");
-        assert!(!withheld.contains('z'));
-        assert_eq!(stderr_text(&[0xff, b'a'], max), "\u{fffd}a");
-    }
-
-    /// #173: a successful command's stdout is parsed, so it is kept
-    /// whole and untrimmed up to the bound and refused past it, with a constant text that holds
-    /// no byte of it.
-    #[test]
-    fn stdout_is_whole_up_to_the_bound_and_refused_past_it() {
-        let max = 24;
-        assert_eq!(stdout_text("ps", b" a\n", max).unwrap(), " a\n");
-        let at = "z".repeat(max);
-        assert_eq!(stdout_text("ps", at.as_bytes(), max).unwrap(), at);
-        let over = "z".repeat(max + 1);
-        match stdout_text("ps", over.as_bytes(), max) {
-            Err(e @ LaunchError::Command { verb: "ps", .. }) => {
-                let text = e.to_string();
-                assert_eq!(text, "podman ps: stdout refused: over 24 bytes");
-                assert!(!text.contains('z'));
-            }
-            other => panic!("{other:?}"),
-        }
-        assert_eq!(stdout_text("ps", &[0xff, b'a'], max).unwrap(), "\u{fffd}a");
-    }
-
-    fn sid() -> SessionId {
-        SessionId::parse("s-1").unwrap()
-    }
-
-    /// A launch task that ends without sending is `Lost`, naming its session; a
-    /// sent result passes through unchanged.
-    #[tokio::test]
-    async fn a_launch_that_sent_nothing_is_lost_and_names_its_session() {
-        let (tx, rx) = tokio::sync::oneshot::channel::<Result<u8, LaunchError>>();
-        drop(tx);
-        match received(rx, sid()).await {
-            Err(LaunchError::Lost(s)) => assert_eq!(s.as_str(), "s-1"),
-            other => panic!("{other:?}"),
-        }
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        tx.send(Ok(7u8)).unwrap();
-        assert_eq!(received(rx, sid()).await.unwrap(), 7);
-        let (tx, rx) = tokio::sync::oneshot::channel::<Result<u8, LaunchError>>();
-        tx.send(Err(LaunchError::NoDefaultImage)).unwrap();
-        assert!(matches!(
-            received(rx, sid()).await,
-            Err(LaunchError::NoDefaultImage)
-        ));
-    }
-
-    #[test]
-    fn a_config_mismatch_has_its_own_event_and_reason() {
-        let e = LaunchError::ConfigMismatch(crate::sandbox::oci::Mismatch::new(
-            "process.capabilities.bounding",
-            "not empty",
-        ));
-        assert_eq!(e.event(), "sandbox.config_mismatch");
-        assert_eq!(e.reason(), "config-mismatch");
-        assert_eq!(
-            e.detail(),
-            "sandbox.config_mismatch: process.capabilities.bounding: not empty"
-        );
-        let m = LaunchError::MountMismatch(crate::sandbox::inside::Mismatch {
-            guest: "/w".into(),
-            why: "moved".into(),
-        });
-        assert_eq!(m.event(), "sandbox.mount_mismatch");
-        assert_eq!(LaunchError::NoDefaultImage.event(), "sandbox.refuse");
-    }
-
-    /// A link found by the mount-link probe, a config file found there and a failed probe step
-    /// are three refusals, none a mount mismatch; each names only the guest path or the step.
-    #[test]
-    fn what_the_mount_link_probe_finds_and_its_own_failure_have_their_own_reasons() {
-        let link = LaunchError::MountLink(Refused {
-            dest: "/workspace/b/c".into(),
-            why: "not reached without a link".into(),
-        });
-        assert_eq!(link.event(), "sandbox.refuse");
-        assert_eq!(link.reason(), "mount-link");
-        assert_eq!(
-            link.to_string(),
-            "image link at a mount destination: /workspace/b/c: not reached without a link"
-        );
-        let config = LaunchError::EngineConfig(Refused {
-            dest: "/etc/x.ini".into(),
-            why: "the image holds it".into(),
-        });
-        assert_eq!(config.event(), "sandbox.refuse");
-        assert_eq!(config.reason(), "engine-config");
-        assert_eq!(
-            config.to_string(),
-            "the engine's image may hold no config file: /etc/x.ini: the image holds it"
-        );
-        let probe = LaunchError::Probe {
-            step: "init",
-            msg: "podman init: exit 125".into(),
-        };
-        assert_eq!(probe.event(), "sandbox.refuse");
-        assert_eq!(probe.reason(), "probe");
-        assert_eq!(
-            probe.to_string(),
-            "mount-link probe init: podman init: exit 125"
-        );
-    }
-
-    #[test]
-    fn only_running_as_the_checked_pid_counts() {
-        assert!(running_as("true 42\n", 42).is_ok());
-        for bad in ["false 0", "true 43", "true 42 x", "", "TRUE 42"] {
-            let e = running_as(bad, 42).unwrap_err();
-            assert!(matches!(e, LaunchError::NotRunning(_)), "{bad:?}");
-            assert_eq!(e.reason(), "not-running");
-            assert!(e.to_string().contains("expected running as pid 42"), "{e}");
-        }
-    }
-
-    /// A harness with no image to run names the harness field, with the
-    /// workspace's reason.
-    #[test]
-    fn a_missing_harness_image_names_its_field() {
-        let e = LaunchError::NoHarnessImage;
-        assert_eq!(e.reason(), "no-default-image");
-        assert_eq!(e.event(), "sandbox.refuse");
-        assert_eq!(
-            e.to_string(),
-            "harness.image: no bundled harness image is installed; the manifest must name a \
-             digest-pinned image"
-        );
-    }
-
-    /// A harness or instance outside a live session, or without its
-    /// directories, is `no-session`; a second harness is `overlap`; an instance while the model
-    /// slot is held is `model-busy`, naming the container; GPU inference and a changed pin each
-    /// have their own reason.
-    #[test]
-    fn role_refusals_have_their_own_reasons() {
-        let not_live = LaunchError::from(HarnessClaimError::NotLive("s".into()));
-        assert_eq!(not_live.reason(), "no-session");
-        assert_eq!(not_live.event(), "sandbox.refuse");
-        let claimed = LaunchError::from(HarnessClaimError::Claimed("s".into()));
-        assert_eq!(claimed.reason(), "overlap");
-        assert_eq!(claimed.detail(), "session s already has a harness (sp-h-s)");
-        let not_live = LaunchError::from(InstanceClaimError::NotLive("s".into()));
-        assert_eq!(not_live.reason(), "no-session");
-        assert_eq!(not_live.event(), "sandbox.refuse");
-        let busy = LaunchError::from(InstanceClaimError::Busy("s".into()));
-        assert_eq!(busy.reason(), "model-busy");
-        assert_eq!(busy.event(), "sandbox.refuse");
-        assert!(busy.detail().contains("sp-infer-s"), "{busy}");
-        let dirs = LaunchError::NoSession(DirError {
-            path: "/d".into(),
-            msg: "gone".into(),
-            reused: false,
-        });
-        assert_eq!(dirs.reason(), "no-session");
-        assert_eq!(dirs.detail(), "session directory: /d: gone");
-        assert!(cpu_only(false).is_ok());
-        assert!(matches!(cpu_only(true), Err(LaunchError::GpuUnsupported)));
-        assert_eq!(LaunchError::GpuUnsupported.reason(), "gpu-unsupported");
-        assert_eq!(LaunchError::GpuUnsupported.event(), "sandbox.refuse");
-        let pin = LaunchError::from(PinError {
-            path: "/p".into(),
-            msg: "moved".into(),
-        });
-        assert_eq!(pin.reason(), "mount-changed");
-        assert_eq!(pin.event(), "sandbox.refuse");
-        assert_eq!(pin.detail(), "pinned path: /p: moved");
-    }
-
-    /// The commit in `images.lock` and the one in the image's label `sallyport.engine-commit` are
-    /// each held to the model checks' own: another, a missing or a malformed one is
-    /// `engine-mismatch`, and the text says which of the two is at fault and how, and what to
-    /// run. A malformed label is not shown.
-    #[test]
-    fn an_engine_of_another_commit_is_refused_naming_the_lock_or_the_label() {
-        let lock = |commit: &str| {
-            let text = format!("engine_commit={commit}\n");
-            let lock = crate::daemon::bundled::parse_lock(text.as_bytes()).unwrap();
-            lock.engine_commit.unwrap()
-        };
-        assert!(known_engine(Some(&lock(ENGINE_COMMIT))).is_ok());
-        let other = "0".repeat(40);
-        let steps = ": run `make images`, then `make images-install`, then restart sallyd";
-        for (bundled, named) in [(Some(lock(&other)), other.as_str()), (None, "missing")] {
-            let e = known_engine(bundled.as_ref()).unwrap_err();
-            assert_eq!(e.reason(), "engine-mismatch");
-            assert_eq!(e.event(), "sandbox.refuse");
-            let want = format!("engine_commit is {named}, and");
-            assert!(e.detail().contains(&want), "{e}");
-            assert!(e.detail().contains(ENGINE_COMMIT), "{e}");
-            assert!(e.detail().ends_with(steps), "{e}");
-        }
-        let labelled = |label: &str| {
-            let config = json!({"Labels": {"other": "x", "sallyport.engine-commit": label}});
-            labelled_engine(&ImageConfig::parse(config.to_string().as_bytes()).unwrap())
-        };
-        let says = |what: &str| {
-            format!(
-                "the inference image's label sallyport.engine-commit is {what}, and this \
-                 sallyd's model checks are for engine commit {ENGINE_COMMIT}{steps}"
-            )
-        };
-        assert!(labelled(ENGINE_COMMIT).is_ok());
-        let fault = |r: Result<(), LaunchError>| {
-            let e = r.unwrap_err();
-            assert_eq!(e.reason(), "engine-mismatch");
-            assert_eq!(e.event(), "sandbox.refuse");
-            let text = e.detail();
-            let LaunchError::EngineMismatch(f) = e else {
-                panic!("{e:?}")
-            };
-            (f, text)
-        };
-        let (f, text) = fault(labelled(&other));
-        assert_eq!(f, EngineFault::LabelOther(lock(&other)));
-        assert_eq!(text, says(&other));
-        for bad in [
-            String::new(),
-            "1".repeat(39),
-            "1".repeat(41),
-            ENGINE_COMMIT.to_uppercase(),
-            format!("g{}", "1".repeat(39)),
-            format!("{ENGINE_COMMIT}\n"),
-        ] {
-            let (f, text) = fault(labelled(&bad));
-            assert_eq!(f, EngineFault::LabelMalformed, "{bad:?}");
-            assert_eq!(text, says("not 40 lowercase hex digits"));
-        }
-        for none in [
-            &b"{}"[..],
-            br#"{"Labels":null}"#,
-            br#"{"Labels":{"a":"b"}}"#,
-        ] {
-            let (f, text) = fault(labelled_engine(&ImageConfig::parse(none).unwrap()));
-            assert_eq!(f, EngineFault::LabelMissing);
-            assert_eq!(text, says("missing"));
-        }
-    }
-
-    /// RT-FS-16: a mount point beneath a mount is its own reason, not a changed mount.
-    #[test]
-    fn a_mount_point_beneath_a_mount_is_mount_beneath() {
-        let e = LaunchError::from(ScanError::MountBeneath {
-            mount: 0,
-            rel: "nested".into(),
-        });
-        assert_eq!(e.reason(), "mount-beneath");
-        assert_eq!(e.event(), "sandbox.refuse");
-        assert!(e.detail().contains("\"nested\" is where"), "{}", e.detail());
-    }
-
-    /// RT-SUP-06: a storage root outside its directory refuses every launch with its own
-    /// reason, naming the root and the directory.
-    #[test]
-    fn a_storage_root_outside_is_storage_root() {
-        let e = LaunchError::StorageRoot(crate::sandbox::storage::Outside {
-            root: "graph",
-            path: "/srv/store".into(),
-            resolved: None,
-            within: "/h/share".into(),
-            var: "XDG_DATA_HOME",
-        });
-        assert_eq!(e.reason(), "storage-root");
-        assert_eq!(e.event(), "sandbox.refuse");
-        assert_eq!(
-            e.detail(),
-            "storage: podman's graph root /srv/store is not inside /h/share (XDG_DATA_HOME); \
-             move it there"
-        );
-    }
-
-    /// RT-FS-27: a host whose core dumps go to a socket refuses every launch with its own reason,
-    /// naming the setting and what to do.
-    #[test]
-    fn a_core_pattern_with_a_socket_is_core_pattern() {
-        let e = LaunchError::CorePattern(StartError::CoreSocket);
-        assert_eq!(e.reason(), "core-pattern");
-        assert_eq!(e.event(), "sandbox.refuse");
-        assert_eq!(
-            e.detail(),
-            "host: /proc/sys/kernel/core_pattern begins with @: the kernel gives a sandbox's memory \
-             to that socket when a program in it crashes, whatever its core limit; set another \
-             core_pattern"
-        );
-    }
-
-    #[test]
-    fn a_lost_launch_is_launch_lost_with_a_fixed_detail() {
-        let e = LaunchError::Lost(sid());
-        assert_eq!(e.reason(), "launch-lost");
-        assert_eq!(e.detail(), "the launch task ended without a result");
-    }
-
-    /// A launch task that panicked is refused `internal` with a fixed detail,
-    /// never tokio's text (the panic message escaped, before the writer's mask).
-    #[tokio::test]
-    async fn a_panicked_launch_task_is_internal_with_a_fixed_detail() {
-        let h = tokio::task::spawn_blocking(|| panic!("sp-q\"uote-vvvvvvvvvvvv"));
-        let e = join_err(h.await.unwrap_err());
-        assert_eq!(e.reason(), "internal");
-        assert_eq!(e.detail(), format!("internal: {JOIN_PANICKED}"));
-        assert_eq!(e.to_string(), format!("internal: {JOIN_PANICKED}"));
-    }
-
-    /// A launch whose cgroup event files cannot be opened is refused
-    /// `cgroup-events`, and the detail names the step that failed.
-    #[test]
-    fn unopenable_cgroup_events_refuse_naming_the_step() {
-        let e = LaunchError::CgroupEvents("memory.events: No such file or directory".into());
-        assert_eq!(e.reason(), "cgroup-events");
-        assert_eq!(
-            e.detail(),
-            "cgroup events: memory.events: No such file or directory"
-        );
-    }
-}
+#[path = "error_tests.rs"]
+mod tests;

@@ -56,7 +56,8 @@ use crate::rpc::listen::Handle;
 use crate::rpc::record::Recorder;
 use crate::sandbox::harness_output::{OutputSide, output_link};
 use crate::sandbox::{
-    HarnessRequest, InferenceRequest, InstanceSocket, RoleRunning, SessionPaths, VerifiedModel,
+    EngineKind, HarnessRequest, InferenceRequest, InstanceSocket, RoleRunning, SessionPaths,
+    VerifiedModel,
 };
 use crate::tools::ops::Ops;
 
@@ -420,8 +421,7 @@ impl Registry {
                 paths: s.paths.clone(),
                 model: m.model,
                 image: m.image,
-                gpu: false,
-                gpu_layers: 0,
+                kind: EngineKind::Processor,
                 context: m.size.context,
                 cpus: m.cpus,
                 memory: ByteSize::from_bytes(m.size.memory),

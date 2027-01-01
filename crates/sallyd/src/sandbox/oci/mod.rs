@@ -9,8 +9,10 @@
 //! - [`process`], [`linux`], [`mounts`]: the comparisons;
 //! - [`seccomp`]: the filter derived from the embedded profile, compared by content.
 //!
-//! Scope: workspace, harness and CPU inference. GPU inference adds CDI hooks,
-//! devices and mounts this verifier cannot account for, so it is refused until M3. TODO(#116).
+//! Scope: every role, and both kinds of engine. For the one on the graphics card the kind in the
+//! intent picks its filter and its image's variables; [`mounts`] knows its device, and holds the
+//! driver's files as any other read-only bind of the intent. Which files those are is the argv
+//! gate's (`check_card.rs`), and what is behind them the card's own check (`card.rs`).
 
 pub mod config;
 pub mod facts;
@@ -71,11 +73,6 @@ pub(crate) fn ensure(ok: bool, field: &str, why: &str) -> Result<(), Mismatch> {
 /// # Errors
 /// The first [`Mismatch`].
 pub fn verify(bytes: &[u8], intent: &Intent, facts: &Facts) -> Result<(), Mismatch> {
-    ensure(
-        !intent.gpu,
-        "linux.devices",
-        "GPU inference is not verified before M3",
-    )?;
     // RT-AG-16 (#92): podman's record of the conmon backstop is the argv's.
     ensure(
         facts.paths.timeout == intent.timeout.unwrap_or(0),

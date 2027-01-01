@@ -6,8 +6,8 @@
 |---|---|---|
 | Broker, sandbox orchestration, model validation, proxies, CLI | **Rust** (`tokio`, `hyper` 1.x + `rustls`, `rustix` for `openat2`, `rusqlite`, `serde`, `schemars`, `clap`, `tracing`; `sallyd`'s own log is the in-tree `sallyd::oplog`, §2.1) | Memory safety exactly where untrusted bytes are parsed. `#![forbid(unsafe_code)]` in every crate. |
 | Desktop shell + UI | **Tauri v2** + React + TypeScript (Vite) | Kept. The Rust side of Tauri is a *thin client* of `sallyd`; the webview gets no fs/shell plugins. |
-| Inference | **llama.cpp `llama-server`** in our own image, for the CPU today | Kept. Pinned commit. A CUDA image is not built; it waits for its design review (#116): `-DCMAKE_CUDA_ARCHITECTURES="86;89;120"`, CUDA 12.9, since prebuilt images lack sm_120. |
-| Sandboxing | **Podman rootless + crun**, GPU via CDI | See THREAT_MODEL §6 for why not gVisor/microVM on WSL2 in v1. |
+| Inference | **llama.cpp `llama-server`** in our own image, for the CPU; one for the graphics card, which no session uses yet (#116) | Kept. Pinned commit. The card's image is built only when asked (`make images-gpu`, §3.1), with CUDA 12.9 and finished code for the 50 series (`sm_120a`), since prebuilt images lack it. |
+| Sandboxing | **Podman rootless + crun**; the graphics card as one device and five files, without CDI (§3.3) | See THREAT_MODEL §6 for why not gVisor/microVM on WSL2 in v1. |
 | Reference harness | **Python 3.12** | One program on the stock `openai` and `mcp` packages. Runs inside Z3; language has no security weight; maximizes moddability. |
 | Training sidecar | **deferred to v2** | Not in v1 at all. |
 
@@ -191,17 +191,20 @@ that passed it. A launch takes no image alone, but one value that holds an image
 commit named beside it (`Bundled::engine`); outside the tests only the lock's reader makes a
 `Bundled`. The image must name the same commit itself, as 40 lowercase hex digits in its label
 `sallyport.engine-commit`, read by digest from the local store: a lock and an image that do not
-belong together are refused `engine-mismatch` too, and so is an image without the label.
+belong together are refused `engine-mismatch` too, and so is an image without the label. A second
+label, `sallyport.engine-kind`, stands on the graphics card's engine image alone, with the value
+`card`: an engine for the processor is refused `engine-mismatch` when its image has that label,
+whatever it says, and one for the graphics card when its image does not say `card`.
 
 A fifth key, `inference-gpu`, in the same form, names the engine image for the graphics card. It
 stands only in a lock that `make images-gpu` wrote. `sallyd` reads the key and counts its digest
-among the bundled ones, and no launch uses the image: the inference role runs on the processor. A
+among the bundled ones, and no session uses the image yet: each has its engine on the processor. A
 `sallyd` that does not know the key refuses its start with such a lock, so `sallyd` is updated
 before such a lock is installed. The image has its engine from the same source at the same commit,
 compiled with NVIDIA's CUDA 12.9. A program that is to load the driver cannot be static, so the
 image holds the loader and five C libraries beside the engine (`images/inference-gpu/files`); what
 the engine needs of CUDA is linked into it. It declares two variables, `PATH` and
-`LD_LIBRARY_PATH=/usr/lib/wsl/lib`, and carries a third label, `sallyport.engine-kind=card`, which
+`LD_LIBRARY_PATH=/usr/lib/wsl/lib`, and carries the label `sallyport.engine-kind=card` too, which
 the processor's image must not have. Its network inputs stand in a file of their own,
 `images/pins-gpu`, so nothing of it changes what the other images are built from.
 
@@ -237,9 +240,10 @@ policy (`Allowed`), an **allowlist**:
 - only the options below, each with its exact value or value shape (`--user` is the session's
   ids, the seccomp profile is the role's file under the profiles directory, environment variables
   only the role's exact name/value pairs plus `expose_env` placeholders, and the harness's
-  `SALLY_TASK` by its name alone, §3.3); `--device` is refused in every role, the GPU's too
-  (#116); `--workdir /` (that value only, as two tokens), `--image-volume=ignore` and a bare
-  `--no-healthcheck` are required, and every other health-check option is refused;
+  `SALLY_TASK` by its name alone, §3.3); `--device` is refused everywhere, and `--mount`
+  everywhere but in the engine on the graphics card, which has it once, as one fixed text for
+  `/dev/dxg` (§3.3); `--workdir /` (that value only, as
+  two tokens), `--image-volume=ignore` and a bare `--no-healthcheck` are required, and every other health-check option is refused;
 - every option at most once (mounts, variables, `--security-opt` and `--ulimit` kinds included;
   `--tmpfs` once per target: `/tmp` in every role, and the socket directory besides it in the
   inference role only), no bind and tmpfs at, above or below the same path,
@@ -268,7 +272,7 @@ podman --runtime <checked runtime_path>          # AMENDMENTS-02 B5: never the d
   --network=none --no-hosts          # NOT --dns=none: Podman 4.9 rejects it with --network=none (preflight V4)
   --read-only --read-only-tmpfs=false
   --cap-drop=ALL --security-opt no-new-privileges
-  --security-opt seccomp=<data>/sessions/<id>/profiles/seccomp-{workspace|harness|inference}.json
+  --security-opt seccomp=<data>/sessions/<id>/profiles/seccomp-{workspace|harness|inference|inference-gpu}.json
   --security-opt label=disable
   --userns=keep-id --user <uid>:<gid>
   --workdir / --image-volume=ignore --no-healthcheck   # the image adds no mount (RT-FS-02) and no health check (RT-SUP-05)
@@ -344,7 +348,7 @@ sockets, so opening `/dev/stdout` or `/dev/stderr` by path fails in a harness; w
 descriptors works. Once the command is reaped, the report says how it ended: `e` and its status
 byte, `s` and the signal's, or `l` when the relay ended for a reason of its own, as for a lost
 listener, and ended it. The relay's own lines never travel on these connections.
-**Inference** (one read-only model file; no GPU before its design review, #116):
+**Inference** (one read-only model file; on the processor here, on the graphics card below):
 ```
   --tmpfs /tmp:rw,noexec,nosuid,nodev,size=256MiB --pids-limit 64 --cpus <n> --memory <m>b --memory-swap <m>b
   --init --env-host=false --timeout <runtime.timeout + 689>   # its session's (#92)
@@ -362,7 +366,8 @@ this launch's own memory, CPU and process limits, its context and the host's tot
 `check_argv` requires exactly those limits (`--memory` is never left out), refuses a limit of 0
 (podman reads it as none), a memory limit above 75% of the host's total and a context of 0 (the
 engine reads it as the model's own), and compares the command token for token with the one for
-that context and CPU limit. So a layer on a GPU, `--models-dir`, `--models-preset`,
+that kind of engine, context and CPU limit. So a layer on a GPU for the processor's engine, any
+number of layers but `all` for the card's, `--models-dir`, `--models-preset`,
 `--slot-save-path`, `--webui*`, `--path`, `--lora`, `-hf`, a cache type and every other flag are
 refused (AMENDMENTS-01 §6.2).
 
@@ -371,6 +376,79 @@ download is, in order: no flag, variable or config file for one passes; `--offli
 three download options, measured, make no request (`--model-url`, `--hf-repo`, `--mmproj-url`; it
 does not stop every one); the seccomp filter, which allows Unix sockets only; and no network.
 The engine is built without TLS, so an `https` download fails.
+
+**An engine on the graphics card** differs from the processor's in these things and in nothing else
+(`EngineKind`, `sandbox/engine.rs`). No session asks for one yet (#116):
+- the seccomp filter: `<data>/sessions/<id>/profiles/seccomp-inference-gpu.json` (§3.4);
+- the device, by `--mount` and, as one token, `type=bind,src=/dev/dxg,dst=/dev/dxg,` followed by
+  `bind-propagation=rprivate,bind-nonrecursive=true,noexec,nosuid,dev` (no other order or spelling);
+- five more binds, `-v <file>:<file>:ro,nosuid,nodev,bind`: the driver's files, each at its own path;
+- the image, one with the label `sallyport.engine-kind=card`;
+- in the engine's command, `-ngl all --device CUDA0 --split-mode none --fit off` in place of
+  `-ngl 0`.
+
+`--device CUDA0` is what keeps it on the card: without it the same engine, given no card, answers on
+the processor (measured). With it, an engine that cannot use the card ends before it is ready, and
+the start fails. `--fit off` keeps the engine from changing settings so that they fit the card. The
+container gets the device once, for this engine alone; `check_argv` refuses it in every other role,
+in the processor's engine and in the mount-link probe. Its image declares two variables, `PATH` as
+the processor's and `LD_LIBRARY_PATH=/usr/lib/wsl/lib`, and the argv sets neither.
+
+What it is given of the host (`sandbox/card.rs`) is one device, `/dev/dxg`, and five files of the
+driver, each by itself and never a folder:
+`libdxcore.so` and `libcuda.so.1` from `/usr/lib/wsl/lib`, and `libcuda.so.1.1`,
+`libnvdxgdmal.so.1` and `nvcubins.bin` from the one folder under `/usr/lib/wsl/drivers` that holds
+all three. The list was measured and is a constant. `find_card` finds and checks them:
+- Both places are mounts of their own, with another mount id than `/usr/lib/wsl`, and of the type
+  that WSL gives them: `overlay` and `9p`, the part before the first dot in the mount table. Every
+  other type is refused; `virtiofs` too, because nobody has measured it. A host that lacks the
+  device or one of the mounts is `gpu-unsupported`. That is what Linux without WSL gets; the host's
+  name decides nothing.
+- The driver's folder changes its name with every driver. None, or two, that hold the three names is
+  `gpu-driver`, and so is a folder that cannot be looked into (it could be the second), the one that
+  holds them if its name is not 1 to 128 letters, digits, `.`, `_` and `-`, and more than 16,384
+  entries in all. The refusal says to restart WSL after a driver update and names what was found,
+  eight folders at most.
+- Every folder from `/` down and every file is root's and not writable by group or others, each
+  opened beneath the one before with no link followed. A file is a regular one of at most 256 MiB,
+  opened on its folder's mount and hashed. The owner and mode are no defence against Windows, which
+  decides what is behind all five (the two of `/usr/lib/wsl/lib` come from it through an overlay).
+  The files are trusted as the kernel is.
+- The launch (§3.5) looks for them anew each time, before `infer.load`, and compares them again
+  before anything runs: the device on the host, after `podman create`, then the device and every
+  file in the container's own root, after `podman init`. Each must be the object that was checked
+  (the device by its number too), and each file is hashed again. Another device is
+  `gpu-unsupported`; another file, or other content in the same one, is `gpu-driver`. When the
+  container has ended meanwhile, or its root cannot be opened, it is `mount-mismatch` instead. A
+  change during the session is not seen.
+- Both looks at the files, the first and the one in the container, have a limit of 20 s each
+  (`sandbox/look.rs`; chosen, not measured), because a read on Windows' mounts can hang. Past it the
+  launch is refused `gpu-driver`, also when the container has ended meanwhile. `sallyd` cannot end the
+  read: its one thread stays, with what it holds open, until the read ends. A restart of WSL ends it;
+  that ending `sallyd` does is not known. For as long every further launch on the card is refused
+  `gpu-driver` at once and begins no look; an engine on the processor is not held up.
+- A read of these files can fail because the kernel has no memory for it at that moment, also on a
+  computer with much memory available (seen once, `docs/dev/PROBE_NOTES.md`). `sallyd` then waits
+  200 ms and reads on at the same place, at most ten times for one file and within the look's limit
+  (chosen, not measured). After that the launch is refused `gpu-driver`, and the text says to try
+  again. Only a read is repeated, no open and no listing; every other error is refused at once.
+- The engine loads the same files itself, through the same mounts, and can meet the same error,
+  which `sallyd` cannot repeat for it. An engine that cannot load them ends before it is ready, as
+  with a missing file (measured for that, not for this), and the start fails. Its text names the
+  card and its driver as a possible cause only when the engine ends before the running check (§3.5
+  step 8); after that it says that the engine did not get ready. One that ends once it was ready
+  ends its session `model-lost` (§5.4). Starting again is what to try; nothing goes on with the
+  processor.
+- The card's engine image may hold nothing at eight paths, where the engine, the loader or the
+  driver's libraries would read it: the processor's two config files (below),
+  `/etc/ld.so.preload`, `/etc/ld.so.cache`, `/.nv`, `/etc/nvidia`, `/usr/share/nvidia` and
+  `/usr/lib/wsl` (reason `engine-config`, §3.5 step 6).
+- The config verifier (§3.5) knows the device as one mount of its own kind, for the card's engine
+  alone and exactly once: `/dev/dxg` bound from `/dev/dxg`, with the options that podman was seen to
+  write for that `--mount` (`rprivate`, `bind`, `noexec`, `nosuid`, `dev`, `rw`) and no other. It is
+  the argv's one bind without `nodev`; every `-v` bind keeps it. `linux.devices` stays an unknown
+  key, refused even when empty, and so does `linux.rootfsPropagation`, whatever its value. Rootless
+  podman writes that one as soon as it is given a `--device`, which is why the device is a mount.
 
 The CPU image holds the engine as one static executable and nothing else, each path, variable,
 label and library compared with a committed list by the build. The engine is compiled for x86-64
@@ -460,8 +538,16 @@ review). Every remaining non-errno rule is a plain `SCMP_ACT_ALLOW`, and:
   memory (RT-FS-27). It is a list of what is allowed for the same reason as `setsockopt`'s.
 - Only native architectures are listed (x86-64, aarch64, no 32-bit sub-architectures), so the
   32-bit ABI (`int 0x80`, the unfilterable `socketcall`) never reaches an allow rule.
+- `ioctl` is allowed whole in three of the filters. The filter of the engine on the graphics card,
+  which else equals the processor's, lets through 19 numbers alone, the ones the engine was seen to
+  use on the device (`docs/dev/PROBE_NOTES.md`), each compared by its low 32 bits, which is what
+  the kernel reads. Every other one is `ENOSYS`, but for `0x5410`: the container's init asks it of
+  `/dev/null` and would end on that, so it gets the kernel's own answer there, `ENOTTY`, and never
+  passes. It narrows the way to the drivers and is no wall: it cannot see what a call carries, one
+  of the 19 lists and opens every graphics adapter of the computer, and six carry a block of the
+  maker's own data. A driver that needs another number fails the start.
 
-The profiles are `profiles/seccomp-{workspace,harness,inference}.json`, derived by
+The profiles are `profiles/seccomp-{workspace,harness,inference,inference-gpu}.json`, derived by
 `scripts/gen_seccomp.py` from containers-common's profile and committed. They are embedded in
 `sallyd` and written into the session's 0700 `profiles/` directory at launch (#10), so no file
 outside Sallyport's control decides what a sandbox may call. Unit tests check the profile JSON
@@ -596,22 +682,24 @@ has removed it, below).
    session-stopped`), a failed launch drops it. Then **audit** `sandbox.launch` (SI-4: before
    anything is visible).
 6. The **mount-link probe** (RT-FS-02, `sandbox/mount_probe.rs`): a probe container of the same
-   image from the checked argv minus every `-v` bind and overlay and a harness's task
+   image from the checked argv minus every `-v` bind, overlay and `--mount` and a harness's task
    (its name recorded first), `create` and `init`, its pid and image id read, every mount
    destination of the launch walked inside its root filesystem with no link allowed, then
    removed and confirmed gone whatever the walk found. A link at or above a destination, or any
    failure, refuses the launch. For the inference role the walk also refuses an image that holds
-   one of the engine's config files (§3.3), or a link in the way of one: `sandbox.refuse`, reason
+   one of the engine's barred paths (§3.3), or a link in the way of one: `sandbox.refuse`, reason
    `engine-config`. The walk sees the image's tree only: a destination nested in a
    host folder (a `.git` shield in an `rw` mount) stays with the launch scan, the host re-check
    and step 7's pin check. Then `podman create`, its image id compared with the probe's; then
-   every pin is re-checked on the host (`LaunchScan::recheck_host`), then `podman init`. The
-   runtime builds the mounts but starts nothing.
+   every pin is re-checked on the host (`LaunchScan::recheck_host`), and the graphics card's device
+   for an engine on it, then `podman init`. The runtime builds the mounts but starts nothing.
 7. **Post-init mount check** (RT-FS-26). From the host, under `/proc/<init-pid>/root` with
    `RESOLVE_IN_ROOT | RESOLVE_NO_SYMLINKS`, every bind-mounted pin (mount roots, the `.git`
    parent self-binds, `.git` pointer files) must show its pinned `st_dev:st_ino`. On a mismatch
    the container is removed and `sandbox.mount_mismatch` is audited. Overlay lower layers report
    the overlay's own device, so they rely on step 6's host re-check and on the overlap rule.
+   For an engine on the graphics card, its device and its driver's files are compared here too, each
+   file by its content as well (§3.3; `gpu-unsupported`, `gpu-driver`).
    Then the **OCI config verifier** (Task 14, RT-SUP-04, `sandbox::oci`): the config podman
    generated (`podman unshare cat` of `OCIConfigPath`, at most 1 MiB, strictly parsed: a
    repeated or unknown key anywhere is a mismatch) must equal what the argv builder recorded as
@@ -620,8 +708,9 @@ has removed it, below).
    keep-id map shape, the seccomp filter by content (the embedded profile converted for the
    native architecture), exactly the mounts with their options (each overlay's `lowerdir`
    included, parents before children), the args and environment as built plus the image's
-   `Env` (an inference image declares `PATH`, with one committed value, and nothing else: the
-   engine takes settings from its environment, and `PATH` picks its file),
+   `Env` (an inference image declares `PATH`, the graphics card's `LD_LIBRARY_PATH` too, each with
+   one committed value, and nothing else: the engine takes settings from its environment, and
+   `PATH` picks its file),
    the working directory `/` whatever the image declares (`--workdir /`), rlimits
    (exactly these four: CORE 1/1, NOFILE exactly 512/512, MSGQUEUE 0/0, NPROC within `sallyd`'s
    own hard limit), cgroup limits with swap equal to memory, `cgroupsPath` in the systemd form only (doctor
@@ -631,16 +720,18 @@ has removed it, below).
    `.Config.Healthcheck` (same inspect) must be exactly the disabled form `{"Test":["NONE"]}`
    that `--no-healthcheck` records, else the field named is `healthcheck`. On a difference the
    container is removed and `sandbox.config_mismatch` is audited
-   with the first differing field (never a value of the environment or the command). GPU
-   inference is refused until its design review (#116); an image with an entrypoint until #117.
+   with the first differing field (never a value of the environment or the command). An image with
+   an entrypoint is refused until #117.
 8. For a workspace, its free-space floor begins (below). `podman start`, then the **running
    check** (Task 6c): after a 250 ms grace, `podman inspect`
    must report the container running as the pid checked in step 7. `start` succeeds even when
    the entry point exits at once, and a container that exited is already gone (`--rm`). Either
-   way the launch is refused (`not-running`), and everything it created is removed.
+   way the launch is refused (`not-running`), and everything it created is removed. For an engine on
+   the graphics card the text names the card and its driver as a possible cause. One that ends
+   after the grace is lost, not refused, and that text does not name them yet (TODO(#116)).
 
 **One launch path for every role** (#123). The workspace,
-harness (`Launcher::launch_harness`) and CPU inference (`Launcher::launch_inference`) launches
+harness (`Launcher::launch_harness`) and inference (`Launcher::launch_inference`) launches
 share one path (`sandbox/launch/start.rs`): each role's refusals that need nothing made and its
 claim, the re-check of step 2, the role's own preparation (its image found in local storage,
 then its directories and argv), and steps 5 (audit) to 8, in the order audit, probe, `create`
@@ -662,10 +753,10 @@ refusal audits the real role.
   is held until then, also once the workspace is gone. The session layer begins the harness's
   stop before the others' (§5.4). The one caller is the start of a session that was asked for with
   a harness, once its engine is ready and its sockets are bound (§5.4, step 8).
-- **CPU inference**: `gpu-unsupported` first (#116), then `engine-mismatch` (§3.1): for the
-  commit in `images.lock` before any podman command of this launch, for the image's own label
-  once the image is found and before `create`, after its contract label (`image-mismatch`; both
-  from one read of the image's config) (the session's workspace runs by then, and is
+- **Inference**: `engine-mismatch` first (§3.1): for the
+  commit in `images.lock` before any podman command of this launch, for the image's own labels,
+  first the commit's and then the kind's, once the image is found and before `create`, after its
+  contract label (`image-mismatch`; all three from one read of the image's config) (the session's workspace runs by then, and is
   stopped with the session). An instance belongs to a live session and has its id: the request
   carries the session's directories, and the id is theirs. Its container is `sp-infer-<id>`,
   its probe `sp-probe-infer-<id>`, and its entries are audited with the session. The session's
@@ -686,10 +777,14 @@ refusal audits the real role.
   type, owner, mode, a link count of one (`blob_linked` otherwise), the SHA-256 of every byte against the
   name, the header parsed again under today's rules and, when the caller gives it, the
   templates digest; the pin is that descriptor's identity. A request consumes its model, so
-  every load has a hand-off of its own. The launch writes `infer.load {image, engine_commit,
+  every load has a hand-off of its own. For an engine on the graphics card the launch, once it
+  holds the slot, finds the card and checks it within its limit (§3.3), refused `gpu-unsupported` or
+  `gpu-driver` before any podman command and with no `infer.load`; it never goes on with the processor. The
+  launch writes `infer.load {image, engine_commit,
   digest, templates, size, format, context, cpus, memory}` before anything else of it
-  (`engine_commit` is the lock's), then checks the image's labels, pins the blob, re-checks and
-  compares it like the harness's socket directory. The launch, then the instance, holds the
+  (`engine_commit` is the lock's); for the card also `driver`, the name of the driver's folder, and
+  `driver_files`, the SHA-256 of each of the five files by its name. Then it checks the image's
+  labels, pins the blob, re-checks and compares it like the harness's socket directory. The launch, then the instance, holds the
   model's lease until its container is confirmed gone (a failed launch's cleanup included), and
   `models.remove` is refused `model_in_use` meanwhile. Loans live in sallyd's one library
   value, so a daemon restart forgets them (its startup sweep removes the `sp-infer-` container).
@@ -979,7 +1074,9 @@ podman read, the OCI config verifier (§3.5 step 7) refuses a container whose co
 anything the argv did not ask for.
 
 The generated file has no default volumes, devices, capabilities, environment, sysctls,
-ulimits, annotations or mounts. Namespaces are private, there is no keyring, events and logs are
+ulimits, annotations or mounts. Its `cdi_spec_dirs` names the empty `hooks/`, so podman reads no
+description of a device that another program left on the host; the key is not left out, as podman
+may then use folders of its own choice. Namespaces are private, there is no keyring, events and logs are
 off, and remote is off. The runtime, `conmon` and `catatonit` (`--init`) are explicit paths.
 
 **Binaries** (`sandbox/binaries.rs`). Each is resolved once, to its
@@ -2325,12 +2422,13 @@ sallyport/
 │   ├── workspace/  harness/         # python:3.12-slim by digest, non-root, sally-shim; the harness's command
 │   ├── engine/                      # compiles llama.cpp for the CPU; its flags, key names and types
 │   ├── inference/                   # that engine and nothing else; its paths, variables, libraries
-│   ├── engine-gpu/                  # compiles the same source with CUDA; no launch uses it
+│   ├── engine-gpu/                  # compiles the same source with CUDA; no session uses it yet
 │   └── inference-gpu/               # that engine, the loader and the C libraries
 ├── profiles/                        # embedded in sallyd; derived by scripts/gen_seccomp.py
 │   ├── seccomp-workspace.json
 │   ├── seccomp-harness.json
-│   └── seccomp-inference.json
+│   ├── seccomp-inference.json
+│   └── seccomp-inference-gpu.json   # the engine on the graphics card
 ├── manifests/
 │   ├── schema/manifest.v1.schema.json   # generated
 │   └── examples/{chat-only,coding-agent,demo,web-research}.yaml
@@ -2360,9 +2458,8 @@ sallyport/
 ## 7. Key implementation notes
 
 - **Verified on the dev machine (preflight 2026-11-09, `docs/reports/M0-preflight.md`)**: Podman
-  4.9.3 + crun 1.14.1 rootless; GPU via CDI works rootless (spec auto-generated by
-  `nvidia-cdi-refresh.service` into `/var/run/cdi/nvidia.yaml` — never generate a second copy by
-  hand); `--network=none` leaves `lo` up and no `resolv.conf`; Unix sockets cross bind mounts in
+  4.9.3 + crun 1.14.1 rootless; the graphics card in a rootless container, then through CDI (it is
+  not used now, §3.3); `--network=none` leaves `lo` up and no `resolv.conf`; Unix sockets cross bind mounts in
   both directions under `--userns=keep-id`; `openat2` with `RESOLVE_BENEATH` works on kernel
   6.18 (first verified on 5.15.167); HF exposes the hash at `siblings[].lfs.sha256`. Minimum supported Podman is 4.9.
   Resource limits require cgroup v2, which on WSL2 needs `kernelCommandLine = cgroup_no_v1=all`

@@ -11,10 +11,13 @@ use super::config::MAX_CONFIG;
 use super::facts::{ContainerPaths, Facts, ImageConfig};
 use super::intent::{Intent, Wanted};
 use super::{Mismatch, seccomp, verify};
+use crate::sandbox::engine::EngineKind;
 use crate::sandbox::profile;
 use crate::sandbox::storage::StorageRoots;
 use crate::sandbox::task::Task;
 use crate::sandbox::types::{Role, UserIds};
+
+mod card;
 
 const G: &str = "/h/.local/share/containers/storage";
 const R: &str = "/run/user/1000/containers";
@@ -101,8 +104,8 @@ fn intent() -> Intent {
     i
 }
 
-fn seccomp_json(role: Role) -> Value {
-    let s = seccomp::expected(profile(role), "x86_64").unwrap();
+fn seccomp_json(role: Role, kind: EngineKind) -> Value {
+    let s = seccomp::expected(profile(role, kind), "x86_64").unwrap();
     let rules: Vec<Value> = s
         .syscalls
         .iter()
@@ -234,6 +237,7 @@ fn mounts(i: &Intent, f: &Facts) -> Vec<Value> {
                     "userxattr",
                 ],
             ),
+            Wanted::Device => card::written(),
         });
     }
     out.extend([
@@ -283,6 +287,12 @@ fn good(i: &Intent, f: &Facts) -> Value {
     let path = declared.rfind(|x| x.starts_with("PATH="));
     let path = path.map_or(PATH, String::as_str).to_owned();
     let mut env = vec![path, "container=podman".to_owned()];
+    let declared = f.image.env.iter().flatten();
+    env.extend(
+        declared
+            .filter(|x| x.starts_with("LD_LIBRARY_PATH="))
+            .cloned(),
+    );
     env.extend(i.env.iter().map(|(n, v)| format!("{n}={v}")));
     env.extend(i.task.iter().map(|t| format!("SALLY_TASK={}", t.text())));
     let host = i.hostname.clone().unwrap_or_else(|| id()[..12].to_owned());
@@ -327,7 +337,7 @@ fn good(i: &Intent, f: &Facts) -> Value {
             "io.podman.annotations.autoremove": "TRUE",
             "io.podman.annotations.init": "TRUE",
             "io.podman.annotations.label": "disable",
-            "io.podman.annotations.seccomp": format!("/s/profiles/{}", i.role.profile()),
+            "io.podman.annotations.seccomp": format!("/s/profiles/{}", i.role.profile(i.kind)),
             "org.opencontainers.image.stopSignal": "15"
         },
         "linux": {
@@ -336,7 +346,7 @@ fn good(i: &Intent, f: &Facts) -> Value {
             "resources": resources,
             "cgroupsPath": format!("user.slice:libpod:{}", id()),
             "namespaces": namespaces,
-            "seccomp": seccomp_json(i.role),
+            "seccomp": seccomp_json(i.role, i.kind),
             "maskedPaths": super::linux::MASKED,
             "readonlyPaths": super::linux::READONLY
         }
@@ -1180,7 +1190,7 @@ fn the_cgroup_path_seccomp_and_masked_paths_are_checked() {
         s.swap(0, 1);
     });
     // The last rule allows one pair of level and option: without its level, and with another.
-    let last = seccomp_json(Role::Workspace)["syscalls"]
+    let last = seccomp_json(Role::Workspace, EngineKind::Processor)["syscalls"]
         .as_array()
         .unwrap()
         .len()
@@ -1194,7 +1204,7 @@ fn the_cgroup_path_seccomp_and_masked_paths_are_checked() {
         v["linux"]["seccomp"]["syscalls"][last]["args"][1]["value"] = json!(13);
     });
     // The first rule of an IP socket: with another type, and with none (which would be type 0).
-    let tcp = seccomp_json(Role::Workspace)["syscalls"]
+    let tcp = seccomp_json(Role::Workspace, EngineKind::Processor)["syscalls"]
         .as_array()
         .unwrap()
         .iter()
@@ -1212,7 +1222,7 @@ fn the_cgroup_path_seccomp_and_masked_paths_are_checked() {
     // The harness filter in a workspace container is the wrong role's only if they differ: the
     // inference filter is.
     refused("linux.seccomp", |v| {
-        v["linux"]["seccomp"] = seccomp_json(Role::Inference)
+        v["linux"]["seccomp"] = seccomp_json(Role::Inference, EngineKind::Processor)
     });
     let mut f = facts();
     f.arch = "riscv64";
@@ -1235,13 +1245,16 @@ fn the_cgroup_path_seccomp_and_masked_paths_are_checked() {
     check(&v, &intent(), &facts()).unwrap();
 }
 
+/// The kind of engine says nothing in another role: a workspace gets no device by it.
 #[test]
-fn gpu_inference_is_refused_until_m3() {
+fn a_workspace_gets_no_graphics_card_by_the_engines_kind() {
     let mut i = intent();
-    i.gpu = true;
+    i.kind = EngineKind::Card;
     let f = facts();
+    check(&good(&i, &f), &i, &f).unwrap();
+    i.mounts.push(Wanted::Device);
     let e = check(&good(&i, &f), &i, &f).unwrap_err();
-    assert_eq!(e.field, "linux.devices");
+    assert_eq!(e.field, "mounts[/dev/dxg]");
 }
 
 /// Control for the harness: the config podman writes for its intent passes without the extra mount.
@@ -1343,6 +1356,7 @@ fn the_socket_tmpfs_is_wanted_exactly_when_the_argv_mounts_it() {
         other.sockets_tmpfs = true;
         other.mounts.retain(|m| match m {
             Wanted::Bind { guest, .. } | Wanted::Overlay { guest, .. } => guest != "/run/sallyport",
+            Wanted::Device => true,
         });
         let e = check(&good(&other, &f), &other, &f).unwrap_err();
         assert_eq!(

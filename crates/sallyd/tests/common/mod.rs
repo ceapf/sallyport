@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use sally_core::manifest::{HostEnv, Validated, ValidatedManifest, load};
 pub mod built;
+pub mod card;
 pub mod container;
 pub mod egress;
 pub mod fill;

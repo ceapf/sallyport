@@ -12,12 +12,13 @@ use std::sync::{Arc, Mutex, OnceLock};
 use sally_core::audit::{AuditError, NewEntry};
 use sally_core::manifest::{AuditLevel, ByteSize, Cpus, Duration, ValidatedManifest};
 use sallyd::daemon::bundled::{Bundled, EngineImage, parse_lock};
+use sallyd::sandbox::card::{Card, CardError, FindCard, LOOK_LIMIT, Looking};
 use sallyd::sandbox::{
-    AuditSink, CheckedRuntime, CleanupSchedule, CommonArgs, DiskFloor, HARNESS_EXIT_EVENT,
-    HarnessRequest, ImageRef, InferenceRequest, InferenceSpec, Installation, LaunchError, Launcher,
-    LauncherParts, ModelBind, Podman, PodmanHost, ReserveError, Running, ScanLimits, SessionDirs,
-    SessionId, SessionPaths, Sessions, TASK_VAR, UNLOAD_EVENT, UserIds, VerifiedModel,
-    WorkspaceRequest, resolve_podman,
+    AuditSink, CheckedRuntime, CleanupSchedule, CommonArgs, DiskFloor, Engine, EngineKind,
+    HARNESS_EXIT_EVENT, HarnessRequest, ImageRef, InferenceRequest, InferenceSpec, Installation,
+    LaunchError, Launcher, LauncherParts, ModelBind, Podman, PodmanHost, ReserveError, Running,
+    ScanLimits, SessionDirs, SessionId, SessionPaths, Sessions, TASK_VAR, UNLOAD_EVENT, UserIds,
+    VerifiedModel, WorkspaceRequest, resolve_podman,
 };
 
 use sallyd::session::{Registry, RegistryParts};
@@ -195,8 +196,7 @@ pub fn engine_spec(id: &str, model: ModelBind) -> InferenceSpec {
         session: SessionId::parse(id).unwrap(),
         model,
         image: test_image(),
-        gpu: false,
-        gpu_layers: 0,
+        engine: Engine::Processor,
         context: 512,
         cpus: Cpus::from_millis(1000),
         memory: ENGINE_MEMORY,
@@ -780,6 +780,16 @@ struct Knobs {
     bundled: Bundled,
     /// The file that each launch reads as the host's `core_pattern` (`None`: the host's own).
     core_pattern: Option<PathBuf>,
+    /// How a launch finds the graphics card. Never the host's own: no test here starts anything on
+    /// a card.
+    find_card: FindCard,
+    /// How long that may take.
+    look_limit: std::time::Duration,
+}
+
+/// The answer of a host without a graphics card.
+pub fn no_card(_: &Looking) -> Result<Card, CardError> {
+    Err(CardError::Unsupported("the test's host has none".into()))
 }
 
 impl Knobs {
@@ -794,6 +804,8 @@ impl Knobs {
             engine_commit: None,
         },
         core_pattern: None,
+        find_card: no_card,
+        look_limit: LOOK_LIMIT,
     };
 }
 
@@ -952,6 +964,37 @@ impl Lx {
             None,
             Knobs {
                 core_pattern: Some(core_pattern),
+                ..Knobs::PRODUCTION
+            },
+        )
+    }
+
+    /// [`with_podman`](Self::with_podman), with a launcher that is given `find_card`'s answer when
+    /// it looks for the graphics card.
+    #[allow(dead_code)] // Only the tests of a launch on the card.
+    pub fn with_podman_and_card(wrap: impl FnOnce(&Path) -> PathBuf, find_card: FindCard) -> Self {
+        Self::with_podman_and_look(wrap, find_card, LOOK_LIMIT)
+    }
+
+    /// [`with_podman_and_card`](Self::with_podman_and_card), where each look at the driver's files
+    /// may take `look_limit`.
+    #[allow(dead_code)] // Only the tests of a launch on the card.
+    pub fn with_podman_and_look(
+        wrap: impl FnOnce(&Path) -> PathBuf,
+        find_card: FindCard,
+        look_limit: std::time::Duration,
+    ) -> Self {
+        let real = resolve_podman(None).unwrap().path().to_owned();
+        Self::build_as(
+            None,
+            None,
+            Some(wrap(&real)),
+            DiskFloor::default(),
+            Some(io_lock(false)),
+            None,
+            Knobs {
+                find_card,
+                look_limit,
                 ..Knobs::PRODUCTION
             },
         )
@@ -1169,6 +1212,8 @@ impl Lx {
             core_pattern: knobs
                 .core_pattern
                 .unwrap_or_else(|| "/proc/sys/kernel/core_pattern".into()),
+            find_card: knobs.find_card,
+            look_limit: knobs.look_limit,
         });
         static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1429,8 +1474,7 @@ impl Lx {
             paths: self.paths(tag),
             model,
             image: as_engine(test_image()),
-            gpu: false,
-            gpu_layers: 0,
+            kind: EngineKind::Processor,
             context: 512,
             cpus: Cpus::from_millis(1000),
             memory: ENGINE_MEMORY,

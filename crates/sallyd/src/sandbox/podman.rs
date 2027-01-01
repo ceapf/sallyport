@@ -182,6 +182,10 @@ pub struct ConfBinaries {
 /// start: the storage read fails (podman exits 125). With the CNI backend it was refused by the
 /// empty-directory check already.
 ///
+/// `cdi_spec_dirs` names the same empty folder as `hooks_dir`, which every launch checks: podman
+/// reads no description of a device that another program put on the host. The key is not left out,
+/// as podman may then use folders of its own choice.
+///
 /// # Errors
 /// [`PodmanError::Dir`] if a path cannot be written as a TOML string.
 // TODO(#418): `sally doctor` checks that podman finds netavark.
@@ -219,7 +223,7 @@ volumes = []
 
 [engine]
 active_service = ""
-cdi_spec_dirs = ["/var/run/cdi"]
+cdi_spec_dirs = [{hooks}]
 conmon_path = [{conmon}]
 env = []
 events_logger = "none"
@@ -580,6 +584,7 @@ pub(crate) mod tests {
             "events_logger = \"none\"",
             "log_driver = \"none\"",
             "hooks_dir = [\"/s/hooks\"]",
+            "cdi_spec_dirs = [\"/s/hooks\"]",
             "crun = [\"/opt/sp/crun\"]",
             "init_path = \"/usr/libexec/podman/catatonit\"",
             "conmon_path = [\"/usr/bin/conmon\"]",

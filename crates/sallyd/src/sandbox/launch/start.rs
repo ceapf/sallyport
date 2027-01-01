@@ -10,10 +10,11 @@
 //!    gone whatever the walk found. Any failure refuses the launch;
 //! 3. `podman create` (the container name is recorded first, so a failed launch removes it even
 //!    when `create` printed no id), and its image id compared with the probe's;
-//! 4. re-check every pin on the host (RT-FS-26);
+//! 4. re-check every pin on the host (RT-FS-26), and for an engine on the graphics card its device;
 //! 5. `podman init` with Sallyport's empty mounts file ([`Podman::spec_args`]): the runtime builds
 //!    the mounts but runs nothing;
-//! 6. compare every bind pin inside the container's mount namespace (RT-FS-26);
+//! 6. compare every bind pin inside the container's mount namespace (RT-FS-26), and for an engine
+//!    on the card its device and its driver's files, each file hashed again (`sandbox/card.rs`);
 //! 7. the OCI config verifier (Task 14, RT-SUP-04), last before start, so the config read is the
 //!    one started;
 //! 8. for a workspace, its free-space floor starts (RT-AG-09, `sandbox/floor.rs`); `podman start`
@@ -32,14 +33,15 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use sally_core::manifest::{AuditLevel, ValidatedManifest};
+use sally_core::manifest::AuditLevel;
 use serde_json::Value;
 
-use super::error::running_as;
+use super::error::{naming_the_card, running_as};
 use super::parts::{
-    CleanupTries, Ended, EndedSlot, HandOff, HostPin, Made, OnDrop, Owner, Subject, Unwind,
-    Unwound, containers_gone, free_claim_once, lost_detail, made_name, on_drop,
+    CleanupTries, Ended, EndedSlot, HandOff, Made, OnDrop, Owner, Subject, Unwind, Unwound,
+    containers_gone, free_claim_once, lost_detail, made_name, on_drop,
 };
+use super::recheck::Recheck;
 use super::{
     HarnessRequest, InferenceRequest, LaunchError, Launcher, Progress, Running, START_GRACE,
     Stopper, WorkspaceRequest, blocking,
@@ -49,6 +51,7 @@ use crate::daemon::startup::check_core_pattern;
 use crate::egress::net::EgressHandle;
 use crate::egress::thread::Kept;
 use crate::llm::engine::Loss;
+use crate::sandbox::card::Looking;
 use crate::sandbox::cgroup::cgroup_root;
 use crate::sandbox::commands::container_id;
 use crate::sandbox::ending::{Ending, Stand};
@@ -61,7 +64,6 @@ use crate::sandbox::harness_output::OutputLink;
 use crate::sandbox::images::Chosen;
 use crate::sandbox::images::PresentImage;
 use crate::sandbox::infer_thread::{self, Way};
-use crate::sandbox::inside::{Expect, check_in_container};
 use crate::sandbox::mount_probe::{
     IMAGE_FORMAT, PID_IMAGE_FORMAT, WalkError, parse_image, parse_pid_image, walk_in,
 };
@@ -69,30 +71,9 @@ use crate::sandbox::observer::{Eye, InstanceObserver, Observer, open_pidfd};
 use crate::sandbox::oci::intent::Built;
 use crate::sandbox::oci::mounts::destinations;
 use crate::sandbox::overlap::RoleWork;
-use crate::sandbox::scan::LaunchScan;
 use crate::sandbox::types::{CheckedRuntime, CommonArgs, ModelLease, Role, SessionPaths};
 use crate::sandbox::watchdog::{Observed, Watch, WatchPlan};
 use crate::tools::ops::Ops;
-
-/// What a launch pinned: re-checked on the host after `podman create`, and every bind pin
-/// compared inside the container after `init`. One list serves both, so no pin can be left out
-/// of either, for every role (RT-FS-26: a pin swapped between launch and run).
-pub(super) enum Recheck {
-    /// The workspace's launch scan (mount roots, `.git` shields and their parents).
-    Scan(LaunchScan, Arc<ValidatedManifest>),
-    /// The objects a harness or inference launch binds (its socket directory, the model blob).
-    Pins(Vec<HostPin>),
-}
-
-impl Recheck {
-    /// Every bind pin, as the container must show it after `init`.
-    fn expect(&self) -> Vec<Expect> {
-        match self {
-            Self::Scan(scan, _) => scan.bind_expects(),
-            Self::Pins(pins) => pins.iter().map(HostPin::expect).collect(),
-        }
-    }
-}
 
 /// One role's launch, ready to start.
 pub(super) struct Prepared {
@@ -792,7 +773,6 @@ impl Launcher {
         } = p;
         image.matches(&built.intent.image)?;
         let role = built.intent.role;
-        let expect = recheck.expect();
         self.audit(
             subject
                 .entry("sandbox.launch", role, launch_args)
@@ -807,17 +787,19 @@ impl Launcher {
         let out = self.create(built.argv, built.intent.task.as_ref()).await?;
         let container = container_id(&out)?;
         self.same_image(&container, &probe_image).await?;
-        blocking(move || match recheck {
-            Recheck::Scan(scan, v) => Ok(scan.recheck_host(&v)?),
-            Recheck::Pins(pins) => Ok(pins.iter().try_for_each(HostPin::recheck)?),
-        })
-        .await?;
+        let recheck = blocking(move || recheck.on_the_host().map(|()| recheck)).await?;
         let init_at = tokio::time::Instant::now();
         self.run("init", self.podman.spec_args("init", &container))
             .await?;
         let pid = self.init_pid(&container).await?;
         let id = container.clone();
-        let opened = blocking(move || inside(pid, &id, &expect, role)).await?;
+        // All of it within the limit of a look, when it reads the graphics driver's files.
+        let opened = if recheck.reads_the_driver() {
+            let look = move |l: &Looking| inside(pid, &id, &recheck, role, Some(l));
+            self.looks.look(look).await?
+        } else {
+            blocking(move || inside(pid, &id, &recheck, role, None)).await?
+        };
         let Inside {
             init_dir,
             observed,
@@ -844,7 +826,9 @@ impl Launcher {
         self.run("start", self.podman.spec_args("start", &container))
             .await?;
         tokio::time::sleep(START_GRACE).await;
-        self.confirm_running(&container, pid).await?;
+        self.confirm_running(&container, pid)
+            .await
+            .map_err(|e| naming_the_card(e, built.intent.kind))?;
         Ok(Started {
             container,
             init_pid: pid,
@@ -907,7 +891,7 @@ impl Launcher {
             msg: format!("unexpected {:?}", out.trim()),
         })?;
         let dests = destinations(&built.intent);
-        let barred = barred_files(built.intent.role);
+        let barred = barred_files(built.intent.role, built.intent.kind);
         let dir = blocking(move || {
             let dir = open_proc(pid).map_err(|msg| LaunchError::Probe { step: "walk", msg })?;
             walk_in(&dir, &dests, barred).map_err(|e| match e {
@@ -1162,10 +1146,16 @@ struct Inside {
 }
 
 /// Step 6, blocking: opens `/proc/<pid>`, and for an inference instance or a harness a pidfd of it
-/// (both then name the process whose mounts are checked next), compares every pin inside, and
-/// opens the cgroup event files, and the workspace's scope: that of the container `id`, or the
-/// launch is refused.
-fn inside(pid: u32, id: &str, expect: &[Expect], role: Role) -> Result<Inside, LaunchError> {
+/// (both then name the process whose mounts are checked next), compares what was pinned inside, a
+/// card too, and opens the cgroup event files, and the workspace's scope: that of the container
+/// `id`, or the launch is refused. For a card it runs in a look (`looking`).
+fn inside(
+    pid: u32,
+    id: &str,
+    recheck: &Recheck,
+    role: Role,
+    looking: Option<&Looking>,
+) -> Result<Inside, LaunchError> {
     let failed = |msg| LaunchError::Command { verb: "init", msg };
     let dir = open_proc(pid).map_err(failed)?;
     let init = match role {
@@ -1176,7 +1166,7 @@ fn inside(pid: u32, id: &str, expect: &[Expect], role: Role) -> Result<Inside, L
             Init::Harness(Arc::new(HarnessInit::of(pidfd)))
         }
     };
-    check_in_container(&dir, expect).map_err(LaunchError::MountMismatch)?;
+    recheck.in_the_container(looking, &dir)?;
     let observed = Observed::at_launch(&dir).map_err(LaunchError::CgroupEvents)?;
     let freezer = match role {
         Role::Workspace => Some(

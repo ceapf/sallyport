@@ -10,7 +10,8 @@
 //!
 //! - `workspace`, `harness`, `inference`: `localhost/sallyport-<key>@sha256:<64 lowercase hex>`,
 //!   the default image of that role;
-//! - `inference-gpu`, in the same form: the engine image for the graphics card. No launch uses it;
+//! - `inference-gpu`, in the same form: the engine image for the graphics card. No session uses it
+//!   yet;
 //! - `engine_commit`: the 40 lowercase hex digits of the engine commit that both engine images
 //!   were built from.
 //!
@@ -68,8 +69,8 @@ pub struct Bundled {
     pub harness: Option<ImageRef>,
     /// The default CPU inference image.
     pub inference: Option<ImageRef>,
-    /// The engine image for the graphics card. It is no role's default and no launch uses it; it
-    /// is here so that its contract number is compared too ([`names`](Self::names)).
+    /// The engine image for the graphics card. It is no role's default and no session uses it
+    /// yet; its contract number is compared too ([`names`](Self::names)).
     pub inference_gpu: Option<ImageRef>,
     /// The engine commit the inference images were built from.
     pub engine_commit: Option<EngineCommit>,

@@ -9,11 +9,14 @@
 mod argv;
 mod audit_log;
 pub(crate) mod audit_place;
+mod backstop;
 mod binaries;
 pub mod budget;
+pub mod card;
 mod cgroup;
 mod changes;
 mod check;
+mod check_card;
 mod commands;
 mod connect;
 mod dirs;
@@ -36,6 +39,7 @@ mod infer_thread;
 mod inside;
 mod launch;
 mod limit;
+mod look;
 mod mount_probe;
 mod observer;
 pub mod oci;
@@ -63,12 +67,13 @@ pub use binaries::{
     probe_version, resolve_podman, version_error,
 };
 pub use changes::{Change, ChangeKind, ChangesError, session_changes};
-pub use check::{Allowed, EnginePolicy, Grant, Source, check_argv};
+pub use check::{Allowed, Grant, Source, check_argv};
 pub use commands::read_storage;
 pub use connect::ConnectError;
 pub use dirs::{DirError, MadeDirs, SessionDirs, check_runtime_dir, open_sessions, staged_indices};
 pub use disk::DiskFloor;
 pub(crate) use ending::{Ending, Heard, Stand};
+pub use engine::{EngineKind, EnginePolicy};
 pub use harness_exit::{HARNESS_EXIT_EVENT, HarnessEnd, HarnessExit};
 pub(crate) use infer_socket::InstanceSocket;
 pub use inside::Mismatch;
@@ -96,7 +101,7 @@ pub use scan::{GitScan, LaunchScan, Pin, PinKind, ScanError, ScanLimits, scan_mo
 pub use task::{TASK_VAR, Task};
 pub(crate) use types::CORE_LIMIT;
 pub use types::{
-    ArgvError, CheckedRuntime, CommonArgs, INSTALLATION_LABEL, ImageRef, InferenceSpec,
+    ArgvError, CheckedRuntime, CommonArgs, Engine, INSTALLATION_LABEL, ImageRef, InferenceSpec,
     Installation, ModelBind, ModelLease, OverlayDirs, Role, SessionId, SessionPaths, UserIds,
     VerifiedModel,
 };
@@ -104,7 +109,7 @@ pub use unload::{UNLOAD_EVENT, UnloadReason};
 /// For the backstop relation test in `session/supervise.rs` (#92).
 #[cfg(test)]
 pub(crate) use {
-    argv::{BACKSTOP_GRACE, LONGEST_STOP},
+    backstop::{BACKSTOP_GRACE, LONGEST_STOP},
     commands::{PODMAN_TIMEOUT, RM_ATTEMPTS, RM_RETRY},
     floor_threads::READER_GRACE,
     launch::START_GRACE,

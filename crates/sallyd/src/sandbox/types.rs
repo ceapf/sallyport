@@ -10,6 +10,9 @@ use sally_core::model::hash::Digest;
 use sally_core::config::{ConfigError, check_runtime_binary};
 use sally_core::manifest::{ByteSize, Cpus, Duration, is_pinned_image_ref};
 
+use super::card::Card;
+use super::engine::EngineKind;
+
 /// Why an argv could not be built.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -251,13 +254,17 @@ impl Role {
         }
     }
 
-    /// The role's seccomp profile file name under [`CommonArgs::profiles`].
+    /// The role's seccomp profile file name under [`CommonArgs::profiles`]; `kind` is the engine's
+    /// and says nothing in another role.
     #[must_use]
-    pub const fn profile(self) -> &'static str {
+    pub const fn profile(self, kind: EngineKind) -> &'static str {
         match self {
             Self::Workspace => "seccomp-workspace.json",
             Self::Harness => "seccomp-harness.json",
-            Self::Inference => "seccomp-inference.json",
+            Self::Inference => match kind {
+                EngineKind::Processor => "seccomp-inference.json",
+                EngineKind::Card => "seccomp-inference-gpu.json",
+            },
         }
     }
 }
@@ -385,6 +392,27 @@ impl OverlayDirs {
     }
 }
 
+/// What an engine computes on, with what that takes of the host: the whole model on the one or the
+/// other. An engine for the card cannot be asked for without the card that was found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Engine {
+    /// The processor.
+    Processor,
+    /// The graphics card, as it was found and checked.
+    Card(Box<Card>),
+}
+
+impl Engine {
+    /// Its kind.
+    #[must_use]
+    pub const fn kind(&self) -> EngineKind {
+        match self {
+            Self::Processor => EngineKind::Processor,
+            Self::Card(_) => EngineKind::Card,
+        }
+    }
+}
+
 /// One inference instance (ARCHITECTURE §3.2, AMENDMENTS-01 §6.2).
 #[derive(Debug, Clone)]
 pub struct InferenceSpec {
@@ -394,10 +422,8 @@ pub struct InferenceSpec {
     pub model: ModelBind,
     /// Inference image.
     pub image: ImageRef,
-    /// GPU passthrough: the builder refuses it. TODO(#116): no GPU before its design review.
-    pub gpu: bool,
-    /// Layers on the GPU: the builder refuses any but 0 (#116).
-    pub gpu_layers: u32,
+    /// What the engine computes on.
+    pub engine: Engine,
     /// `-c`, at least 1.
     pub context: u32,
     /// `--cpus`; the engine's threads follow from it.

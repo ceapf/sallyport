@@ -3,11 +3,11 @@
 //! filesystem at or above a mount destination is followed while the runtime places them, and can
 //! make it create a directory inside an earlier mount's host folder. So before the real
 //! `podman create`, the launcher creates and inits a probe container of the same image, with the
-//! same checked argv minus every host-folder bind and a harness's task, and walks every
-//! destination of the launch inside the probe's root filesystem. A link at or above any of them
-//! refuses the launch; the probe is removed before the real container is created, and both must
-//! run the same image id. The same walk looks for what the role's image may not hold at all: the
-//! engine's config files (RT-SUP-03).
+//! same checked argv minus every host-folder bind, every device and a harness's task, and walks
+//! every destination of the launch inside the probe's root filesystem. A link at or above any of
+//! them refuses the launch; the probe is removed before the real container is created, and both
+//! must run the same image id. The same walk looks for what the role's image may not hold at all:
+//! what the engine or its libraries would read of it (`engine.rs`, RT-SUP-03).
 //!
 //! The walk sees the image's tree only: a destination nested inside a host folder (a `.git`
 //! shield inside an `rw` mount) resolves there at the real `init`, and stays covered by the
@@ -144,15 +144,17 @@ pub fn probe_name(name: &str, role: Role) -> Option<String> {
         .map(|id| format!("{}{id}", probe_prefix(role)))
 }
 
-/// The probe argv: the real container's `args` with every `-v` pair and the harness's task left
-/// out and the `--name` value replaced by `probe`; from the `image` token on, unchanged.
+/// The probe argv: the real container's `args` with every `-v` pair, every `--mount` pair and the
+/// harness's task left out and the `--name` value replaced by `probe`; from the `image` token on,
+/// unchanged. The probe needs no device. The walk finds nothing at its path: `/dev` is podman's own
+/// tmpfs in every container, which hides what an image has there.
 #[must_use]
 pub fn probe_argv(args: &[String], probe: &str, image: &str) -> Vec<String> {
     let mut out = Vec::with_capacity(args.len());
     let mut it = args.iter();
     while let Some(tok) = it.next() {
         match tok.as_str() {
-            "-v" => {
+            "-v" | "--mount" => {
                 it.next();
             }
             // The probe never runs its command: it gets no task (RT-SUP-04).

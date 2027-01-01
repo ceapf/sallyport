@@ -1,6 +1,6 @@
 //! Pure `podman` argv builders, one per role (AMENDMENTS-01 §2): workspace (mounts, egress
 //! socket, toolchain), harness (model socket, tool socket and the socket of its own output only),
-//! inference (read-only weights, no GPU yet).
+//! inference (read-only weights; on the graphics card, its device and its driver's files).
 //!
 //! Every builder returns the arguments that follow the `podman` program name, starting with
 //! `--runtime <checked path> --hooks-dir <empty dir> --default-mounts-file <empty file> create`,
@@ -10,29 +10,21 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::time::Duration;
 
-use sally_core::manifest::{
-    Cpus, Duration as ManifestDuration, MountMode, NetworkMode, ValidatedManifest,
-};
+use sally_core::manifest::{Cpus, MountMode, NetworkMode, ValidatedManifest};
 
-use super::check::{Allowed, EnginePolicy, Grant, Source, check_argv};
-use super::commands::{PODMAN_TIMEOUT, RM_ATTEMPTS, RM_RETRY};
-use super::engine::{INFERENCE_PIDS, engine_command};
-use super::launch::START_GRACE;
+use super::backstop::backstop_secs;
+use super::card::DEVICE_MOUNT;
+use super::check::{Allowed, Grant, Source, check_argv};
+use super::engine::{EngineKind, EnginePolicy, INFERENCE_PIDS, engine_command};
 use super::mount_probe::{probe_argv, probe_name};
 use super::oci::intent::{Built, Intent, Probe, Wanted};
 use super::scan::{GitScan, LaunchScan};
 use super::task::{TASK_VAR, Task};
 use super::types::{
-    ArgvError, CommonArgs, INSTALLATION_LABEL, ImageRef, InferenceSpec, OverlayDirs, Role,
+    ArgvError, CommonArgs, Engine, INSTALLATION_LABEL, ImageRef, InferenceSpec, OverlayDirs, Role,
     SessionPaths, WORKDIR, core_ulimit, input, msgqueue_ulimit, nofile_ulimit,
 };
-use super::unload::END_WAIT;
-use super::watchdog::EVENTS_TIMEOUT;
-use crate::session::exit::EXIT_POLL;
-use crate::session::{INSTANCE_WAIT, STOP_ATTEMPTS, STOP_RETRY};
-use crate::tools::ops::STOP_DRAIN;
 
 /// The relay (`sally-shim`), the entry of the workspace and harness containers: every such image,
 /// bundled or named by a manifest, carries it at this path. A new path, not the old
@@ -124,56 +116,6 @@ const HARNESS_PIDS: u32 = 128;
 /// `/tmp` of the harness and inference containers.
 const SMALL_TMP: u64 = 256 * 1024 * 1024;
 
-/// One reading of an engine's counters, at its longest: its own, and one of its observer's before
-/// each of the two times it takes the observer's lock.
-const READING: Duration = EVENTS_TIMEOUT.saturating_mul(3);
-/// The timed waits of a timeout stop before its first removal: the launch's last grace and the
-/// exit check that may run first, the drain, then a lost engine's own end and two readings. Two
-/// waits are not among them: the one for the stop's audit entries (`ENTRIES_WAIT`), and the one
-/// for the observer of a harness that ended by itself ([`EVENTS_TIMEOUT`]). They fit in what a
-/// workspace's stop and a harness's leave of [`LONGEST_STOP`], as the relation test checks.
-const BEFORE_REMOVALS: Duration = START_GRACE
-    .saturating_add(EXIT_POLL)
-    .saturating_add(STOP_DRAIN)
-    .saturating_add(END_WAIT)
-    .saturating_add(READING.saturating_mul(2));
-/// The longest stop of one container, its retries included: a podman budget, a reading in each
-/// attempt, the pauses within and between the attempts, and one wait for work on the container
-/// that is not the stop's own.
-pub(crate) const LONGEST_STOP: Duration = PODMAN_TIMEOUT
-    .saturating_add(READING.saturating_mul(STOP_ATTEMPTS))
-    .saturating_add(RM_RETRY.saturating_mul((RM_ATTEMPTS - 1) * STOP_ATTEMPTS))
-    .saturating_add(STOP_RETRY.saturating_mul(STOP_ATTEMPTS - 1))
-    .saturating_add(INSTANCE_WAIT);
-/// The containers a session has at most, one of each role.
-const SESSION_CONTAINERS: u32 = 3;
-
-/// How long past `runtime.timeout` conmon kills a session's container by itself (`--timeout`,
-/// #92): the bound on a container, the instance's included, whose `sallyd` was killed outright.
-/// Counted from `podman init`. Longer than the supervisor's whole timeout stop, so
-/// `session.timeout` comes first (the relation test in `session/supervise.rs`): the waits before
-/// the removals, then the stops of a session's containers as if one followed the other, in whole
-/// seconds. One value for every session, whichever containers it has.
-pub(crate) const BACKSTOP_GRACE: Duration = Duration::from_secs(
-    BEFORE_REMOVALS
-        .saturating_add(LONGEST_STOP.saturating_mul(SESSION_CONTAINERS))
-        .as_secs()
-        + 1,
-);
-
-/// The `--timeout` of a session's container, in seconds: `runtime.timeout` +
-/// [`BACKSTOP_GRACE`]. The manifest's duration has whole-second resolution, so nothing is
-/// rounded and the backstop never fires before that.
-///
-/// # Errors
-/// [`ArgvError::Input`] naming `runtime.timeout` when the sum overflows.
-fn backstop_secs(timeout: ManifestDuration) -> Result<u64, ArgvError> {
-    match timeout.as_secs().checked_add(BACKSTOP_GRACE.as_secs()) {
-        Some(s) => Ok(s),
-        None => input("runtime.timeout: too long for the conmon backstop"),
-    }
-}
-
 /// A path as it may appear in a `-v`, `--security-opt` or `--runtime` argument: absolute, UTF-8,
 /// and free of `:`, `,` and control characters, which would change the meaning of the argument.
 pub(crate) fn path_arg(p: &Path, what: &str) -> Result<String, ArgvError> {
@@ -233,10 +175,19 @@ struct Argv {
 impl Argv {
     /// The `create` argv every role starts with: the checked runtime, the empty hooks
     /// directory and mounts file, the container name and label, and the role's confinement.
-    fn begin(c: &CommonArgs, name: String, role: Role) -> Result<Self, ArgvError> {
+    /// `kind` is the engine's, the processor in every other role.
+    fn begin(
+        c: &CommonArgs,
+        name: String,
+        role: Role,
+        kind: EngineKind,
+    ) -> Result<Self, ArgvError> {
         let mut a = Self {
             args: Vec::new(),
-            intent: Intent::begin(role, c.ids, c.profiles.clone()),
+            intent: Intent {
+                kind,
+                ..Intent::begin(role, c.ids, c.profiles.clone())
+            },
             name: name.clone(),
         };
         a.push([
@@ -277,7 +228,7 @@ impl Argv {
             "--read-only",
             "--read-only-tmpfs=false",
         ]);
-        let seccomp = path_arg(&c.profiles.join(role.profile()), "seccomp profile")?;
+        let seccomp = path_arg(&c.profiles.join(role.profile(kind)), "seccomp profile")?;
         a.push(["--cap-drop=ALL", "--security-opt", "no-new-privileges"]);
         a.push(["--security-opt", &format!("seccomp={seccomp}")]);
         a.push(["--security-opt", "label=disable"]);
@@ -366,6 +317,12 @@ impl Argv {
         self.push(["--env", TASK_VAR]);
     }
 
+    /// The graphics card's device, by its own path and never by a name of the driver's tools.
+    fn device(&mut self) {
+        self.intent.mounts.push(Wanted::Device);
+        self.push(["--mount", DEVICE_MOUNT]);
+    }
+
     fn bind(&mut self, host: &str, guest: &str, access: &str) {
         self.intent.mounts.push(Wanted::Bind {
             host: host.to_owned(),
@@ -395,7 +352,7 @@ impl Argv {
     }
 
     /// The checked argv, and its mount-link probe's (RT-FS-02): the same argv with no
-    /// bind or overlay, without a harness's task and with the probe's name, checked under
+    /// bind, overlay or device, without a harness's task and with the probe's name, checked under
     /// [`Allowed::probe`].
     fn finish(self, allowed: &Allowed) -> Result<Built, ArgvError> {
         check_argv(&self.args, allowed)?;
@@ -486,7 +443,8 @@ pub fn workspace_build(
         return input("the launch scan belongs to another manifest");
     }
     let scans = scans_by_mount(v, scan.git())?;
-    let mut a = Argv::begin(c, format!("sp-ws-{}", paths.id().as_str()), Role::Workspace)?;
+    let name = format!("sp-ws-{}", paths.id().as_str());
+    let mut a = Argv::begin(c, name, Role::Workspace, EngineKind::Processor)?;
     a.tmpfs(m.runtime.tmp_size.bytes(), m.runtime.tmp_exec);
     a.limits(m.runtime.pids, m.runtime.cpus, m.runtime.memory.bytes());
     a.push(["--init", "--env-host=false"]);
@@ -705,7 +663,8 @@ pub fn harness_build(
     default_image: &ImageRef,
     task: &Task,
 ) -> Result<Built, ArgvError> {
-    let mut a = Argv::begin(c, format!("sp-h-{}", paths.id().as_str()), Role::Harness)?;
+    let name = format!("sp-h-{}", paths.id().as_str());
+    let mut a = Argv::begin(c, name, Role::Harness, EngineKind::Processor)?;
     a.tmpfs(SMALL_TMP, false);
     a.limits(
         HARNESS_PIDS,
@@ -743,11 +702,12 @@ pub fn harness_build(
 
 /// The inference container (ARCHITECTURE §3.2, AMENDMENTS-01 §6.2): one read-only model file,
 /// its socket directory (a tmpfs of its own, where `llama-server` creates the socket), this
-/// launch's limits, and the engine's fixed command ([`engine_command`]).
+/// launch's limits, and the engine's fixed command ([`engine_command`]). For the graphics card the
+/// device and the driver's five files besides, each file read-only at its own path.
 ///
 /// # Errors
-/// As [`workspace_argv`]; [`ArgvError::Forbidden`] for a GPU or a layer on one, for memory
-/// above three quarters of the host's, and for an empty context.
+/// As [`workspace_argv`]; [`ArgvError::Forbidden`] for memory above three quarters of the host's,
+/// for an empty context, and for a card whose files are not the five.
 pub fn inference_argv(c: &CommonArgs, s: &InferenceSpec) -> Result<Vec<String>, ArgvError> {
     inference_build(c, s).map(|b| b.argv)
 }
@@ -757,26 +717,32 @@ pub fn inference_argv(c: &CommonArgs, s: &InferenceSpec) -> Result<Vec<String>, 
 /// # Errors
 /// As [`inference_argv`].
 pub fn inference_build(c: &CommonArgs, s: &InferenceSpec) -> Result<Built, ArgvError> {
-    if s.gpu || s.gpu_layers != 0 {
-        return Err(ArgvError::Forbidden(
-            "an inference container gets no GPU, and no model layer on one".into(),
-        ));
-    }
-    let mut a = Argv::begin(
-        c,
-        format!("sp-infer-{}", s.session.as_str()),
-        Role::Inference,
-    )?;
+    let kind = s.engine.kind();
+    let name = format!("sp-infer-{}", s.session.as_str());
+    let mut a = Argv::begin(c, name, Role::Inference, kind)?;
     a.tmpfs(SMALL_TMP, false);
     a.sockets_tmpfs();
     a.limits(INFERENCE_PIDS, s.cpus, s.memory.bytes());
     a.push(["--init", "--env-host=false"]);
     let backstop = backstop_secs(s.timeout)?;
     a.backstop(backstop);
+    let mut sources = vec![source(s.model.path(), MODEL_GUEST, Grant::Ro)];
+    match &s.engine {
+        Engine::Processor => {}
+        Engine::Card(card) => {
+            a.device();
+            for file in &card.files {
+                let path = path_arg(&file.path, "driver file")?;
+                a.bind(&path, &path, "ro");
+                sources.push(source(&file.path, &path, Grant::Ro));
+            }
+        }
+    }
     a.bind(&path_arg(s.model.path(), "model file")?, MODEL_GUEST, "ro");
-    a.run(&s.image, engine_command(s.context, s.cpus));
+    a.run(&s.image, engine_command(kind, s.context, s.cpus));
     a.finish(&Allowed {
         engine: Some(EnginePolicy {
+            kind,
             memory: s.memory.bytes(),
             host_memory: s.host_memory.bytes(),
             pids: INFERENCE_PIDS,
@@ -787,7 +753,7 @@ pub fn inference_build(c: &CommonArgs, s: &InferenceSpec) -> Result<Built, ArgvE
             c,
             Role::Inference,
             NetworkMode::None,
-            vec![source(s.model.path(), MODEL_GUEST, Grant::Ro)],
+            sources,
             None,
             backstop,
         )

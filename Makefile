@@ -55,18 +55,20 @@ TEST_RUN := bash scripts/test-run.sh
 test: test-scripts shim-check
 	$(TEST_RUN) $(CARGO) test -q --workspace
 
-# Shell-script tests (doctor's --redact filter, the commit trailer check, the check that a change
-# to an image raises its contract number or says why not, the mutation and coverage gates, the
-# mutation lists' path and reach checks, the choice of a branch's own mutants, the nightly's shard
+# Shell-script tests (doctor's --redact filter and its look for the graphics card, the commit
+# trailer check, the check that a change to an image raises its contract number or says why not, the
+# mutation and coverage gates, the mutation lists' path and reach checks, the choice of a branch's
+# own mutants, the nightly's shard
 # matrix, the test-run sweep, the CI disk check, CI's install of cargo-nextest and cargo-fuzz, the
 # red-team guard, the checks that CI's divided test runs lose no test and its divided fuzz run no
 # target, the question whether a merge's tree was tested already, the loaded repeat's verdicts, the
 # image build's Containerfile check and pins reader, its fetcher, its context checks and lock
-# install, its engine build, its checks of the
-# inference image, and the image job's rows), and the check that the red-team tests, the suite
-# document and the threat model name each other (scripts/suite_names.py, python3 >= 3.12).
+# install, its engine build, its checks of the inference image, and the image job's rows), and the
+# check that the red-team tests, the suite document and the threat model name each other
+# (scripts/suite_names.py, python3 >= 3.12).
 test-scripts:
 	bash tests/scripts/redact_test.sh
+	bash tests/scripts/card_look_test.sh
 	bash tests/scripts/check_trailers_test.sh
 	bash tests/scripts/image_contract_test.sh
 	bash tests/scripts/mutants_gate_test.sh
@@ -228,12 +230,12 @@ MUTANTS_WIDE_CORE := $(addprefix crates/sally-core/src/,manifest/image.rs manife
                      library/quarantine.rs library/import.rs library/blob.rs library/name.rs \
                      library/download.rs library/templates.rs library/sweep.rs library/handoff.rs \
                      hf/mod.rs hf/error.rs hf/names.rs hf/list.rs hf/plan.rs hf/head.rs)
-MUTANTS_WIDE_SALLYD := $(addprefix crates/sallyd/src/sandbox/,argv.rs audit_log.rs audit_place.rs check.rs types.rs profiles.rs \
+MUTANTS_WIDE_SALLYD := $(addprefix crates/sallyd/src/sandbox/,argv.rs audit_log.rs audit_place.rs backstop.rs check.rs types.rs profiles.rs \
                        overlap.rs scan.rs images.rs changes.rs cgroup.rs dirs.rs podman.rs binaries.rs \
                        disk.rs stage.rs ending.rs engine.rs mount_probe.rs entries.rs storage.rs hermetic.rs \
-                       launch/error.rs launch/parts.rs launch/unconfirmed.rs budget.rs orphans.rs unload.rs \
+                       launch/error.rs launch/parts.rs launch/recheck.rs launch/unconfirmed.rs budget.rs orphans.rs unload.rs \
                        harness_exit.rs harness_output.rs harness_report.rs task.rs threads.rs \
-                       floor.rs floor_threads.rs freezer.rs gauge.rs \
+                       floor.rs floor_threads.rs freezer.rs gauge.rs card.rs check_card.rs look.rs \
                        patience.rs unwaited.rs limit.rs connect.rs infer_socket.rs infer_thread.rs oci/mod.rs oci/config.rs oci/facts.rs \
                        oci/intent.rs oci/linux.rs oci/mounts.rs oci/process.rs oci/seccomp.rs) \
                        $(addprefix crates/sallyd/src/daemon/,mod.rs crash.rs startup.rs stale.rs install.rs bundled.rs \
@@ -385,8 +387,8 @@ images: shim
 
 # What `images` builds and the engine image for the graphics card besides (images/card.sh), with one
 # lock at the end that names all four. It downloads 1 GB more, under NVIDIA's licence, and CI does
-# not run it: whoever moves the compiler's pin or the engine's runs it. No launch uses that image,
-# and an image built here is not to be passed on.
+# not run it: whoever moves the compiler's pin or the engine's runs it. No session uses that image
+# yet, and an image built here is not to be passed on.
 images-gpu: shim
 	$(CARGO) build -q -p sallyd --example build_podman
 	bash images/build.sh gpu

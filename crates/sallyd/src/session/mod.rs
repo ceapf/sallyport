@@ -33,7 +33,7 @@ pub use registry::{
 pub(crate) use rounds::why as stop_failed_text;
 pub use run::{HarnessRun, HarnessStart, RunEnd, RunEvent};
 pub use types::StopReason;
-/// For the backstop's grace (`sandbox/argv.rs`).
+/// For the backstop's grace (`sandbox/backstop.rs`).
 pub(crate) use {
     instance::INSTANCE_WAIT,
     supervise::{STOP_ATTEMPTS, STOP_RETRY},
