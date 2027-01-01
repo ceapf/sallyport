@@ -297,7 +297,7 @@ pub struct EngineSize {
 
 impl EngineSize {
     /// This size for an engine on the graphics card, of whose memory it may need `bound` bytes
-    /// (`[gpu] memory`): a second bound on the one estimate, which is not made again.
+    /// (`[gpu] memory`): a second bound on the one estimate, which is not made again (RT-GPU-08).
     ///
     /// # Errors
     /// [`ModelUnfit::AboveCard`]: the estimate is above `bound`.

@@ -72,7 +72,7 @@ impl Place {
 /// `config.toml` lets a session have of the graphics card (`gpu`); else the reason and the detail
 /// of its refusal. It is asked for every create, whatever its `model` of the library: the launch's
 /// summary says that a number above 0 is refused, and a session without one has none to run there.
-/// Nothing asked of the card is ever run on the processor instead.
+/// Nothing asked of the card is ever run on the processor instead (RT-GPU-12).
 pub(super) fn place_of(
     layers: GpuLayers,
     model: Option<&Digest>,
