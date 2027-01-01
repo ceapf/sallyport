@@ -232,7 +232,9 @@ async fn drive_over_control(r: &Rx, id: &str) -> Value {
         // Only `sessions.drive` is called: nothing is looked up before a pull.
         puller: Arc::new(sallyd::hf::hub::SystemHub::system()),
         engine: None,
+        card_engine: None,
         harness: None,
+        gpu: sally_core::config::GpuConfig::default(),
     }));
     let (client, server) = tokio::io::duplex(1 << 20);
     let peer = sallyd::rpc::listen::Peer { uid: 1000, pid: 7 };

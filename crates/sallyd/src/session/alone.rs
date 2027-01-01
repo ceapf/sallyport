@@ -3,15 +3,22 @@
 //! before anything of it exists until it is listed no more. What a failed start may have left
 //! behind counts too, for as long as the launcher has not seen its containers go.
 //!
-//! One thing is not held: a closing that a disk hangs up keeps the key past its session's end.
+//! Two things are not held. A closing that a disk hangs up keeps the key past its session's end.
+//! And when a fault in `sallyd` ends the task that supervises a session, a stop takes the session
+//! off the list though its containers may still be there. `sallyd` ends itself after such a fault;
+//! until it refuses every start, one that is not to be recorded can come beside them.
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// Why a session may not start beside those that live.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum NotAlone {
-    /// It is to be recorded, and there is another one.
-    #[error("a recorded session runs alone, and another session is there: stop it first")]
+    /// It is to be recorded, and there is another one. One whose engine hangs on the graphics card
+    /// stays listed, so it is among these and not in `Leftover`.
+    #[error(
+        "a recorded session runs alone, and another session is there: stop it first; if it stays \
+         and used the graphics card, restart WSL"
+    )]
     Others,
     /// It is to be recorded, and containers of these sessions may still be there.
     #[error(
@@ -19,8 +26,11 @@ pub enum NotAlone {
          ({0}): try again in some minutes, and if this stays, restart sallyd"
     )]
     Leftover(String),
-    /// The one that lives is recorded.
-    #[error("a recorded session is there, which runs alone: stop it first")]
+    /// The one that lives is recorded, also while its engine hangs.
+    #[error(
+        "a recorded session is there, which runs alone: stop it first; if it stays and used the \
+         graphics card, restart WSL"
+    )]
     Recorded,
 }
 
@@ -144,6 +154,21 @@ mod tests {
         claims.look(true).unwrap();
         let _recorded = claims.take(true).unwrap();
         assert_eq!(claims.look(false), Err(NotAlone::Recorded));
+    }
+
+    /// A session whose engine hangs on the graphics card is listed until its container is gone, so
+    /// the refusals beside a listed one name what helps then, and the one beside a failed start's
+    /// containers does not.
+    #[test]
+    fn the_refusals_beside_a_listed_session_name_the_restart_of_wsl() {
+        for refused in [NotAlone::Others, NotAlone::Recorded] {
+            let said = refused.to_string();
+            assert!(said.contains("stop it first"), "{said}");
+            assert!(said.contains("restart WSL"), "{said}");
+        }
+        let said = NotAlone::Leftover("s-1".to_owned()).to_string();
+        assert!(said.contains("restart sallyd"), "{said}");
+        assert!(!said.contains("WSL"), "{said}");
     }
 
     /// Only a recorded one waits for what a failed start left behind, and is told whose it is.

@@ -1,6 +1,6 @@
 # images/card.sh: what the engine image for the graphics card adds to the image build (sourced by
 # images/build.sh, not run). It is built by `make images-gpu` alone, from pins of its own
-# (images/pins-gpu), and no session uses it yet.
+# (images/pins-gpu).
 #
 # The processor's images do not depend on any of it: images/pins is part of every image's key, so
 # the card's inputs stand in a file of their own.

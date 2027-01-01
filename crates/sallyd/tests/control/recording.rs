@@ -15,6 +15,7 @@ use sally_core::model::fit::EngineSize;
 use sally_core::recording::{End, Kind, open};
 use sallyd::llm::engine::Limits;
 use sallyd::recording::{RecordingStart, SessionKey};
+use sallyd::sandbox::EngineKind;
 use sallyd::session::{ModelStart, NotAlone, SessionInfo, StartError};
 
 use super::library_model::{engines, stored};
@@ -77,6 +78,14 @@ fn key_for(owner: &str) -> Value {
 /// A manifest that asks for a recording, with `more` behind it.
 fn asking(more: &str) -> String {
     format!("{HEADER}audit:\n  record: conversation\n{more}")
+}
+
+/// `manifest` with its model on the graphics card, which the `sallyd` of these tests has no setting
+/// for.
+fn on_card(manifest: &str) -> String {
+    let whole = manifest.replacen("  ref: any\n", "  ref: any\n  gpu_layers: all\n", 1);
+    assert_ne!(whole, manifest);
+    whole
 }
 
 /// The params of a recorded create with `model`, for `owner`.
@@ -178,6 +187,7 @@ async fn started(c: &Cx) -> Result<SessionInfo, StartError> {
     let start = ModelStart {
         model: c.x.model(),
         image: as_engine(engine_image("valid")),
+        kind: EngineKind::Processor,
         size: EngineSize {
             context: CONTEXT,
             memory: 1 << 30,
@@ -243,6 +253,10 @@ fn rt_aud_08_a_recording_that_cannot_be_is_refused_before_anything_starts() {
         refused(&c, &mut w, plain, "recording-not-asked").await;
         // No `config.toml`, one that is none, one without a key, and one with another key.
         refused(&c, &mut w, right.clone(), "recording-not-configured").await;
+        // What is asked of the graphics card is refused before that.
+        let mut both = right.clone();
+        both["manifest"] = json!(on_card(&asking("")));
+        refused(&c, &mut w, both, "gpu-unsupported").await;
         configure(&c, "[recording\n");
         refused(&c, &mut w, right.clone(), "recording-config").await;
         configure(&c, "");
@@ -366,6 +380,12 @@ fn rt_aud_08_a_recorded_session_lives_alone() {
         let id = created(&mut w, p.clone()).await;
         refused(&c, &mut w, plain.clone(), "recorded-session-live").await;
         refused(&c, &mut w, p, "recorded-session-live").await;
+        // Before a look for its model, which no library here has.
+        let absent = json!({"manifest": HEADER, "model": none});
+        refused(&c, &mut w, absent, "recorded-session-live").await;
+        // But one that asks for the graphics card in vain is told that first.
+        let vain = json!({"manifest": on_card(HEADER)});
+        refused(&c, &mut w, vain, "gpu-unsupported").await;
 
         // A stop that cannot remove its containers leaves it listed, and alone.
         std::fs::write(dir.join("stuck"), b"").unwrap();
@@ -374,13 +394,22 @@ fn rt_aud_08_a_recorded_session_lives_alone() {
         assert_eq!(why, "stop-failed", "control: {r}");
         assert_eq!(c.reg.list().len(), 1, "control: it is listed");
         // Not `refused`: the removal's tries may write entries of their own meanwhile.
-        let before = folders(&c);
-        let r = w.call("sessions.create", plain.clone()).await;
-        let why = &r["error"]["data"]["reason"];
-        assert_eq!(why, "recorded-session-live", "{r}");
-        let told = all(&c, "session.refuse").pop().unwrap();
-        assert_eq!(told["reason"], "recorded-session-live", "{told}");
-        assert_eq!(folders(&c), before);
+        // One without a model waits too, and the refusal names what helps when an engine hangs.
+        let with_model = json!({"manifest": HEADER, "model": model});
+        for params in [plain.clone(), with_model] {
+            let before = (all(&c, "session.refuse").len(), folders(&c));
+            let r = w.call("sessions.create", params).await;
+            let why = &r["error"]["data"]["reason"];
+            assert_eq!(why, "recorded-session-live", "{r}");
+            let told = all(&c, "session.refuse").split_off(before.0);
+            let [told] = &told[..] else {
+                panic!("{told:#?}")
+            };
+            assert_eq!(told["reason"], "recorded-session-live", "{told}");
+            let detail = told["detail"].as_str().unwrap();
+            assert!(detail.contains("restart WSL"), "{told}");
+            assert_eq!(folders(&c), before.1);
+        }
         std::fs::remove_file(dir.join("stuck")).unwrap();
         let gone = || c.reg.list().is_empty();
         until_done(&c.x, "the recorded session's end", gone).await;

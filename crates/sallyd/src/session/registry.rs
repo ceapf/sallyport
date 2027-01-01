@@ -69,8 +69,8 @@ use crate::rpc::record::Recorder;
 use crate::sandbox::budget::HostMemory;
 use crate::sandbox::threads::StuckThreads;
 use crate::sandbox::{
-    ArgvError, AuditSink, InstanceSocket, LaunchError, Launcher, ModelRefusal, Podman, Role,
-    Running, SessionPaths, Stand, UserIds, WorkspaceRequest,
+    ArgvError, AuditSink, EngineKind, InstanceSocket, LaunchError, Launcher, ModelRefusal, Podman,
+    Role, Running, SessionPaths, Stand, UserIds, WorkspaceRequest,
 };
 use crate::tools::exec::PodmanExec;
 use crate::tools::ops::Ops;
@@ -213,10 +213,12 @@ pub enum StartError {
     },
     /// The engine of the session's model never got ready; the session ended `start-failed`, and
     /// its `infer.unload` says why.
-    #[error("the model's engine did not get ready: {loss}")]
+    #[error("the model's engine did not get ready: {loss}{}", kind.possible_cause())]
     Engine {
         /// The session the start minted; the refusal names it.
         id: String,
+        /// What it was to compute on.
+        kind: EngineKind,
         /// Why.
         #[source]
         loss: Loss,
@@ -320,7 +322,7 @@ pub(super) struct Live {
     chat: Option<Arc<HostChat<Engine<InstanceSocket>>>>,
     requests: mpsc::Sender<Message>,
     /// Its place among the sessions, given back once it is not listed any more: nothing of it is
-    /// left then.
+    /// left then, but for a session whose supervisor died (`alone.rs`).
     _claimed: Claimed,
 }
 

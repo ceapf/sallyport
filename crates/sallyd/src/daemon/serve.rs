@@ -115,11 +115,13 @@ pub enum DaemonError {
     #[error(transparent)]
     Podman(#[from] PodmanError),
     /// Containers a previous `sallyd` left could not be removed. The text says how to list them
-    /// by this installation's label, never by name.
+    /// by this installation's label, never by name, and the way out for an engine that hangs on the
+    /// graphics card.
     #[error(
         "removing orphaned containers: {0} (list them with `podman ps --all --filter \
          label=sallyport.installation=<id>`; the id is the `installation` file in sallyd's \
-         state directory)"
+         state directory; if one that used the graphics card stays after another start, \
+         restart WSL, which ends everything that runs in it)"
     )]
     Orphans(#[source] LaunchError),
     /// A stop of the `sallyd` before went on without its entries, and the note of it could not
@@ -552,7 +554,8 @@ async fn serve(
     let library = Arc::new(std::sync::Mutex::new(library));
     // The one approver: every session's desk tells it, control watchers hear it.
     let hub = Arc::new(Hub::default());
-    let (engine, harness) = (bundled.engine(), bundled.harness.clone());
+    let (engine, card_engine) = (bundled.engine(), bundled.card_engine());
+    let harness = bundled.harness.clone();
     let registry = Registry::new(RegistryParts {
         launcher: Arc::clone(&launcher),
         audit: Arc::clone(&audit),
@@ -583,7 +586,9 @@ async fn serve(
         library,
         puller: Arc::new(crate::hf::hub::SystemHub::system()),
         engine,
+        card_engine,
         harness,
+        gpu: config.gpu.clone(),
     }))
     .listen(bind_control(lock)?, ids.uid, crash.clone());
     log.info(LOG, "serving", &[("socket", CONTROL_SOCK)]);

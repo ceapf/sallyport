@@ -45,9 +45,11 @@ eight harmless acts in a session of its own, and the report says what stopped ea
 how fast where the audit log shows it. The images are built and installed on your
 machine: `make images`, then, once `sallyd` has been started for the first time,
 `make images-install`, and `sallyd` started again. There is no installer and no UI.
-`make images-gpu` builds those images and an engine image for the graphics card, which no session
-uses yet: it downloads 1 GB more from NVIDIA, under NVIDIA's licence, and the finished image is for
-your machine and not to be passed on.
+`make images-gpu` builds those images and an engine image for the graphics card: it downloads 1 GB
+more from NVIDIA, under NVIDIA's licence, and the finished image is for your machine and not to be
+passed on. No session uses the card unless you allow a model to in `config.toml` and its manifest
+asks for it ([`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) §3.1 and §3.3); that is an experiment, and
+no CI run has a card.
 [`docs/dev/TRY_IT.md`](docs/dev/TRY_IT.md) goes through it by hand, step by step.
 
 The first real model ran this way on 28 December 2026, by hand, on commit `98ed30b1`: the harness
@@ -77,12 +79,12 @@ suite's work.
 
 ## What comes next
 
-What the first run did without, and is not built yet:
+The first run was on the processor, as every session is that does not ask for the graphics card. What
+it did without, and is not built yet:
 
 - review of staged changes and a command that applies them: today what an agent writes in a `staged`
   folder stays staged, and that folder is not changed. In a folder that the manifest mounts `rw` or
   `brokered` its writes do change your files;
-- a GPU for the inference container, which runs on the processor today;
 - browsing the models of a Hugging Face repository: today one file of it is pulled by its name;
 - published images, an installer and the desktop UI.
 

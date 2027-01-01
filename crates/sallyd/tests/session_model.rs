@@ -18,7 +18,8 @@ use std::time::{Duration, Instant};
 use sally_core::manifest::Cpus;
 use sally_core::model::fit::EngineSize;
 use sallyd::llm::engine::Limits;
-use sallyd::sandbox::{ImageRef, UNLOAD_EVENT};
+use sallyd::sandbox::card::CardError;
+use sallyd::sandbox::{EngineKind, ImageRef, LaunchError, UNLOAD_EVENT};
 use sallyd::session::{
     ChatSource, ClientLeft, HarnessStart, ModelStart, Registry, SessionInfo, StartError,
     StopOutcome, StopReason,
@@ -45,6 +46,7 @@ fn model(x: &Lx, mode: &str) -> ModelStart {
     ModelStart {
         model: x.model(),
         image: as_engine(engine_image(mode)),
+        kind: EngineKind::Processor,
         size: EngineSize {
             context: CONTEXT,
             memory: ROOMY,
@@ -601,6 +603,49 @@ fn a_start_that_fails_at_each_step_has_one_sequence_of_entries() {
             }
             x.assert_no_crash();
         }
+    });
+}
+
+/// A start for the graphics card has its engine launched there and nowhere else: the launcher is
+/// told that this host has none, so it refuses the launch, no model is loaded, and the session
+/// ends. Control: the same model and image for the processor are served by the next session.
+#[test]
+fn a_start_for_the_card_is_launched_there_or_not_at_all() {
+    rt().block_on(async {
+        let x = Lx::new();
+        let reg = registry(&x);
+        let mut m = model(&x, "valid");
+        m.kind = EngineKind::Card;
+        let e = start(&x, &reg, m).await.unwrap_err();
+        assert!(
+            matches!(
+                &e,
+                StartError::Launch(LaunchError::Card(CardError::Unsupported(_)))
+            ),
+            "{e:?}"
+        );
+        assert!(reg.list().is_empty() && !x.listed());
+        assert_eq!(
+            x.events.list(),
+            [
+                "sandbox.launch",
+                "session.start",
+                "sandbox.refuse",
+                "session.stop",
+                "sandbox.stop",
+                "session.closed",
+            ]
+        );
+        let refused = x.events.args("sandbox.refuse").unwrap();
+        assert_eq!(refused["reason"], "gpu-unsupported", "{refused}");
+        assert_eq!(
+            x.events.args("session.stop").unwrap()["reason"],
+            "start-failed"
+        );
+        let next = start(&x, &reg, model(&x, "valid")).await.unwrap();
+        assert_answers(&x, &next).await;
+        stop(&reg, &next).await;
+        x.assert_no_crash();
     });
 }
 

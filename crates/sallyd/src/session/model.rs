@@ -72,6 +72,8 @@ pub struct ModelStart {
     pub model: VerifiedModel,
     /// The inference image, with the engine commit its lock names.
     pub image: EngineImage,
+    /// What the engine computes on; the image must be that kind's.
+    pub kind: EngineKind,
     /// The engine's context, which also bounds a chat's token limit, and the instance's
     /// `--memory`, for that context.
     pub size: EngineSize,
@@ -312,14 +314,18 @@ impl Registry {
         m: ModelStart,
         left: &ClientLeft,
     ) -> Result<(), StartError> {
-        let sid = s.sid.clone();
+        let (sid, kind) = (s.sid.clone(), m.kind);
         let Err(failed) = self.bring_up(s, m, left).await else {
             return Ok(());
         };
         let (reason, error) = match failed {
             Failed::Unready(loss) => {
                 self.end_unready(&sid, loss).await;
-                return Err(StartError::Engine { id: sid, loss });
+                return Err(StartError::Engine {
+                    id: sid,
+                    kind,
+                    loss,
+                });
             }
             Failed::Ends(reason) => (reason, None),
             Failed::Step(error) => (StopReason::StartFailed, Some(error)),
@@ -421,7 +427,7 @@ impl Registry {
                 paths: s.paths.clone(),
                 model: m.model,
                 image: m.image,
-                kind: EngineKind::Processor,
+                kind: m.kind,
                 context: m.size.context,
                 cpus: m.cpus,
                 memory: ByteSize::from_bytes(m.size.memory),

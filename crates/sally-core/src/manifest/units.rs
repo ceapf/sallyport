@@ -1,5 +1,5 @@
 //! Human-readable unit types used in manifests: byte sizes (`8GiB`), durations (`2h`), and
-//! GPU layer counts (`auto` or an integer).
+//! where a model's layers run (`auto`, `all` or an integer).
 //!
 //! Each type has exactly one canonical text form, so a parsed manifest serializes back to text
 //! that parses to an identical value (RT-MAN-01 round-trip).
@@ -168,13 +168,16 @@ impl fmt::Display for Cpus {
     }
 }
 
-/// How many model layers to offload to the GPU.
+/// Where the model's layers run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum GpuLayers {
-    /// Let the fit estimator decide.
+    /// On the processor. No update turns this into the graphics card.
     #[default]
     Auto,
-    /// Offload exactly this many layers (clamped by the fit estimator).
+    /// All of them on the graphics card: the only value that asks for it.
+    All,
+    /// A number of layers. 0 is the processor; a number above 0 is valid here and refused when a
+    /// session is started.
     Layers(u32),
 }
 
@@ -284,14 +287,14 @@ impl Visitor<'_> for GpuLayersVisitor {
     type Value = GpuLayers;
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("\"auto\" or a non-negative integer")
+        f.write_str("\"auto\", \"all\" or a non-negative integer")
     }
 
     fn visit_str<E: de::Error>(self, v: &str) -> Result<GpuLayers, E> {
-        if v == "auto" {
-            Ok(GpuLayers::Auto)
-        } else {
-            Err(E::invalid_value(de::Unexpected::Str(v), &self))
+        match v {
+            "auto" => Ok(GpuLayers::Auto),
+            "all" => Ok(GpuLayers::All),
+            _ => Err(E::invalid_value(de::Unexpected::Str(v), &self)),
         }
     }
 
@@ -318,6 +321,7 @@ impl Serialize for GpuLayers {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         match self {
             Self::Auto => s.serialize_str("auto"),
+            Self::All => s.serialize_str("all"),
             Self::Layers(n) => s.serialize_u32(*n),
         }
     }
@@ -371,7 +375,7 @@ impl JsonSchema for GpuLayers {
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         json_schema!({
             "oneOf": [
-                { "const": "auto" },
+                { "enum": ["auto", "all"] },
                 { "type": "integer", "minimum": 0, "maximum": u32::MAX },
             ]
         })
@@ -510,7 +514,10 @@ mod tests {
                 "runtime:\n  cpus: 0.0001\n",
                 "a finite non-negative number with at most 3 decimals",
             ),
-            ("  gpu_layers: lots\n", "\"auto\" or a non-negative integer"),
+            (
+                "  gpu_layers: lots\n",
+                "\"auto\", \"all\" or a non-negative integer",
+            ),
         ] {
             // The gpu_layers line continues the header's `model:` block.
             let e = crate::manifest::parse(&format!("{header}{body}")).unwrap_err();
@@ -524,7 +531,7 @@ mod tests {
     }
 
     #[test]
-    fn gpu_layers_accept_auto_and_u32_and_refuse_negatives() {
+    fn gpu_layers_are_auto_all_or_a_u32_and_survive_the_round_trip() {
         let doc = |v: &str| {
             format!(
                 "apiVersion: sallyport/v1\nkind: Manifest\nname: t\nmodel:\n  ref: any\n  gpu_layers: {v}\n"
@@ -532,9 +539,19 @@ mod tests {
         };
         let layers = |v: &str| crate::manifest::parse(&doc(v)).map(|m| m.model.gpu_layers);
         assert_eq!(layers("auto").ok(), Some(GpuLayers::Auto));
+        assert_eq!(layers("all").ok(), Some(GpuLayers::All));
         assert_eq!(layers("33").ok(), Some(GpuLayers::Layers(33)));
-        for bad in ["-1", "4294967296"] {
+        // Quoted, a word is the same word, and a number is no number.
+        assert_eq!(layers("\"all\"").ok(), Some(GpuLayers::All));
+        for bad in ["-1", "4294967296", "All", "all layers", "true", "\"33\""] {
             assert!(layers(bad).is_err(), "{bad}");
+        }
+        for v in ["auto", "all", "0", "33"] {
+            let m = crate::manifest::parse(&doc(v)).unwrap_or_else(|e| panic!("{e:?}"));
+            let text = crate::manifest::to_yaml(&m).unwrap_or_else(|e| panic!("{e:?}"));
+            assert!(text.contains(&format!("gpu_layers: {v}\n")), "{text}");
+            let again = crate::manifest::parse(&text).unwrap_or_else(|e| panic!("{e:?}"));
+            assert_eq!(again, m, "{v}");
         }
     }
 
@@ -557,7 +574,7 @@ mod tests {
             "Cpus": { "type": "number", "minimum": 0, "multipleOf": 0.001 },
             "GpuLayers": {
                 "oneOf": [
-                    { "const": "auto" },
+                    { "enum": ["auto", "all"] },
                     { "type": "integer", "minimum": 0, "maximum": u32::MAX },
                 ]
             },

@@ -3,6 +3,7 @@
 
 use std::os::unix::fs::PermissionsExt as _;
 
+use sally_core::config::GpuConfig;
 use sally_core::library::{Entry, LibraryError};
 use sally_core::model::hash::Digest;
 
@@ -10,6 +11,8 @@ use sally_proto::MAX_TASK_BYTES;
 
 use super::*;
 use crate::hf::testkit::{gguf, gguf_of, gguf_sized, sha};
+use crate::rpc::testkit::gpu;
+use crate::sandbox::EngineKind;
 
 /// Bytes of a model whose hash takes long enough for a client to leave during it. Twice as many
 /// bring the tests that store one near the mutation runs' slow limit on a busy machine.
@@ -45,14 +48,47 @@ pub(super) fn create(m: &(Digest, Digest), reference: &str, more: &str) -> Value
     }})
 }
 
+/// [`fx`] of a user whose `config.toml` holds `gpu`.
+fn fx_card(tag: &str, gpu: GpuConfig) -> Fx {
+    let mut f = fx(tag);
+    Arc::get_mut(&mut f.control).unwrap().p.gpu = gpu;
+    f
+}
+
+/// The detail of a refusal.
+fn detail_of(reply: &Value) -> &str {
+    reply["error"]["data"]["detail"].as_str().unwrap()
+}
+
 /// Whether model `d` can be removed: no hand-off of it is left. Its gate refuses, so it stays.
 fn is_free(f: &Fx, d: &Digest) -> bool {
-    let lib = &mut *f.control.p.library.lock().unwrap();
+    free_in(&f.control.p.library, d)
+}
+
+/// [`is_free`], of the library itself.
+fn free_in(library: &SharedLibrary, d: &Digest) -> bool {
+    let lib = &mut *library.lock().unwrap();
     match lib.remove(d, |_: &Entry| false) {
         Err(LibraryError::InUse(_)) => false,
         Err(LibraryError::NotRecorded(_)) => true,
         r => panic!("{r:?}"),
     }
+}
+
+/// Whether model `d` could be removed as each refusal's entry began to be written, in order.
+fn free_at_refusals(f: &Fx, d: &Digest) -> Arc<StdMutex<Vec<bool>>> {
+    let seen = Arc::<StdMutex<Vec<bool>>>::default();
+    let (told, library, d) = (
+        Arc::clone(&seen),
+        Arc::clone(&f.control.p.library),
+        d.clone(),
+    );
+    *f.sink.on_append.lock().unwrap() = Some(Box::new(move |event| {
+        if ["model.refuse", "session.refuse"].contains(&event) {
+            told.lock().unwrap().push(free_in(&library, &d));
+        }
+    }));
+    seen
 }
 
 /// Waits until a hand-off of model `d` holds its loan: its hash runs.
@@ -154,26 +190,242 @@ async fn a_manifest_no_engine_can_serve_is_refused_before_the_hash() {
     let m = (sha(b"absent"), sha(b"templates"));
     let own = format!("library://{}", m.0.as_hex());
     let mut w = f.connect();
-    for (reference, more, why) in [
-        ("any", "  gpu_layers: 5\n", "gpu-unsupported"),
-        ("library://granite", "", "model-ref"),
+    for (reference, more, why, detail) in [
+        (
+            "any",
+            "  gpu_layers: 5\n",
+            "gpu-unsupported",
+            "a number above 0",
+        ),
+        (
+            "any",
+            "  gpu_layers: all\n",
+            "gpu-unsupported",
+            "[gpu] memory",
+        ),
+        ("library://granite", "", "model-ref", "neither any nor"),
     ] {
         let r = w.call("sessions.create", create(&m, reference, more)).await;
         assert_eq!(reason(&r), why, "{r}");
+        assert!(detail_of(&r).contains(detail), "{r}");
         let refused = f.sink.last("session.refuse");
         assert_eq!(refused["method"], json!("sessions.create"));
         assert_eq!(refused["reason"], json!(why));
+        assert_eq!(refused["detail"], json!(detail_of(&r)));
         assert_eq!(refused["client"], client());
     }
     assert_eq!(
         f.events()[1..],
-        ["session.refuse", "rpc.request", "session.refuse"]
+        [
+            "session.refuse",
+            "rpc.request",
+            "session.refuse",
+            "rpc.request",
+            "session.refuse"
+        ]
     );
     for (reference, more) in [("any", "  gpu_layers: 0\n"), (own.as_str(), "")] {
         let r = w.call("sessions.create", create(&m, reference, more)).await;
         assert_eq!(reason(&r), "not_found", "control: {r}");
     }
     assert!(f.fake.started.lock().unwrap().is_empty());
+}
+
+/// What a manifest asks of the graphics card is refused for every create, whatever its model: the
+/// launch's summary says that a number is, and a session without a model of the library has none to
+/// run there, though the user's settings give the card to one. Each is one entry with its own
+/// detail, and nothing starts. Control: `auto` and 0 start the same creates.
+#[tokio::test]
+async fn a_create_without_a_library_model_is_refused_the_card_too() {
+    const NUMBER: &str = "model.gpu_layers: a number above 0 is not supported: auto and 0 are the \
+                          processor, all is the graphics card";
+    const NO_MODEL: &str = "model.gpu_layers: this session has no model of the library to run on \
+                            the graphics card";
+    let script = json!({"kind": "scripted", "script": "{\"content\": \"hi\"}\n", "driven": true});
+    let ask = |layers: &str, model: &Value| {
+        let manifest = format!("{MANIFEST}  gpu_layers: {layers}\n");
+        json!({"manifest": manifest, "model": model})
+    };
+    for (n, set) in [
+        GpuConfig::default(),
+        gpu(Some(8 << 30), &[&sha(b"a model")]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let f = fx_card(&format!("engine-card-alone-{n}"), set);
+        let mut w = f.connect();
+        for model in [json!(null), script.clone()] {
+            for (layers, detail) in [("5", NUMBER), ("1", NUMBER), ("all", NO_MODEL)] {
+                let r = w.call("sessions.create", ask(layers, &model)).await;
+                assert_eq!(reason(&r), "gpu-unsupported", "{n}, {layers}, {model}: {r}");
+                assert_eq!(detail_of(&r), detail, "{n}, {layers}, {model}");
+                let refused = f.sink.last("session.refuse");
+                assert_eq!(refused["detail"], json!(detail), "{n}, {layers}, {model}");
+                assert_eq!(refused["client"], client());
+            }
+            assert!(f.fake.started.lock().unwrap().is_empty(), "{n}, {model}");
+            for layers in ["0", "auto"] {
+                let r = w.call("sessions.create", ask(layers, &model)).await;
+                assert_eq!(r["result"]["id"], json!("s-new"), "control: {layers}: {r}");
+            }
+            f.fake.started.lock().unwrap().clear();
+        }
+        let refusals = f.events().iter().filter(|e| *e == "session.refuse").count();
+        assert_eq!(refusals, 6, "{n}");
+    }
+}
+
+/// `all` for a model of the library is refused by the user's settings before the model is looked
+/// at, which the library does not even have here, and before the engine's image, which is not there
+/// either: without a memory, whatever the list, and then for a model that is not on the list, also
+/// when its `model.ref` is wrong too. Control: with a memory and the model on the list the image is
+/// asked for, and with one the library.
+#[tokio::test]
+async fn the_card_is_refused_by_the_settings_before_the_hash() {
+    let m = (sha(b"absent"), sha(b"templates"));
+    let other = sha(b"another model");
+    let all = "  gpu_layers: all\n";
+    for (n, (set, reference, why, detail)) in [
+        (gpu(None, &[]), "any", "gpu-unsupported", "[gpu] memory"),
+        (gpu(None, &[&m.0]), "any", "gpu-unsupported", "[gpu] memory"),
+        (gpu(Some(1), &[]), "any", "gpu-model", "[gpu] models"),
+        (gpu(Some(1), &[&other]), "any", "gpu-model", "[gpu] models"),
+        (
+            gpu(Some(1), &[&other]),
+            "library://granite",
+            "gpu-model",
+            "[gpu] models",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut f = fx_card(&format!("engine-card-set-{n}"), set);
+        Arc::get_mut(&mut f.control).unwrap().p.card_engine = None;
+        let p = create(&m, reference, all);
+        let r = f.connect().call("sessions.create", p).await;
+        assert_eq!(reason(&r), why, "{n}: {r}");
+        assert!(detail_of(&r).contains(detail), "{n}: {r}");
+        assert_eq!(f.events(), ["rpc.request", "session.refuse"], "{n}");
+        assert_eq!(
+            f.sink.last("session.refuse"),
+            json!({"method": "sessions.create", "reason": why, "detail": detail_of(&r),
+                   "client": client()})
+        );
+        assert!(f.fake.started.lock().unwrap().is_empty(), "{n}");
+    }
+    for (image, why) in [(None, "no-default-image"), (card_engine(), "not_found")] {
+        let mut f = fx_card("engine-card-set", gpu(Some(1), &[&other, &m.0]));
+        Arc::get_mut(&mut f.control).unwrap().p.card_engine = image;
+        let p = create(&m, "any", all);
+        let r = f.connect().call("sessions.create", p).await;
+        assert_eq!(reason(&r), why, "control: {r}");
+    }
+}
+
+/// Each kind of engine has an image of its own, and neither stands in for the other: without its
+/// own a create is refused before the model is looked at, and the text says what to run. Control:
+/// with its own alone, the library is asked.
+#[tokio::test]
+async fn an_engine_never_gets_the_other_kinds_image() {
+    let m = (sha(b"absent"), sha(b"templates"));
+    for (layers, card, detail) in [
+        ("auto", false, "no inference image: build and install"),
+        ("all", true, "no inference-gpu image: run `make images-gpu`"),
+    ] {
+        for (own, why) in [(false, "no-default-image"), (true, "not_found")] {
+            let mut f = fx_card("engine-kinds", gpu(Some(1), &[&m.0]));
+            let p = &mut Arc::get_mut(&mut f.control).unwrap().p;
+            if card == own {
+                p.engine = None;
+            } else {
+                p.card_engine = None;
+            }
+            let more = format!("  gpu_layers: {layers}\n");
+            let asked = create(&m, "any", &more);
+            let r = f.connect().call("sessions.create", asked).await;
+            assert_eq!(reason(&r), why, "{layers}: {r}");
+            assert!(own || detail_of(&r).contains(detail), "{layers}: {r}");
+        }
+    }
+}
+
+/// A listed model that needs exactly `[gpu] memory` is started on the card, in the card's image,
+/// with what its engine on the processor would get. One that needs a byte more is refused as unfit,
+/// naming that setting: it is not started on the processor instead. Above the host's share too, the
+/// text names no setting. Each refusal is one entry, nothing starts, and the model is free again
+/// before the entry is written. Control: `auto` starts the same model on the processor, whatever
+/// the settings.
+#[tokio::test]
+async fn a_listed_model_is_started_on_the_card_within_its_memory() {
+    let bytes = gguf("card");
+    // A host's share is 12 GiB here, and this one needs 13.
+    let large = gguf_sized(
+        "card-large",
+        &[
+            ("llama.block_count", 3 << 15),
+            ("llama.embedding_length", 8),
+            ("llama.attention.head_count", 2),
+            ("llama.context_length", 4096),
+        ],
+    );
+    let f = fx_card("engine-card-auto", gpu(Some(1), &[]));
+    let m = stored(&f, &bytes);
+    let p = create(&m, "any", "  gpu_layers: auto\n");
+    let r = f.connect_storing().call("sessions.create", p).await;
+    assert_eq!(r["result"]["id"], json!("s-new"), "control: {r}");
+    let plain = f.fake.models.lock().unwrap().pop().unwrap();
+    assert_eq!(plain.kind, EngineKind::Processor);
+    assert_eq!(plain.image.image().as_str(), ENGINE);
+    let estimate = plain.size.memory;
+
+    let f = fx_card("engine-card-start", gpu(Some(estimate), &[&m.0]));
+    let m = stored(&f, &bytes);
+    let p = create(&m, "any", "  gpu_layers: all\n");
+    let r = f.connect_storing().call("sessions.create", p).await;
+    assert_eq!(r["result"]["id"], json!("s-new"), "{r}");
+    assert_eq!(f.events(), ["rpc.request"]);
+    let start = f.fake.models.lock().unwrap().pop().unwrap();
+    assert_eq!(start.kind, EngineKind::Card);
+    assert_eq!(start.image.image().as_str(), CARD_ENGINE);
+    assert_eq!(start.model.entry().digest(), &m.0);
+    assert_eq!((start.size, start.cpus), (plain.size, plain.cpus));
+
+    let above = format!(
+        "model-unfit: the engine needs {estimate} bytes, above the {} of [gpu] memory in \
+         config.toml",
+        estimate - 1
+    );
+    for (n, (bytes, memory, detail)) in [
+        (&bytes, estimate - 1, above.as_str()),
+        (&large, 1, "above the bound of 12884901888"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let digest = sha(bytes);
+        let f = fx_card(
+            &format!("engine-card-fit-{n}"),
+            gpu(Some(memory), &[&digest]),
+        );
+        let m = stored(&f, bytes);
+        let free = free_at_refusals(&f, &m.0);
+        let p = create(&m, "any", "  gpu_layers: all\n");
+        let r = f.connect_storing().call("sessions.create", p).await;
+        assert_eq!(reason(&r), "model-unfit", "{n}: {r}");
+        assert!(detail_of(&r).ends_with(detail), "{n}: {r}");
+        assert_eq!(f.events(), ["rpc.request", "model.refuse"], "{n}");
+        assert_eq!(
+            f.sink.last("model.refuse"),
+            json!({"method": "sessions.create", "reason": "model-unfit",
+                   "digest": m.0.as_hex(), "client": client()}),
+            "{n}"
+        );
+        assert!(f.fake.started.lock().unwrap().is_empty(), "{n}");
+        assert!(f.fake.models.lock().unwrap().is_empty(), "{n}");
+        assert_eq!(*free.lock().unwrap(), [true], "{n}: in use at the entry");
+    }
 }
 
 /// Without an inference image nothing can run the model, so it is not hashed.
@@ -424,6 +676,7 @@ async fn a_refused_hand_off_is_one_entry_naming_its_check() {
         let imported = stored(&f, &gguf_sized("refused", &sized));
         let mut m = imported.clone();
         spoil(&f, &mut m);
+        let free = free_at_refusals(&f, &imported.0);
         let r = f
             .connect()
             .call("sessions.create", create(&m, "any", ""))
@@ -436,7 +689,7 @@ async fn a_refused_hand_off_is_one_entry_naming_its_check() {
                    "client": client()})
         );
         assert!(f.fake.started.lock().unwrap().is_empty());
-        assert!(is_free(&f, &imported.0), "{n}: still in use");
+        assert_eq!(*free.lock().unwrap(), [true], "{n}: in use at the entry");
     }
 }
 

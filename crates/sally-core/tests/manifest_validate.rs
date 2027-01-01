@@ -1136,6 +1136,43 @@ fn summary_of_chat_only() {
     );
 }
 
+/// The graphics card is asked for by `all` alone, and a number above 0 is refused at the start:
+/// each has one line, right after the model's. `auto` and 0 are the processor and say nothing.
+#[test]
+fn summary_names_the_graphics_card_only_when_it_is_asked_for() {
+    let f = Fixture::new();
+    let said = |more: &str| summary(&f.load(more).unwrap().manifest);
+    let plain = said("");
+    let with = |line: &str| {
+        let model = "- uses a model you pick at launch.\n";
+        assert_eq!(plain.matches(model).count(), 1, "{plain}");
+        plain.replacen(model, &format!("{model}- {line}\n"), 1)
+    };
+    for layers in ["auto", "0"] {
+        assert_eq!(
+            said(&format!("  gpu_layers: {layers}\n")),
+            plain,
+            "{layers}"
+        );
+    }
+    assert_eq!(
+        said("  gpu_layers: all\n"),
+        with(
+            "runs the model on the graphics card: the engine reaches the graphics drivers of \
+             this Linux and of Windows (default auto: the processor)."
+        )
+    );
+    for n in ["1", "1024"] {
+        assert_eq!(
+            said(&format!("  gpu_layers: {n}\n")),
+            with(&format!(
+                "sets model.gpu_layers to {n}, which the start will refuse (default auto: the \
+                 processor)."
+            ))
+        );
+    }
+}
+
 #[test]
 fn summary_of_web_research_states_writes_and_deletes_separately() {
     let f = Fixture::new();

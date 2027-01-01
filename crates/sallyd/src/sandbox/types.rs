@@ -239,7 +239,7 @@ pub enum Role {
     Workspace,
     /// The agent: the model socket, the tool socket and the socket of its own output only.
     Harness,
-    /// The model server: GPU and read-only weights.
+    /// The model server: read-only weights, and the graphics card for the engine that runs there.
     Inference,
 }
 

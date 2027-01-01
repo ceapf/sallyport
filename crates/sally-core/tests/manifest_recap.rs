@@ -1,7 +1,7 @@
 //! The recap line a launch shows last, just above its question (RT-MAN-05): how many lines are
-//! above it and what the manifest grants, in numbers; all that varies is its digits and the fixed
-//! words for hosts that are wide open. Each count has a counted and a not-counted case for every
-//! rule it follows.
+//! above it and what the manifest grants, in numbers; all that varies is its digits, the fixed
+//! words for hosts that are wide open and the fixed ending for the graphics card. Each count has a
+//! counted and a not-counted case for every rule it follows.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
@@ -77,6 +77,24 @@ fn the_recap_has_one_fixed_form() {
         recap_of(&f, "", 17),
         "Recap: 17 lines above; writable mounts 0 of 0, allowed host rules 0, credential grants 0, \
          MCP servers started at launch 0, tools that run unasked 0."
+    );
+}
+
+/// The graphics card is named by a fixed ending, for `all` alone: `auto` and 0 are the processor,
+/// and a number above 0 is refused at the start.
+#[test]
+fn the_recap_names_the_graphics_card_when_it_is_asked_for() {
+    let f = Fixture::new();
+    let plain = recap_of(&f, "", 17);
+    for layers in ["auto", "0", "5"] {
+        let said = recap_of(&f, &format!("  gpu_layers: {layers}\n"), 17);
+        assert_eq!(said, plain, "{layers}");
+    }
+    assert_eq!(
+        recap_of(&f, "  gpu_layers: all\n", 17),
+        "Recap: 17 lines above; writable mounts 0 of 0, allowed host rules 0, credential grants 0, \
+         MCP servers started at launch 0, tools that run unasked 0; the model runs on the graphics \
+         card."
     );
 }
 

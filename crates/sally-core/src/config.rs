@@ -1,9 +1,10 @@
 //! `config.toml`: host-side settings that are not part of any manifest (ARCHITECTURE §3.1).
 //!
-//! Strict like manifests (`deny_unknown_fields`), small, and parsed from trusted user files. The
-//! one security-relevant setting today is the OCI runtime: Sallyport passes
-//! `--runtime <sandbox.runtime_path>` on every `podman` call so it never depends on the distro
-//! `crun`, which is the release build and never gets security updates (AMENDMENTS-02 B5).
+//! Strict like manifests (`deny_unknown_fields`), small, and parsed from trusted user files. Two
+//! parts bear on security. The OCI runtime: Sallyport passes `--runtime <sandbox.runtime_path>` on
+//! every `podman` call so it never depends on the distro `crun`, which is the release build and
+//! never gets security updates (AMENDMENTS-02 B5). And `[gpu]`: which models may use the graphics
+//! card, whose drivers an engine reaches.
 //!
 //! Blocking I/O: [`check_runtime_binary`] calls `stat`/`realpath`; async callers use
 //! `spawn_blocking`.
@@ -11,8 +12,9 @@
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer, de};
 
+use crate::manifest::ByteSize;
 use crate::model::hash::{Digest, Hasher};
 
 /// Largest accepted `config.toml`.
@@ -42,6 +44,8 @@ pub struct Config {
     pub sandbox: SandboxConfig,
     /// The key for recordings of a session's conversation.
     pub recording: RecordingConfig,
+    /// What may use the graphics card.
+    pub gpu: GpuConfig,
 }
 
 /// `[recording]`.
@@ -52,6 +56,44 @@ pub struct RecordingConfig {
     /// ([`with_recording_key`]). Only its form is checked here; `sally-keys`, the one program that
     /// uses it, reads it as a key. `None`: no key was made.
     pub public_key: Option<String>,
+}
+
+/// `[gpu]`: what a session that asks for the graphics card (`model.gpu_layers: all`) may have of
+/// it. Neither has a default, and unless both are set no session gets the card.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct GpuConfig {
+    /// The most of the card's memory that an engine may be estimated to need, more than 0. It is
+    /// checked before the start; the card does not enforce it.
+    #[serde(deserialize_with = "card_memory")]
+    pub memory: Option<ByteSize>,
+    /// The models that may use the card, each by its SHA-256 and none twice.
+    #[serde(deserialize_with = "card_models")]
+    pub models: Vec<Digest>,
+}
+
+/// `gpu.memory`. 0 is refused: it reads like no limit, and would let no model on.
+fn card_memory<'de, D: Deserializer<'de>>(d: D) -> Result<Option<ByteSize>, D::Error> {
+    let memory = ByteSize::deserialize(d)?;
+    if memory.bytes() == 0 {
+        return Err(de::Error::custom("gpu.memory: must be more than 0"));
+    }
+    Ok(Some(memory))
+}
+
+/// `gpu.models`; a text that is no digest is named by its place. One named twice is refused: with
+/// one of the two taken out, the model would still be allowed.
+fn card_models<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Digest>, D::Error> {
+    let mut models = Vec::new();
+    for (i, text) in Vec::<String>::deserialize(d)?.iter().enumerate() {
+        let wrong = |why: &str| de::Error::custom(format!("gpu.models[{i}]: {why}"));
+        let model = Digest::parse(text).map_err(|e| wrong(&e.to_string()))?;
+        if models.contains(&model) {
+            return Err(wrong("is named twice"));
+        }
+        models.push(model);
+    }
+    Ok(models)
 }
 
 /// `[sandbox]`.
@@ -111,6 +153,15 @@ pub enum ConfigError {
     },
 }
 
+/// What is wrong, and then where. The parser's own text has it the other way round and shows the
+/// whole line, twice as long as a long list: a log that cuts its values would lose the reason.
+fn why_first(e: &toml::de::Error) -> String {
+    let (shown, why) = (e.to_string(), e.message());
+    let shown = shown.trim_end();
+    let place = shown.strip_suffix(why).unwrap_or(shown);
+    format!("{why}\n{place}").trim_end().to_owned()
+}
+
 /// Parses `config.toml` text.
 ///
 /// # Errors
@@ -120,7 +171,7 @@ pub fn parse_config(text: &str) -> Result<Config, ConfigError> {
     if text.len() > MAX_CONFIG_BYTES {
         return Err(ConfigError::TooLarge);
     }
-    let config: Config = toml::from_str(text).map_err(|e| ConfigError::Parse(e.to_string()))?;
+    let config: Config = toml::from_str(text).map_err(|e| ConfigError::Parse(why_first(&e)))?;
     if config.sandbox.runtime == RuntimeKind::Runsc {
         return Err(ConfigError::Invalid {
             field: "sandbox.runtime",

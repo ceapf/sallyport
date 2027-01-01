@@ -15,7 +15,7 @@ use sha2::{Digest as _, Sha256};
 use tokio::io::AsyncBufRead;
 
 use super::control::{Conn, Control, closed};
-use super::control_engine::EngineAsked;
+use super::control_engine::{EngineAsked, place_of};
 use super::control_line::not_stopped;
 use super::control_methods::{
     DETAIL_CHARS, Done, NotAdmitted, SessionSet, blocking, error_lines, params_of, refusal,
@@ -277,6 +277,12 @@ impl<S: SessionSet> Control<S> {
             }
             None => return Done::Close,
         };
+        let layers = validated.manifest.manifest().model.gpu_layers;
+        let model = library.as_ref().map(|(digest, ..)| digest);
+        let place = match place_of(layers, model, &self.p.gpu) {
+            Ok(place) => place,
+            Err((reason, detail)) => return self.refuse_create(reason, detail, client).await,
+        };
         // Before the model is hashed, and before a session has an id.
         let record = validated.manifest.manifest().audit.record;
         let recorded = record == AuditRecord::Conversation;
@@ -307,6 +313,7 @@ impl<S: SessionSet> Control<S> {
                     harness,
                     recording,
                     manifest: validated.manifest.manifest(),
+                    place,
                 };
                 match self.engine_of(asked, client, left).await {
                     Ok(m) => ChatSource::Model(Box::new(m)),

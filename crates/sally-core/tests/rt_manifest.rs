@@ -1593,8 +1593,9 @@ fn rt_man_04_data_can_leave_flags_coding_agent_and_web_research_but_not_chat_onl
 // ---- RT-MAN-05: launch summary disguise -------------------------------------------------------
 
 /// An accepted manifest that writes every setting the table below loosens at its default value,
-/// so each variant differs from it in exactly one value ([`loosened_record`]'s in two).
-const LOOSEN_BASE: &str = "\
+/// so each variant differs from it in exactly one value ([`loosened_record`]'s in two). Its first
+/// line continues the `model:` block that the fixture's header ends with.
+const LOOSEN_BASE: &str = "  gpu_layers: auto
 filesystem:
   mounts:
     - host: \"~/code/myproject\"
@@ -1634,6 +1635,20 @@ const PINNED_IMAGE: &str =
 /// its summary must hold the phrase, the base's must not. Every field [`classes`] marks
 /// `WhenNotDefault` has a row.
 const LOOSENED: &[(&str, &str, &str, &str)] = &[
+    (
+        "Model.gpu_layers",
+        "gpu_layers: auto",
+        "gpu_layers: all",
+        "runs the model on the graphics card: the engine reaches the graphics drivers of this \
+         Linux and of Windows (default auto: the processor).",
+    ),
+    (
+        // A number is valid and refused at the start; the summary says so before the question.
+        "Model.gpu_layers",
+        "gpu_layers: auto",
+        "gpu_layers: 33",
+        "sets model.gpu_layers to 33, which the start will refuse (default auto: the processor).",
+    ),
     (
         "Approvals.timeout",
         "timeout: 5m",
@@ -2399,7 +2414,7 @@ fn model_classes(m: &sally_core::manifest::Model, out: &mut Classed) {
     } = m;
     class(out, "Model.ref", reference, Shown::Always);
     class(out, "Model.context", context, Shown::NotALoosening);
-    class(out, "Model.gpu_layers", gpu_layers, Shown::NotALoosening);
+    class(out, "Model.gpu_layers", gpu_layers, Shown::WhenNotDefault);
 }
 
 #[deny(unused_variables)]

@@ -372,6 +372,23 @@ fn an_engine_over_the_bound_is_refused_and_not_made_smaller() {
     assert!(n.size(256, bound).is_ok(), "control: a smaller one fits");
 }
 
+/// The card's bound is held against the same estimate: a size within it, or equal to it, is
+/// answered as it is, and one a byte above it is refused with both figures.
+#[test]
+fn a_size_above_the_cards_bound_is_refused_as_the_cards() {
+    let size = needs(4_096).size(4_096, BOUND).unwrap();
+    let estimate = size.memory;
+    for bound in [u64::MAX, estimate + 1, estimate] {
+        assert_eq!(size.on_card(bound), Ok(size), "{bound}");
+    }
+    for bound in [estimate - 1, 0] {
+        assert_eq!(
+            size.on_card(bound),
+            Err(ModelUnfit::AboveCard { estimate, bound })
+        );
+    }
+}
+
 /// A model that does not say what context it was trained with, or says 0, fits no engine; nor
 /// does one whose shape cannot be read.
 #[test]
@@ -408,6 +425,13 @@ fn the_refusal_is_model_unfit() {
                 bound: 1,
             },
             "the engine needs 2 bytes, above the bound of 1",
+        ),
+        (
+            ModelUnfit::AboveCard {
+                estimate: 2,
+                bound: 1,
+            },
+            "the engine needs 2 bytes, above the 1 of [gpu] memory in config.toml",
         ),
         (key(KeyProblem::Missing), "llama.block_count is missing"),
         (key(KeyProblem::Array), "llama.block_count is an array"),

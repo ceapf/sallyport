@@ -9,6 +9,7 @@ use sally_core::config::{
     RuntimeKind, check_binary, check_runtime_binary, check_trusted_binary, default_runtime_path,
     parse_config, read_config, with_recording_key,
 };
+use sally_core::manifest::ByteSize;
 
 /// A scratch dir under the target dir (not /tmp: its ancestors must pass the runtime checks and
 /// the trusted-file reader's), by its real path, 0700 whatever the umask; restored to 0700 and
@@ -190,6 +191,111 @@ fn a_recording_key_is_never_replaced() {
     assert!(with_recording_key(&full(room), KEY).is_ok());
     let e = with_recording_key(&full(room + 1), KEY).unwrap_err();
     assert!(matches!(e, ConfigError::TooLarge), "{e}");
+}
+
+fn digest(c: char) -> String {
+    c.to_string().repeat(64)
+}
+
+/// Neither setting of `[gpu]` has a default, and one without the other is no fault of the file: a
+/// create that asks for the card is refused then, and every other session is untouched.
+#[test]
+fn the_cards_memory_and_models_are_read_and_have_no_default() {
+    let (a, b) = (digest('a'), digest('b'));
+    let read = |text: &str| {
+        let c = parse_config(text).unwrap_or_else(|e| panic!("{text:?}: {e}"));
+        let models: Vec<String> = c.gpu.models.iter().map(ToString::to_string).collect();
+        (c.gpu.memory.map(ByteSize::bytes), models)
+    };
+    assert_eq!(read(""), (None, vec![]));
+    assert_eq!(read("[gpu]\n"), (None, vec![]));
+    assert_eq!(
+        read(&format!(
+            "[gpu]\nmemory = \"4GiB\"\nmodels = [\"{a}\", \"{b}\"]\n"
+        )),
+        (Some(4 << 30), vec![a.clone(), b])
+    );
+    assert_eq!(read("[gpu]\nmemory = \"1B\"\n"), (Some(1), vec![]));
+    assert_eq!(read("[gpu]\nmodels = []\n"), (None, vec![]));
+    assert_eq!(
+        read(&format!("[gpu]\nmodels = [\"{a}\"]\n")),
+        (None, vec![a])
+    );
+}
+
+/// The card's settings and the recording's key stand in one file: a key that is added after them
+/// leaves them as they were.
+#[test]
+fn the_cards_settings_and_a_recording_key_stand_in_one_file() {
+    let a = digest('a');
+    let old = format!("[gpu]\nmemory = \"4GiB\"\nmodels = [\"{a}\"]\n");
+    let read = parse_config(&with_recording_key(&old, KEY).unwrap()).unwrap();
+    assert_eq!(read.recording.public_key.as_deref(), Some(KEY));
+    assert_eq!(read.gpu.memory.map(ByteSize::bytes), Some(4 << 30));
+    let models: Vec<String> = read.gpu.models.iter().map(ToString::to_string).collect();
+    assert_eq!(models, [a]);
+}
+
+/// One wrong value refuses the whole file and says which one it is. Every text is asserted: a file
+/// with any `[gpu]` would be refused as an unknown field too.
+#[test]
+fn a_wrong_value_for_the_card_refuses_the_file_by_name() {
+    const NO_DIGEST: &str = "a model digest is 64 lowercase hex digits (SHA-256)";
+    let (a, b) = (digest('a'), digest('b'));
+    let size = "a size like \"512MiB\"";
+    let zero = "gpu.memory: must be more than 0";
+    for (value, why) in [
+        ("\"0B\"", zero),
+        ("\"0GiB\"", zero),
+        ("\"4GB\"", size),
+        ("\"\"", size),
+        ("4", size),
+    ] {
+        let e = parse_config(&format!("[gpu]\nmemory = {value}\n")).unwrap_err();
+        let e = e.to_string();
+        // What is wrong, and then the line, which names the setting.
+        assert!(e.contains(why), "{value}: {e}");
+        let line = format!("line 2, column 10\n  |\n2 | memory = {value}\n");
+        assert!(e.contains(&line), "{value}: {e}");
+    }
+    // Entries that are no texts, and a text in the place of the list.
+    for (models, why) in [
+        ("[1]", "expected a string"),
+        ("\"aa\"", "expected a sequence"),
+    ] {
+        let e = parse_config(&format!("[gpu]\nmodels = {models}\n")).unwrap_err();
+        assert!(e.to_string().contains(why), "{models}: {e}");
+    }
+    for bad in [
+        "a".repeat(63),
+        "a".repeat(65),
+        "A".repeat(64),
+        format!("g{}", "a".repeat(63)),
+        format!("library://{a}"),
+        String::new(),
+    ] {
+        let e = parse_config(&format!("[gpu]\nmodels = [\"{b}\", \"{bad}\"]\n")).unwrap_err();
+        let want = format!("gpu.models[1]: {NO_DIGEST}");
+        assert!(e.to_string().contains(&want), "{bad:?}: {e}");
+    }
+    let e = parse_config(&format!("[gpu]\nmodels = [\"{a}\", \"{b}\", \"{a}\"]\n")).unwrap_err();
+    let want = "gpu.models[2]: is named twice";
+    assert!(e.to_string().contains(want), "{e}");
+    let e = parse_config("[gpu]\nmemroy = \"4GiB\"\n").unwrap_err();
+    assert!(e.to_string().contains("unknown field `memroy`"), "{e}");
+}
+
+/// The reason comes before the line it is about, and once: a list on one line can be longer than
+/// what a log keeps of a value.
+#[test]
+fn a_parse_error_says_what_is_wrong_before_it_shows_the_line() {
+    let mut models: Vec<String> = (0..100).map(|n| format!("\"{n:064x}\"")).collect();
+    models.push("\"x\"".to_owned());
+    let e = parse_config(&format!("[gpu]\nmodels = [{}]\n", models.join(", "))).unwrap_err();
+    let (e, why) = (e.to_string(), "gpu.models[100]: a model digest is");
+    assert!(e.starts_with(&format!("config.toml: {why}")), "{e}");
+    assert_eq!(e.matches(why).count(), 1, "{e}");
+    assert!(e.contains("line 2, column 10"), "{e}");
 }
 
 #[test]

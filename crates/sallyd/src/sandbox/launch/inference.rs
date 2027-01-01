@@ -26,7 +26,7 @@
 //! are found and checked once the slot is claimed, before `infer.load`, which names the driver; the
 //! device is looked at again after `create`, and the device and each file inside the container after
 //! `init`. A card that cannot be used refuses the launch: nothing goes on with the processor
-//! instead. No session asks for one yet (`session/model.rs`; TODO(#116)).
+//! instead.
 
 use std::sync::Arc;
 

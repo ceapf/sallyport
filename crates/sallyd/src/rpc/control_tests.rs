@@ -309,6 +309,10 @@ impl Puller for NoHub {
 const ENGINE: &str = "localhost/sallyport-inference@sha256:\
     abababababababababababababababababababababababababababababababab";
 
+/// The same for the graphics card.
+const CARD_ENGINE: &str = "localhost/sallyport-inference-gpu@sha256:\
+    efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef";
+
 /// The harness image of every fixture, as [`ENGINE`].
 const HARNESS: &str = "localhost/sallyport-harness@sha256:\
     cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd";
@@ -320,6 +324,15 @@ fn engine() -> Option<crate::daemon::bundled::EngineImage> {
         ..Default::default()
     }
     .engine()
+}
+
+/// [`CARD_ENGINE`] as an `images.lock` names it.
+fn card_engine() -> Option<crate::daemon::bundled::EngineImage> {
+    crate::daemon::bundled::Bundled {
+        inference_gpu: Some(crate::sandbox::ImageRef::parse(CARD_ENGINE).unwrap()),
+        ..Default::default()
+    }
+    .card_engine()
 }
 
 /// A fixture whose library keeps `reserve(state directory)` bytes free and whose pulls go to
@@ -351,7 +364,9 @@ fn fx_of(
         library: Arc::new(std::sync::Mutex::new(library)),
         puller,
         engine: engine(),
+        card_engine: card_engine(),
         harness: Some(crate::sandbox::ImageRef::parse(HARNESS).unwrap()),
+        gpu: sally_core::config::GpuConfig::default(),
     }));
     Fx {
         control,

@@ -6,7 +6,7 @@
 |---|---|---|
 | Broker, sandbox orchestration, model validation, proxies, CLI | **Rust** (`tokio`, `hyper` 1.x + `rustls`, `rustix` for `openat2`, `rusqlite`, `serde`, `schemars`, `clap`, `tracing`; `sallyd`'s own log is the in-tree `sallyd::oplog`, §2.1) | Memory safety exactly where untrusted bytes are parsed. `#![forbid(unsafe_code)]` in every crate. |
 | Desktop shell + UI | **Tauri v2** + React + TypeScript (Vite) | Kept. The Rust side of Tauri is a *thin client* of `sallyd`; the webview gets no fs/shell plugins. |
-| Inference | **llama.cpp `llama-server`** in our own image, for the CPU; one for the graphics card, which no session uses yet (#116) | Kept. Pinned commit. The card's image is built only when asked (`make images-gpu`, §3.1), with CUDA 12.9 and finished code for the 50 series (`sm_120a`), since prebuilt images lack it. |
+| Inference | **llama.cpp `llama-server`** in our own image, for the CPU; one for the graphics card, off unless the user's settings and the manifest both ask for it (#116) | Kept. Pinned commit. The card's image is built only when asked (`make images-gpu`, §3.1), with CUDA 12.9 and finished code for the 50 series (`sm_120a`), since prebuilt images lack it. |
 | Sandboxing | **Podman rootless + crun**; the graphics card as one device and five files, without CDI (§3.3) | See THREAT_MODEL §6 for why not gVisor/microVM on WSL2 in v1. |
 | Reference harness | **Python 3.12** | One program on the stock `openai` and `mcp` packages. Runs inside Z3; language has no security weight; maximizes moddability. |
 | Training sidecar | **deferred to v2** | Not in v1 at all. |
@@ -112,7 +112,8 @@ flowchart LR
 ```
 ~/.config/sallyport/
   config.toml                 # a trusted file (below); [sandbox] runtime, runtime_path, podman_path;
-                              # [recording] public_key, put there by `sally recording setup`
+                              # [recording] public_key, put there by `sally recording setup`;
+                              # [gpu] memory, models
   secrets.toml                # 0600; name = "value"
   manifests/*.yaml            # user manifests
 ~/.local/share/sallyport/
@@ -155,7 +156,11 @@ $XDG_RUNTIME_DIR/sallyport/   # $XDG_RUNTIME_DIR must be ours and 0700 (checked 
 **Trusted files.** `config.toml` and `images.lock` are the user's own word, read through one
 reader (`sally_core::trusted`), `config.toml` by `sallyd` and the CLI, `images.lock` by `sallyd`,
 each once at start; `sallyd` reads `config.toml` once more for each create that is to be recorded,
-for `[recording]` alone, so that a key set up while it runs is the one it compares and logs. The reader opens `/` and then each folder of the path in turn on descriptors,
+for `[recording]` alone, so that a key set up while it runs is the one it compares and logs. The
+whole file has to parse for that. If it does not, after a change made while `sallyd` runs, `sallyd`
+refuses a create that is to be recorded, `recording-config`, unless something before that refused it
+already, and starts others as before; `sally` reads the file for every launch, so it launches
+nothing then. The reader opens `/` and then each folder of the path in turn on descriptors,
 following no link (`RESOLVE_NO_SYMLINKS`); each folder must be owned by root or the user and not
 writable by group or others, the owner and write rules of the folders above a configured binary.
 No link is followed anywhere on the path, a root-owned one included, which is stricter than a
@@ -179,6 +184,26 @@ These checks stop another local user and a link the user did not plant. What kee
 from either file is the mount rule (RT-FS-05: the config home, the data home and their
 `sallyport` folders are subtree rules), since a sandbox runs with the user's uid.
 
+`[gpu]` in `config.toml` says what a session may have of the graphics card. Neither setting has a
+default, and unless both are set no model may use the card. A session gets it only when its manifest
+says `model.gpu_layers: all` as well.
+
+- `[gpu] memory` is the most of the card's memory that an engine may be estimated to need. Take the
+  estimate of the largest model on your list, at the context you use, rounded up to a whole GiB.
+  Never more than the card's total, less what Windows shows in use without an engine, less 1 GiB.
+  Example: 4GiB for a model of 2.1 GiB at a context of 8192 (estimate 3,805 MiB; measured
+  2,980 MiB). It is checked before the start. The card does not enforce it. The estimate of a model
+  is in bytes `model.memory` in the `session.start` of a session that ran it on the processor, and a
+  create refused `model-unfit` for its size names it; a smaller file can have the larger one.
+  `sallyd` does not compare the setting with the card. A size of 0 refuses the file.
+- `[gpu] models` lists the SHA-256 of each model that may use the card, 64 lowercase hex digits. A
+  wrong entry, or a model named twice, refuses the file. Bring Windows, WSL and every graphics
+  driver up to date before you add one.
+
+`sallyd` reads both once, so a model taken off the list may use the card until `sallyd` is started
+again. A `sallyd` or `sally` from before these settings refuses a file that has them: update both
+first.
+
 `images.lock` is strict: `KEY=value` lines, each ending in a newline, no blank line, space or
 comment, each key once. `workspace`, `harness` and `inference` are
 `localhost/sallyport-<key>@sha256:<64 lowercase hex>`; `engine_commit` is 40 lowercase hex
@@ -188,7 +213,7 @@ the launch `digest-mismatch`; nothing is pulled. An inference launch is refused 
 unless `engine_commit` is there and is the commit that the model checks were written for
 (`sally_core::model::ENGINE_COMMIT`): another engine may read a file otherwise than the parser
 that passed it. A launch takes no image alone, but one value that holds an image and the
-commit named beside it (`Bundled::engine`); outside the tests only the lock's reader makes a
+commit named beside it (`Bundled::engine`, `Bundled::card_engine`); outside the tests only the lock's reader makes a
 `Bundled`. The image must name the same commit itself, as 40 lowercase hex digits in its label
 `sallyport.engine-commit`, read by digest from the local store: a lock and an image that do not
 belong together are refused `engine-mismatch` too, and so is an image without the label. A second
@@ -198,9 +223,9 @@ whatever it says, and one for the graphics card when its image does not say `car
 
 A fifth key, `inference-gpu`, in the same form, names the engine image for the graphics card. It
 stands only in a lock that `make images-gpu` wrote. `sallyd` reads the key and counts its digest
-among the bundled ones, and no session uses the image yet: each has its engine on the processor. A
-`sallyd` that does not know the key refuses its start with such a lock, so `sallyd` is updated
-before such a lock is installed. The image has its engine from the same source at the same commit,
+among the bundled ones. A session whose engine runs on the card gets this image, and every other the
+`inference` one; neither stands in for the other. A `sallyd` that does not know the key refuses its
+start with such a lock, so `sallyd` is updated before such a lock is installed. The image has its engine from the same source at the same commit,
 compiled with NVIDIA's CUDA 12.9. A program that is to load the driver cannot be static, so the
 image holds the loader and five C libraries beside the engine (`images/inference-gpu/files`); what
 the engine needs of CUDA is linked into it. It declares two variables, `PATH` and
@@ -378,7 +403,8 @@ does not stop every one); the seccomp filter, which allows Unix sockets only; an
 The engine is built without TLS, so an `https` download fails.
 
 **An engine on the graphics card** differs from the processor's in these things and in nothing else
-(`EngineKind`, `sandbox/engine.rs`). No session asks for one yet (#116):
+(`EngineKind`, `sandbox/engine.rs`). A session gets one when its manifest and the user's settings
+both say so (§3.1, §4.1), and never the processor's in its place:
 - the seccomp filter: `<data>/sessions/<id>/profiles/seccomp-inference-gpu.json` (§3.4);
 - the device, by `--mount` and, as one token, `type=bind,src=/dev/dxg,dst=/dev/dxg,` followed by
   `bind-propagation=rprivate,bind-nonrecursive=true,noexec,nosuid,dev` (no other order or spelling);
@@ -434,11 +460,9 @@ all three. The list was measured and is a constant. `find_card` finds and checks
   again. Only a read is repeated, no open and no listing; every other error is refused at once.
 - The engine loads the same files itself, through the same mounts, and can meet the same error,
   which `sallyd` cannot repeat for it. An engine that cannot load them ends before it is ready, as
-  with a missing file (measured for that, not for this), and the start fails. Its text names the
-  card and its driver as a possible cause only when the engine ends before the running check (§3.5
-  step 8); after that it says that the engine did not get ready. One that ends once it was ready
-  ends its session `model-lost` (§5.4). Starting again is what to try; nothing goes on with the
-  processor.
+  with a missing file (measured for that, not for this), and the start fails; its text names the
+  card and its driver as a possible cause (§3.5 step 8). One that ends once it was ready ends its
+  session `model-lost` (§5.4). Starting again is what to try; nothing goes on with the processor.
 - The card's engine image may hold nothing at eight paths, where the engine, the loader or the
   driver's libraries would read it: the processor's two config files (below),
   `/etc/ld.so.preload`, `/etc/ld.so.cache`, `/.nv`, `/etc/nvidia`, `/usr/share/nvidia` and
@@ -637,7 +661,9 @@ has removed it, below).
    `sandbox::orphans`. The refusal names the recovery: `podman ps --all --filter
    label=sallyport.installation=<id>` lists this installation's containers, where `<id>` is the
    `installation` file in the state directory. Containers are listed and removed by that label,
-   never by an `sp-*` name, which other installations and test runs share.
+   never by an `sp-*` name, which other installations and test runs share. A start refused over
+   containers that are left names a restart of WSL too: an engine that hangs on the graphics card
+   may end in no other way.
 2. **Checks.** The host's `core_pattern` (`core-pattern`, RT-FS-27), the runtime binary and the
    podman binary are re-checked (B5), for every role, by the one launch path before the role's
    preparation. Everything podman
@@ -728,7 +754,7 @@ has removed it, below).
    the entry point exits at once, and a container that exited is already gone (`--rm`). Either
    way the launch is refused (`not-running`), and everything it created is removed. For an engine on
    the graphics card the text names the card and its driver as a possible cause. One that ends
-   after the grace is lost, not refused, and that text does not name them yet (TODO(#116)).
+   after the grace and before it is ready fails the start of its session, whose text says the same.
 
 **One launch path for every role** (#123). The workspace,
 harness (`Launcher::launch_harness`) and inference (`Launcher::launch_inference`) launches
@@ -1216,10 +1242,15 @@ request is `-32000` with `data`
   from the secrets store, read afresh for each create through `sally_core::secrets::StoreNames`
   (the type `sally manifest validate|summary` uses too) and only when the manifest names a
   secret; a store that cannot be read refuses the create as `session.refuse` `secret-store`
-  (the store's error, never its text), not as a missing name. A launch refusal is told the launcher's reason and the very detail its
-  `sandbox.refuse` holds (e.g. `no-default-image`, `digest-mismatch`); a launch refusal whose
-  `sandbox.refuse` could not be written gets no reply. A launch whose task ended without a
-  result (a panic, or the task dropped) is `launch-lost`, with two entries carrying the same
+  (the store's error, never its text), not as a missing name. What a valid manifest's
+  `model.gpu_layers` asks of the graphics card is looked at next, whatever the create's model is.
+  `auto` and 0 are the processor. Each refusal is a `session.refuse`, in this order: a number above
+  0 is `gpu-unsupported`; so is `all` for a session with no model of the library, and `all` without
+  `[gpu] memory` (§3.1); `all` for a model that `[gpu] models` does not name is `gpu-model`. The
+  rest of `all` is below, with the model. A launch refusal is told the launcher's reason and the
+  very detail its `sandbox.refuse` holds (e.g. `no-default-image`, `digest-mismatch`); a launch
+  refusal whose `sandbox.refuse` could not be written gets no reply. A launch whose task ended
+  without a result (a panic, or the task dropped) is `launch-lost`, with two entries carrying the same
   reason: its own `session.refuse` naming the session, in the control log before the reply,
   with the error's fixed text; and the launcher's `sandbox.refuse` in the session's log, after
   the cleanup's first try, whose detail is the panic message (masked before any cut) or a fixed
@@ -1235,17 +1266,20 @@ request is `-32000` with `data`
   anything else is not admitted (`-32602`).
 - `{kind: "library", digest, templates}`: a model of the library, by its SHA-256 and that of its
   chat templates as `models.inspect` answers it, 64 lowercase hex digits each. Before the file is
-  read: `model.gpu_layers` other than `auto` or 0 is `gpu-unsupported`; `model.ref` other than
+  read: `model.ref` other than
   `any`, or `library://` with that very digest, is `model-ref` (a name is not resolved yet,
-  TODO(#210)); no inference image in `images.lock` is `no-default-image`; each is a
-  `session.refuse`. Then the library hands the model off (§3.5): the row and the blob under its
-  lock, every check without it. A refusal there is one `model.refuse {method, reason, digest,
+  TODO(#210)); no `inference` image in `images.lock`, or with `gpu_layers: all` no `inference-gpu`
+  image, is `no-default-image`; each is a `session.refuse`. Then the library hands the model off
+  (§3.5): the row and the blob under its lock, every check without it. A refusal there is one `model.refuse {method, reason, digest,
   client}` with the library's own reason, and no session entry. From that hand-off's own parse of
   the header come the context, the manifest's `model.context` lowered to the model's training
   context, and the engine's memory for it, at most 75% of the host's, else `model-unfit`: the
   context is not lowered to make it fit, and a model whose header does not say its shape or
-  training context is `model-unfit` too. The processors are the host's less one, 1 to 8. The
-  hash stops when the create ends for any reason: a client that leaves during it is one
+  training context is `model-unfit` too. With `gpu_layers: all` the same estimate is then held to
+  `[gpu] memory`; above it is `model-unfit` too, and the reply's `detail`, not the entry, names that
+  setting. The engine's own memory limit is the estimate, on the card as on the processor. A card
+  that cannot be used fails the start: nothing goes on with the processor instead. The processors
+  are the host's less one, 1 to 8. The hash stops when the create ends for any reason: a client that leaves during it is one
   `session.refuse` `start-failed`, cause `disconnect`, unless a check still found a fault, which
   is then the `model.refuse` above. `session.start` carries `model: {kind, driven: false, sha256,
   context, templates, cpus, memory}`; the reply and `sessions.list` show the first four. The
@@ -1273,9 +1307,12 @@ request is `-32000` with `data`
   files; `sallyd` cannot see from the locked copy which key it is for. A recorded session is the
   only one: beside another it is refused `recording-not-alone`, also while the containers of a
   start that failed may still be there (until `sallyd` ends, once their cleanup has given up), and
-  any create beside it `recorded-session-live`. Whether the session may start beside the others is
-  looked at before the rest of these, and once more when it starts. `sally` sends a refused create
-  once.
+  a create beside it `recorded-session-live`. What `model.gpu_layers` is refused for above
+  (`gpu-unsupported`, `gpu-model`) comes before all of these. After them come the engine's image
+  (`no-default-image`), then the model's size, held to the host's memory and then to `[gpu]
+  memory`; what the launch finds of the card, which can be `gpu-unsupported` too, comes last.
+  Whether the session may start beside the others is looked at before the rest of them, and once
+  more when it starts. `sally` sends a refused create once.
 - `{kind: "scripted", script, driven: true}`. `script` is JSON Lines text of at most 256 KiB
   (`sally_proto::MAX_SCRIPT_BYTES`; `sallyd` opens no file), parsed whole before anything
   launches: each line is exactly one of `{"content"}`, `{"tool_calls": [{name, arguments}]}`
@@ -2422,7 +2459,7 @@ sallyport/
 │   ├── workspace/  harness/         # python:3.12-slim by digest, non-root, sally-shim; the harness's command
 │   ├── engine/                      # compiles llama.cpp for the CPU; its flags, key names and types
 │   ├── inference/                   # that engine and nothing else; its paths, variables, libraries
-│   ├── engine-gpu/                  # compiles the same source with CUDA; no session uses it yet
+│   ├── engine-gpu/                  # compiles the same source with CUDA
 │   └── inference-gpu/               # that engine, the loader and the C libraries
 ├── profiles/                        # embedded in sallyd; derived by scripts/gen_seccomp.py
 │   ├── seccomp-workspace.json
@@ -2492,7 +2529,9 @@ sallyport/
   lowered further to make a model fit. Everything it cannot answer is the refusal `model-unfit`:
   a missing key, a key that is an array (#412) or of another type, a zero, an overflow, an answer
   above the caller's bound, and the 40 architectures whose memory is not this formula's, by name
-  (#413). An estimate for a GPU, with part of the layers on it, is not built.
+  (#413). For the graphics card the same estimate is held to a second bound, `[gpu] memory` (§3.1),
+  by `EngineSize::on_card`, whose refusal names that setting. An estimate for part of the layers on
+  the card is not built.
 - **The engine commit** (`sally-core::model::ENGINE_COMMIT`). The tensor type table
   (`model::gguf::types`), the key types (`model::gguf::keys`) and the refused architectures
   (`model::fit`) were read at this llama.cpp commit, and the pinned source of the image build is
@@ -3022,8 +3061,10 @@ sallyport/
     `sandbox.launch`.
   - `session.refuse` (actor `sallyd`, decision `refuse`): `{method, id?, reason, detail?,
     error?, cause?, client}`; reasons `unknown-session`, `listing-failed`, `shutting-down`,
-    `host-memory`, `stuck-threads`, `start-failed`, `launch-lost`, `stop-failed`, and those of a
-    recording (§4.1). A `start-failed`
+    `host-memory`, `stuck-threads`, `start-failed`, `launch-lost`, `stop-failed`, and of a create
+    `secret-store`, `script-invalid`, `scripted-not-driven`, `model-ref`, `no-default-image`,
+    `gpu-unsupported`, `gpu-model`, those of a recording (§4.1), or what refused its launch (§3.5).
+    A `start-failed`
     carries `id` when the start had minted one, but for a start whose paths could not be made or whose own task was
     lost; and `cause: disconnect` when the client left before anything was launched. A `launch-lost` (a
     launch task that was lost) carries `id`.
