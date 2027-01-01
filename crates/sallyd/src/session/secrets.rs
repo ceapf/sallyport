@@ -25,7 +25,7 @@
 //! that ends after registering and before its handle exists has its forms released by the
 //! failed-launch cleanup, after that cleanup's last entry (RT-AG-08b); one that ends with no
 //! runtime to clean up on, or a start task that panics once the handle exists (the handle's drop stops its container), never releases them:
-//! their values stay redacted, and in `sallyd`'s memory, until the daemon exits.
+//! their values stay redacted, and in `sallyd`'s memory, until its process is gone.
 
 use std::sync::{Arc, Mutex};
 

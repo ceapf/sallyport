@@ -8,7 +8,7 @@
 //! 1. umask 077, no core dumps (a host where no container's limit could stop one is refused),
 //!    not dumpable; then the panic hook that writes through the oplog. 2. Refuse root and
 //!    set-id. 3. Check `$XDG_RUNTIME_DIR`, then create, check and `flock` its `sallyport/`
-//!    directory for the process's life (one `sallyd` per user).
+//!    directory until [`run`] returns (one `sallyd` per user).
 //! 4. Under the lock: `config.toml`, then `images.lock` in the state directory (each through
 //!    the reader of trusted files, `sally_core::trusted`: no link followed in the path, the
 //!    folders on the way and the file checked, never blocking on a FIFO; a refusal ends the
@@ -619,9 +619,11 @@ async fn serve(
         registry.shutdown().await
     };
     // Of the threads that ended sessions left behind, this process's exit ends those whose wait a
-    // signal can end. It is not over before the others have ended, and until then the state
-    // directory stays locked. A look at the graphics driver's files is none of a session's threads
-    // and has none of `sallyd`'s locks, but this process may stay for as long as it hangs.
+    // signal can end. It is not over before the others have ended, and not before a look at the
+    // graphics driver's files has, which is none of a session's threads. None of them has a lock
+    // of `sallyd`'s, so the next start waits for none. The runtime directory's lock goes when `run`
+    // returns. Other blocking work can keep the audit log's after that: an entry whose write hangs,
+    // or an import whose file does.
     let say_what_stays = || {
         for (line, threads) in
             super::what_stays(launcher.threads_left(), launcher.card_look_hangs())
