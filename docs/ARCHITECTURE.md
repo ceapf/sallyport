@@ -1307,11 +1307,12 @@ request is `-32000` with `data`
   files; `sallyd` cannot see from the locked copy which key it is for. A recorded session is the
   only one: beside another it is refused `recording-not-alone`, also while the containers of a
   start that failed may still be there (until `sallyd` ends, once their cleanup has given up), and
-  a create beside it `recorded-session-live`. A create that the user's settings
-  refuse the graphics card, `gpu-unsupported` or `gpu-model`, is refused before all of these
-  (above); the model's size is held to `[gpu] memory` after them, and what the launch finds of the
-  card comes last. Whether the session may start beside the others is looked at
-  before the rest of them, and once more when it starts. `sally` sends a refused create once.
+  a create beside it `recorded-session-live`. What `model.gpu_layers` is refused for above
+  (`gpu-unsupported`, `gpu-model`) comes before all of these. After them come the engine's image
+  (`no-default-image`), then the model's size, held to the host's memory and then to `[gpu]
+  memory`; what the launch finds of the card, which can be `gpu-unsupported` too, comes last.
+  Whether the session may start beside the others is looked at before the rest of them, and once
+  more when it starts. `sally` sends a refused create once.
 - `{kind: "scripted", script, driven: true}`. `script` is JSON Lines text of at most 256 KiB
   (`sally_proto::MAX_SCRIPT_BYTES`; `sallyd` opens no file), parsed whole before anything
   launches: each line is exactly one of `{"content"}`, `{"tool_calls": [{name, arguments}]}`
