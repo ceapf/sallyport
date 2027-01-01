@@ -473,10 +473,12 @@ fn rt_gpu_14_the_drivers_injection_file_cannot_be_made() {
         let id = x.create_and_start(argv).await;
         let make = |folder: &str| {
             let at = format!("{folder}/cuda_injection_path_shm");
-            exec_in(&id, &["sh", "-c", &format!(": > {at} && [ -f {at} ]")])
+            exec_in(
+                &id,
+                &["sh", "-c", &marked(&format!(": > {at} && [ -f {at} ]"))],
+            )
         };
-        let (code, out) = make("/tmp");
-        assert_eq!((code, out.as_str()), (0, ""), "control");
+        assert_eq!(succeeded(make("/tmp")), "", "control");
         let (code, out) = make("/dev/shm");
         assert_ne!(code, 0, "{out}");
         assert!(out.contains("Read-only file system"), "{out}");
