@@ -140,8 +140,15 @@ fn entries(c: &Cx) -> String {
 
 /// What `sally recording verify` makes of session `id`, whose entries are all there are so far: its
 /// exit code, and its output with its errors. The log is written anew from `sallyd`'s entries,
-/// with the session's end or without it.
+/// with the session's end or without it. The four that `verify` reads of two chats have to name the
+/// session themselves, since each gets its name here.
 fn verified(c: &Cx, id: &str, ended: bool) -> (u8, String) {
+    let wrote = c.x.events.debug();
+    let named = ["session.start", "llm.response", "session.stop"].map(|event| {
+        let named = format!("event: {event:?}, session: Some({id:?})");
+        wrote.iter().filter(|e| e.contains(&named)).count()
+    });
+    assert_eq!(named, [1, 2, 1], "{wrote:#?}");
     let root = &c.x.f.root;
     let audit = root.join(if ended { "log-ended" } else { "log-cut" });
     let mut log = AuditWriter::open(&audit, Box::new(SystemClock)).unwrap();
