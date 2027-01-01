@@ -96,7 +96,7 @@ flowchart LR
 | `sallyd::rpc` | `control.sock` (trusted methods, §4.1) and per-session `agent.sock` (the MCP subset, §4.2); bounded NDJSON framing, duplicate-key-refusing JSON, per-session rate and connection caps, `SO_PEERCRED` UID check before a byte is read, an audit entry before every reply | **yes** |
 | `sallyd::llm` | Per-session `llm.sock` (§4.4): HTTP/1.1 through hyper; the broker reads and decides on the head itself and gates hyper's writes; strict body allowlist; the model backend is a constructor argument: for a session started with a model, its own instance's engine (`engine`), which gets a request written from the checked chat (`request`) and whose answer is parsed as hostile input (`engine_wire`, `engine_events`, `engine_reply`) | **yes** |
 | `sallyd::session` | Lifecycle (§5.4): launch the workspace → list and supervise → for a session with a model, launch its instance and wait until its engine is ready → bind and serve `agent.sock`, and `llm.sock` with a model → for one with a harness, bind `out.sock` too, launch it and take its output there → stop (every container keeps an owner that stops it, also after a panic). An instance belongs to one session, carries its id and ends with it | yes |
-| `sallyd::daemon` | Startup (Task 12): before the log and its thread, root and set-id refused, then `sallyd` starts itself again once, in place, with its allocator settings (`MALLOC_MMAP_THRESHOLD_=131072`, and none of `GLIBC_TUNABLES`, `MALLOC_MMAP_MAX_`, `MALLOC_TRIM_THRESHOLD_` and `MALLOC_TOP_PAD_`; `SALLYD_RESTARTED` marks it), unless it was started with them, and refuses to go on without them; then umask 077, no core dumps (its own core limit is the containers', 1, since podman inherits it; a hard limit of 0, or a `core_pattern` that begins with `@`, refuses the start: RT-FS-27), non-dumpable, refuse root and set-id, the `$XDG_RUNTIME_DIR/sallyport` fd checked and `flock`ed for life (one `sallyd` per user), `NOFILE` raised; the crash reporter that turns a session task's panic into `session.crash` | **yes** |
+| `sallyd::daemon` | Startup (Task 12): before the log and its thread, root and set-id refused, then `sallyd` starts itself again once, in place, with its allocator settings (`MALLOC_MMAP_THRESHOLD_=131072`, and none of `GLIBC_TUNABLES`, `MALLOC_MMAP_MAX_`, `MALLOC_TRIM_THRESHOLD_` and `MALLOC_TOP_PAD_`; `SALLYD_RESTARTED` marks it), unless it was started with them, and refuses to go on without them; then umask 077, no core dumps (its own core limit is the containers', 1, since podman inherits it; a hard limit of 0, or a `core_pattern` that begins with `@`, refuses the start: RT-FS-27), non-dumpable, refuse root and set-id, the `$XDG_RUNTIME_DIR/sallyport` fd checked and `flock`ed to its end (one `sallyd` per user), `NOFILE` raised; the crash reporter that turns a session task's panic into `session.crash` | **yes** |
 | `sallyd::oplog` | The operational log on stderr: in-tree, no `tracing` subscriber. Diagnostics only, after the audit entry; each value redacted, escaped (`sally-core::text`) and capped at 4 KiB, the line at 16 KiB; a bounded queue and a writer thread, so logging never blocks. Never manifests, argv, bodies, model output or environment | yes |
 | `sallyd::tools` | The built-in tools as the approvals `Executor` (§4.3, Task 11): `path` (guest path → mount + canonical rel), `args`, `fs` (openat2 beneath a checked root: the host pin for `brokered`/`ro`, the workspace's own view through the container init's `/proc/<pid>/root` for `rw`/`staged`), `tag` (destructive tagger), `shell` + `exec` (`podman exec` runner; finds, limits and kills the call's processes through pidfds), `procs`, and `fetch` (`fetch_url` the URL, `fetch` the checks and the reply, `fetch_client` one exchange through the session proxy's `Connector`, §7) | **yes** |
 | `sallyd::approvals` | Queue, canonicalization, rendering sanitization, single-use IDs, timeout, flood control, notifications to UI/CLI | **yes** |
@@ -453,7 +453,8 @@ all three. The list was measured and is a constant. `find_card` finds and checks
   launch is refused `gpu-driver`, also when the container has ended meanwhile. `sallyd` cannot end the
   read: its one thread stays, with what it holds open, until the read ends. A restart of WSL ends it;
   that ending `sallyd` does is not known. For as long every further launch on the card is refused
-  `gpu-driver` at once and begins no look; an engine on the processor is not held up.
+  `gpu-driver` at once and begins no look; an engine on the processor is not held up. When `sallyd`
+  ends meanwhile, its log says that the look has not ended.
 - A read of these files can fail because the kernel has no memory for it at that moment, also on a
   computer with much memory available (seen once, `docs/dev/PROBE_NOTES.md`). `sallyd` then waits
   200 ms and reads on at the same place, at most ten times for one file and within the look's limit
@@ -2177,7 +2178,8 @@ start is answered.
   comes only once the session's last entries are being written is an oplog line alone.
 - `shutdown`: SIGTERM, SIGINT, SIGHUP or SIGQUIT (handlers installed before startup work, so a
   signal during it is handled once `control.sock` is bound); `control.sock` is closed first,
-  then every session stops at once. A second signal meanwhile exits non-zero at once.
+  then every session stops at once. A second signal meanwhile exits non-zero at once, unless a
+  thread waits in the kernel where no signal ends it: that one holds the exit.
   A `sallyd` killed outright stops nothing; conmon's `--timeout` backstop (§3.3, #92) ends each
   session container `runtime.timeout` + 689 s after its `podman init`, and the next start's
   orphan sweep removes the workspace, harness and inference containers and probes still left.
@@ -3431,7 +3433,8 @@ sallyport/
   lands after the release (§5.4: one that waited too long for the log, #156) is redacted exactly
   as a live session's entry is: forms only. A launch task that ends before its handle exists
   has its forms released by the cleanup its guard hands it to. Residual, by design: the forms of
-  a launch handle dropped without a stop stay redacted, and in memory, until `sallyd` exits.
+  a launch handle dropped without a stop stay redacted, and in memory, until `sallyd`'s process
+  is gone.
 - **Tauri bridge**: Rust side exposes one command `rpc(method: String, params: Value)` that
   forwards to `control.sock` **only** for methods in a compile-time allowlist (no
   `secrets.list` of values exists anyway). Capabilities file grants `core:default` only.

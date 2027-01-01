@@ -173,7 +173,7 @@ impl Inspected {
 /// The model library under one data directory.
 ///
 /// One process opens a library at a time: `sallyd` is one per user and holds its runtime lock
-/// for life. Two processes importing and removing the same bytes at once could leave a row
+/// to its end. Two processes importing and removing the same bytes at once could leave a row
 /// whose blob the other removed; every later inspect of it answers
 /// [`LibraryError::BlobMismatch`], so it fails closed.
 pub struct Library {

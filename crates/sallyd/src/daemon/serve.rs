@@ -8,7 +8,7 @@
 //! 1. umask 077, no core dumps (a host where no container's limit could stop one is refused),
 //!    not dumpable; then the panic hook that writes through the oplog. 2. Refuse root and
 //!    set-id. 3. Check `$XDG_RUNTIME_DIR`, then create, check and `flock` its `sallyport/`
-//!    directory for the process's life (one `sallyd` per user).
+//!    directory until [`run`] returns (one `sallyd` per user).
 //! 4. Under the lock: `config.toml`, then `images.lock` in the state directory (each through
 //!    the reader of trusted files, `sally_core::trusted`: no link followed in the path, the
 //!    folders on the way and the file checked, never blocking on a FIFO; a refusal ends the
@@ -618,10 +618,25 @@ async fn serve(
         let _ = rustix::fs::unlinkat(lock, CONTROL_SOCK, rustix::fs::AtFlags::empty());
         registry.shutdown().await
     };
+    // Of the threads that ended sessions left behind, this process's exit ends those whose wait a
+    // signal can end. It is not over before the others have ended, and not before a look at the
+    // graphics driver's files has, which is none of a session's threads. None of them has a lock
+    // of `sallyd`'s, so the next start waits for none. The runtime directory's lock goes when `run`
+    // returns. Other blocking work can keep the audit log's after that: an entry whose write hangs,
+    // or an import whose file does.
+    let say_what_stays = || {
+        for (line, threads) in
+            super::what_stays(launcher.threads_left(), launcher.card_look_hangs())
+        {
+            let threads = threads.as_deref().map(|n| ("threads", n));
+            log.warn(LOG, line, threads.as_slice());
+        }
+    };
     let unconfirmed = tokio::select! {
         u = stopping => u,
         s = signals.next() => {
             log.error(LOG, "second signal: stopping now", &[("signal", s)]);
+            say_what_stays();
             return Err(DaemonError::Interrupted(s));
         }
     };
@@ -644,17 +659,7 @@ async fn serve(
             &[("ids", &cleanups.join(","))],
         );
     }
-    // This process's exit ends those whose wait a signal can end. It is not over before the others
-    // have ended, and until then the state directory stays locked. A look at the graphics driver's
-    // files that hangs is not among them, and nothing here says so (TODO(#116)).
-    let threads = launcher.threads_left();
-    if threads > 0 {
-        log.warn(
-            LOG,
-            "threads of ended sessions wait for the kernel: the next start may be refused until they end",
-            &[("threads", &threads.to_string())],
-        );
-    }
+    say_what_stays();
     let unclean = super::not_stopped_cleanly(unconfirmed, cleanups);
     if !unclean.is_empty() {
         return Err(DaemonError::Unconfirmed(unclean));

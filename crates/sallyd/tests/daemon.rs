@@ -2635,7 +2635,7 @@ struct Passing {
     lines: std::sync::mpsc::Receiver<String>,
     /// What the kernel said to the option that makes a close linger.
     asked: String,
-    _env: Env,
+    env: Env,
 }
 
 /// What [`while_a_socket_is_passed`] saw.
@@ -2652,12 +2652,20 @@ struct Passed {
 /// Runs what `pass` makes of the first session's id: the probe's `pass`, which sends a socket to
 /// `net.sock` with a request.
 fn pass_a_socket(pass: impl FnOnce(&Env, &str) -> Command) -> Passing {
+    pass_a_socket_to(Env::start, pass)
+}
+
+/// [`pass_a_socket`] to the `sallyd` that `start` starts.
+fn pass_a_socket_to(
+    start: impl FnOnce(&Env) -> Guard,
+    pass: impl FnOnce(&Env, &str) -> Command,
+) -> Passing {
     use std::io::BufRead as _;
     let env = Env::new();
     let bus = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").unwrap()).join("bus");
     std::os::unix::fs::symlink(bus, env.root.join("run/bus")).unwrap();
     let image = load_test_image(&env);
-    let d = env.start();
+    let d = start(&env);
     let mut client = sally_cli::client::Client::connect(&env.state().join("control.sock")).unwrap();
     let proxied = format!(
         "{}network:\n  mode: proxy\n  allow:\n    - host: api.mock.test\n",
@@ -2692,7 +2700,7 @@ fn pass_a_socket(pass: impl FnOnce(&Env, &str) -> Command) -> Passing {
         probe,
         lines,
         asked,
-        _env: env,
+        env,
     }
 }
 
@@ -2706,7 +2714,7 @@ fn while_a_socket_is_passed(pass: impl FnOnce(&Env, &str) -> Command) -> Passed 
         probe,
         lines,
         asked,
-        _env,
+        env: _env,
     } = pass_a_socket(pass);
     let sent = Instant::now();
     let (mut reply, mut slowest) = (None, Duration::ZERO);
@@ -2801,6 +2809,10 @@ fn pass_from_the_host(env: &Env, id: &str, seconds: u64) -> Command {
     run
 }
 
+/// What `sallyd`'s log says at its end of the threads that ended sessions left behind.
+const LEFT_BEHIND: &str =
+    "threads of ended sessions wait for the kernel: this process may stay until they end";
+
 /// A `sallyd` that is told to stop while a thread of `net.sock` waits for a close says in its log
 /// that it leaves one, and stops cleanly otherwise. Such a wait ends with the process, so the exit
 /// does not last as long as it.
@@ -2816,11 +2828,114 @@ fn a_stop_with_a_thread_left_behind_says_so() {
     let log = String::from_utf8_lossy(&ended.stderr);
     println!("the stop took {took:?}");
     assert_eq!(passing.asked, "linger ok", "control: the option is set");
-    let left = "threads of ended sessions wait for the kernel: the next start may be refused until they end";
-    let line = oplog_line(&log, "warn", left);
+    let line = oplog_line(&log, "warn", LEFT_BEHIND);
     assert!(line.is_some_and(|l| l.contains("threads=\"1\"")), "{log}");
     assert!(ended.status.success(), "{log}");
     assert!(took < linger, "the stop took {took:?}");
+}
+
+/// Set for the process that [`a_thread_left_behind_does_not_hold_up_the_next_start`] runs: this
+/// test binary, as a `sallyd` that stays. Its value is the folder of that `sallyd`'s [`Env`].
+const STAYS: &str = "SALLYPORT_TEST_SALLYD_STAYS";
+
+/// How long that process stays at most, if nobody is left to end it, and how long its thread waits.
+const STAYS_FOR: Duration = Duration::from_secs(300);
+
+/// The start of the line that process prints once `sallyd`'s life in it is over.
+const OVER: &str = "sallyd's life is over: ";
+
+/// `sallyd`'s life in this process, which then stays as one does that has a thread no signal ends.
+/// Only in the test's own folder `root`: never as the `sallyd` of who runs the tests.
+fn a_sallyd_that_stays(root: &Path) -> ! {
+    assert!(
+        root.starts_with(std::fs::canonicalize(env!("CARGO_TARGET_TMPDIR")).unwrap()),
+        "not a test's folder: {}",
+        root.display()
+    );
+    for (name, sub) in [
+        ("HOME", "home"),
+        ("XDG_RUNTIME_DIR", "run"),
+        ("XDG_DATA_HOME", "data"),
+        ("XDG_CONFIG_HOME", "config"),
+    ] {
+        assert_eq!(
+            std::env::var_os(name),
+            Some(root.join(sub).into()),
+            "{name}"
+        );
+    }
+    let log = sallyd::oplog::Oplog::stderr();
+    let ran = sallyd::daemon::serve::run(&log);
+    log.flush(Duration::from_secs(2));
+    // Unlike the log's lines it is no line of the daemon's own.
+    eprintln!("{OVER}{ran:?}");
+    std::thread::sleep(STAYS_FOR);
+    std::process::exit(1)
+}
+
+/// The names of the threads of process `pid`.
+fn threads_of(pid: u32) -> Vec<String> {
+    let tasks = std::fs::read_dir(format!("/proc/{pid}/task")).unwrap();
+    tasks
+        .filter_map(|t| std::fs::read_to_string(t.ok()?.path().join("comm")).ok())
+        .map(|name| name.trim().to_owned())
+        .collect()
+}
+
+/// A thread left behind may keep its process after `sallyd`'s end, and does not keep the next
+/// `sallyd` from starting: it has neither of `sallyd`'s locks, which both go at this end. Shown with
+/// a thread of `net.sock`. Controls, in-test: the log says that one thread was left, the process is
+/// still there, and so is that thread, when the next one has started.
+#[test]
+fn a_thread_left_behind_does_not_hold_up_the_next_start() {
+    if let Some(root) = std::env::var_os(STAYS) {
+        a_sallyd_that_stays(Path::new(&root));
+    }
+    let stays = |env: &Env| {
+        let mut c = Command::new(std::env::current_exe().unwrap());
+        c.args([
+            "--exact",
+            "a_thread_left_behind_does_not_hold_up_the_next_start",
+            "--nocapture",
+            "--test-threads=1",
+        ]);
+        let mut c = env.command(c);
+        c.env(STAYS, &env.root);
+        env.serving(Guard::spawn(c))
+    };
+    let mut passing = pass_a_socket_to(stays, |env, id| {
+        pass_from_the_host(env, id, STAYS_FOR.as_secs())
+    });
+    assert_eq!(passing.asked, "linger ok", "control: the option is set");
+    drop(passing.client);
+    let lines = passing.d.log_lines();
+    terminate(&mut passing.d);
+    let mut log = String::new();
+    while !log.contains(OVER) {
+        let line = lines
+            .recv_timeout(Duration::from_secs(60))
+            .unwrap_or_else(|e| panic!("{e}: {log}"));
+        log.push_str(&line);
+        log.push('\n');
+    }
+    assert!(log.contains(&format!("{OVER}Ok(())")), "{log}");
+    let left = oplog_line(&log, "warn", LEFT_BEHIND);
+    assert!(
+        left.is_some_and(|l| l.contains("threads=\"1\"")),
+        "control: {log}"
+    );
+
+    let mut next = passing.env.start();
+    assert!(passing.d.try_wait().is_none(), "control: it is there");
+    let names = threads_of(passing.d.id());
+    assert!(
+        names.iter().any(|n| n == "net.sock"),
+        "control: its thread is there: {names:?}"
+    );
+    terminate(&mut next);
+    let ended = next.finish();
+    let log = String::from_utf8_lossy(&ended.stderr);
+    assert!(ended.status.success(), "{log}");
 }
 
 /// The failed launch's session id, from the oplog line its retried cleanup writes, in `log`

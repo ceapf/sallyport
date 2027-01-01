@@ -25,8 +25,8 @@ use crate::rpc::testkit::{Sink, recorder};
 
 const ME: Client = Client { uid: 1000, pid: 7 };
 
-/// Stands in for Task 11's executors: builds actions from arguments and records what it runs.
-// TODO(#75): the fetch executor re-runs RT-AG-14's fetch half on the wire.
+/// Stands in for the tools: builds actions from arguments and records what it runs. RT-AG-14's
+/// fetch half runs on the wire too, with the real tool (`egress/intercept_fetch_tests.rs`).
 #[derive(Default)]
 struct Recording {
     ran: StdMutex<Vec<Bound>>,

@@ -30,6 +30,29 @@ pub fn not_stopped_cleanly(sessions: Vec<String>, cleanups: Vec<String>) -> Vec<
     all.into_iter().collect()
 }
 
+/// What may keep this process after its end, a line of the log for each: the threads that ended
+/// sessions left behind (`sandbox::threads`), with their number, and a look at the graphics
+/// driver's files that has not ended (`sandbox::look`), which is none of a session's threads. None of
+/// them has a lock of `sallyd`'s, so none of them holds up the next start.
+#[must_use]
+pub(crate) fn what_stays(
+    threads_left: usize,
+    look_hangs: bool,
+) -> Vec<(&'static str, Option<String>)> {
+    let threads = (threads_left > 0).then(|| {
+        (
+            "threads of ended sessions wait for the kernel: this process may stay until they end",
+            Some(threads_left.to_string()),
+        )
+    });
+    let look = look_hangs.then_some((
+        "a look at the graphics driver's files has not ended: this process may stay until it does; \
+         if it stays, restart WSL, which ends everything that runs in it",
+        None,
+    ));
+    threads.into_iter().chain(look).collect()
+}
+
 /// The crash that a shutdown ends with: the one that began it, or else one that was reported to
 /// `crashes` since, by a task that panicked in the stop itself. `None`: no crash.
 #[must_use]
@@ -98,6 +121,21 @@ mod tests {
             not_stopped_cleanly(ids(&["z", "b"]), ids(&["c", "b", "a"])),
             ids(&["a", "b", "c", "z"])
         );
+    }
+
+    /// Each thing that may keep the process has a line of its own, with the other and without it,
+    /// and an end that leaves nothing has none.
+    #[test]
+    fn the_end_says_what_may_keep_the_process() {
+        let threads = "threads of ended sessions wait for the kernel: this process may stay until \
+                       they end";
+        let look = "a look at the graphics driver's files has not ended: this process may stay \
+                    until it does; if it stays, restart WSL, which ends everything that runs in it";
+        let counted = |n: &str| (threads, Some(n.to_owned()));
+        assert_eq!(what_stays(0, false), []);
+        assert_eq!(what_stays(1, false), [counted("1")]);
+        assert_eq!(what_stays(0, true), [(look, None)]);
+        assert_eq!(what_stays(8, true), [counted("8"), (look, None)]);
     }
 
     /// The unclean exit names every kind of id it can carry: a session's, a failed launch's,
