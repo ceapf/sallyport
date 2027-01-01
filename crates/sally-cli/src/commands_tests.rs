@@ -161,10 +161,10 @@ fn a_value_ends_only_a_review_that_was_shown_whole() {
         let (code, err) = print(&mut &out, &Ok(()));
         assert_eq!((code, err.as_str()), (EXIT_FAILED, said), "{left}");
         // The last cut takes the end of the last line alone.
-        let shown = out.shown();
+        let taken = out.taken();
         let last = left == written - 1;
-        assert_eq!(shown.contains("ok 12"), last, "{left}: {shown}");
-        assert!(shown.len() <= left + 1, "{left}: {shown}");
+        assert_eq!(taken.contains("ok 12"), last, "{left}: {taken}");
+        assert!(taken.len() <= left + 1, "{left}: {taken}");
     }
     let mut out = Screen::default();
     assert_eq!(print(&mut out, &Ok(())), (EXIT_OK, String::new()));

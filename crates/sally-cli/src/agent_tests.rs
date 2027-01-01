@@ -159,6 +159,9 @@ struct Ran {
     err: String,
     /// The two streams as one terminal shows them.
     screen: String,
+    /// What was written there, byte for byte: for what must not be there at all, as a row that is
+    /// drawn over shows no more.
+    written: String,
     /// What the terminal of the question showed.
     tty: String,
     /// Whether `sallyd` was connected to at all.
@@ -277,11 +280,13 @@ fn ran(tag: &str, replies: Vec<Reply>, on: &On<'_>) -> Ran {
     let connected = connected.get();
     let utf8 = |b| String::from_utf8(b).unwrap();
     let (out, err) = (utf8(out.own), utf8(err.own));
+    let screen = screen.take();
     Ran {
         code,
         out,
         err,
-        screen: on_screen(&screen.take()),
+        screen: on_screen(&screen),
+        written: utf8(screen),
         tty: utf8(tty),
         connected,
         requests: if connected {
@@ -342,7 +347,7 @@ fn a_recorded_run_sends_a_locked_key() {
     // The stand-in locks a key to itself.
     assert_eq!(recording["locked"], recording["key"]);
     let key = recording["key"].as_str().unwrap();
-    assert!(!(r.screen + &r.tty).contains(key));
+    assert!(!(r.written + &r.tty).contains(key));
 
     let no = On {
         typed: Some(("no\n", 80)),
@@ -905,8 +910,8 @@ fn a_summary_with_a_model_that_is_not_shown_whole_gives_no_value() {
 
     let (out, mut err) = (FailsOnce::after(200), Vec::new());
     assert_eq!(run(&mut &out, &mut err), EXIT_FAILED);
-    let shown = rejoined(&out.shown());
-    assert!(!shown.contains("accept "), "{shown}");
+    let written = rejoined(&out.taken());
+    assert!(!written.contains("accept "), "{written}");
     assert!(text(err).ends_with(said));
 
     let mut err = Vec::new();
@@ -1172,7 +1177,7 @@ fn text_that_is_not_clean_is_never_a_success() {
         let r = followed(tag, notes, after, &On::default());
         assert_eq!(r.code, EXIT_REFUSED, "{tag}: {}", r.err);
         assert!(r.err.ends_with(last), "{tag}: {}", r.err);
-        assert!(!r.screen.contains('\u{1b}'), "{tag}");
+        assert!(!r.written.contains('\u{1b}'), "{tag}");
     }
 }
 
@@ -1290,7 +1295,7 @@ fn a_frame_beside_the_list_is_out_of_turn() {
         "{}",
         r.err
     );
-    assert!(!r.screen.contains("MARKq7"), "{}", r.screen);
+    assert!(!r.written.contains("MARKq7"), "{}", r.written);
 }
 
 /// A model with a lower context than the manifest asks for is told of, once the session is there.

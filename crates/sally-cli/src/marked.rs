@@ -217,7 +217,7 @@ impl<'w, 's> Rows<'w, 's> {
     /// that row is cut, to the size of then: one made narrower meanwhile breaks no later row. The
     /// row it was made narrower in, between the reading and the end of its own write, is broken as
     /// one that was there before. Each write there starts in the first column, with the open row
-    /// drawn again if there is one ([`Self::again`]).
+    /// drawn again if there is one ([`Self::again`]), or ends a row that nothing more goes on.
     ///
     /// # Errors
     /// The stream takes no more: what it was not given is lost, so the text is not whole there.

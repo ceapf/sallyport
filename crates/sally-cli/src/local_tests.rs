@@ -281,8 +281,8 @@ fn a_summary_that_is_not_shown_whole_gives_no_hash() {
     let said = "sally: this could not all be shown; do not accept a launch by it\n";
     let (out, mut err) = (FailsOnce::after(400), Vec::new());
     assert_eq!(run(&mut &out, &mut err), EXIT_FAILED);
-    let (shown, err) = (out.shown(), String::from_utf8(err).unwrap());
-    assert!(!rejoined(&shown).contains(hash.as_hex()), "{shown}");
+    let (written, err) = (out.taken(), String::from_utf8(err).unwrap());
+    assert!(!rejoined(&written).contains(hash.as_hex()), "{written}");
     assert!(err.ends_with(said), "{err}");
 
     let (mut out, err) = (Vec::new(), FailsOnce::after(5));
