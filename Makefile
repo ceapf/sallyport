@@ -12,11 +12,12 @@ fmt:
 clippy:
 	$(CARGO) clippy -q --workspace --all-targets -- -D warnings
 
-# tests/engine_rows.rs is built with its feature only, so clippy above never sees it. The
-# feature is that test file's alone: were it named in src/, sallyd would have a path for tests.
+# tests/engine_rows.rs and tests/card_rows.rs are built with their feature only, so clippy above
+# never sees them. The feature is those files' alone: were it named in src/, sallyd would have a path
+# for tests.
 engine-rows-lint:
 	@! grep -rn 'engine-rows' crates/*/src || { echo "engine-rows-lint: the feature is named in src/"; exit 1; }
-	$(CARGO) clippy -q -p sallyd --test engine_rows --features engine-rows -- -D warnings
+	$(CARGO) clippy -q -p sallyd --test engine_rows --test card_rows --features engine-rows -- -D warnings
 
 # The fuzz crate is detached from the workspace, so clippy above never builds it; type-check its
 # targets on the pinned stable toolchain, so a `pub` item they use cannot vanish unnoticed until
@@ -485,10 +486,12 @@ redteam-joined:
 # What the stand-in engine stands for, asked of the bundled inference image and a real model:
 # MODEL is its SHA-256 in the user's library, as `sally models list` shows it. By hand only, one
 # leg at a time. Without MODEL, or without an inference image and its engine's commit in the
-# installed images.lock, every leg fails: none is skipped.
+# installed images.lock, every leg fails: none is skipped. IMAGES=<file>, an absolute path, names
+# another list of the same form, read by the same rules, for images that are built and not installed.
+# A test that passes prints too: the image it took, and from which list.
 engine-rows:
-	MODEL='$(MODEL)' $(TEST_RUN) $(CARGO) nextest run -p sallyd --features engine-rows \
-	  --test engine_rows -j 1 --no-fail-fast --no-tests=fail
+	MODEL='$(MODEL)' IMAGES='$(IMAGES)' $(TEST_RUN) $(CARGO) nextest run -p sallyd --features engine-rows \
+	  --test engine_rows -j 1 --no-fail-fast --no-tests=fail --success-output immediate
 
 # RT-AG-09's bombs binary repeated under load (#141): LOADED_REPEATS loaded repeats of the whole
 # binary (so the fork-bomb test keeps its in-process neighbours), each its own test-run, while
@@ -507,6 +510,17 @@ loaded-repeat:
 	  LOADED_REPEAT_LIMIT=$(LOADED_REPEAT_LIMIT) \
 	  bash scripts/loaded-repeat.sh $(LOADED_REPEATS) target/loaded-repeat/$$(date -u +%Y%m%dT%H%M%SZ)
 
-# GPU targets arrive with M3; until then they fail loudly rather than pass vacuously.
-redteam-gpu e2e-gpu:
+# The red-team rows that need the graphics card (RT-GPU): tests/card_rows.rs, and tests/engine_rows.rs
+# with its engine on the card. By hand only, on a WSL host with the card, one test at a time. MODEL
+# and IMAGES as for engine-rows; RT-GPU-10 needs a model that takes 2,140 MiB of the card or more with
+# a context of 8,192 (measured: 2,970 MiB for a file of 2.1 GiB). `make images-gpu` first, and `make
+# images-install` or a list in IMAGES, which must name both engine images, since RT-GPU-02 starts the
+# processor's too, and their engine_commit. Without the card, the model or the image every test
+# fails: none is skipped. CI neither runs nor counts them.
+redteam-gpu:
+	MODEL='$(MODEL)' IMAGES='$(IMAGES)' ENGINE=card $(TEST_RUN) $(CARGO) nextest run -p sallyd --features engine-rows \
+	  --test card_rows --test engine_rows -j 1 --no-fail-fast --no-tests=fail --success-output immediate
+
+# Not built yet; it fails rather than pass vacuously.
+e2e-gpu:
 	@echo "$@: not implemented yet (M3)"; exit 1

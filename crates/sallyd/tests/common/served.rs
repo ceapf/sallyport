@@ -353,24 +353,53 @@ pub async fn refuses(x: &Lx, s: &SessionInfo, body: fn(bool) -> Value, status: u
     }
 }
 
-/// Leg: a harness on `image` that leaves in the middle of a long reply, through the relay in its
-/// own container, frees the engine: the next chat is answered inside `next`. Control: the harness
-/// had a part of the stream before it left, as `proof` shows. When its client began and when it
-/// had left, on the kernel's clock ([`uptime`]); it stays [`STAYS`] seconds.
+/// When a harness leaves its stream.
+#[derive(Clone, Copy, Debug)]
+pub enum Leaves {
+    /// After [`STAYS`] seconds, whatever it had by then.
+    OnTime,
+    /// Once it has the stream's first event. An engine on the graphics card can be done with a long
+    /// reply before any fixed time is over, so the same reply is shown to last long enough before
+    /// ([`outlasts`]).
+    Begun,
+}
+
+/// Leg: a harness on `image` that leaves in the middle of a long reply, as `leaves` says and
+/// through the relay in its own container, frees the engine: the next chat is answered inside
+/// `next`, which the rest of the reply must outlast. Controls: the harness had a part of the stream
+/// before it left, as `proof` shows; and with [`Leaves::Begun`] the engine is asked for the same
+/// words before, and is not done with them `next` after the first event ([`outlasts`]). When its
+/// client began and when it had left, on the kernel's clock ([`uptime`]).
 pub async fn is_freed_by_a_harness_that_leaves(
     x: &Lx,
     s: &SessionInfo,
     image: ImageRef,
+    leaves: Leaves,
     next: Duration,
     proof: Proof,
 ) -> (f64, f64) {
     let h = harness(x, s, image).await;
-    let long = chat("Count from one to one thousand, in words.", true);
+    let mut long = chat("Count from one to one thousand, in words.", true);
+    let timed = matches!(leaves, Leaves::Begun);
+    if timed {
+        // The most probable words, as good as the same each time, so that the control speaks for the
+        // reply that is left.
+        long["temperature"] = json!(0);
+    }
+    let chat = wget_chat(&long);
+    if timed {
+        outlasts(h.name(), &chat, next, proof).await;
+    }
     // Killed in the middle of the stream.
+    let client = match leaves {
+        Leaves::OnTime => format!("timeout {STAYS} {chat}"),
+        Leaves::Begun => {
+            let begun = begun(&chat, "/tmp/stream");
+            format!("{begun}; kill $!; wait; cat /tmp/stream")
+        }
+    };
     let script = format!(
-        "echo \"began $(cat /proc/uptime)\"; timeout {STAYS} {}; echo; \
-         echo \"left $(cat /proc/uptime)\"",
-        wget_chat(&long)
+        "echo \"began $(cat /proc/uptime)\"; {client}; echo; echo \"left $(cat /proc/uptime)\""
     );
     let (_, got) = within(h.name(), &script).await;
     assert!(proof.holds_streamed(&got), "{proof:?}: {got}");
@@ -383,11 +412,45 @@ pub async fn is_freed_by_a_harness_that_leaves(
     let began = Instant::now();
     assert_answers_with(x, s, proof, SHORT).await;
     assert!(began.elapsed() < next, "{:?}", began.elapsed());
-    let first = x.events.all();
-    let first = first.iter().find(|(e, _)| e == "llm.response").unwrap();
-    assert_eq!(first.1["peer_gone"], true, "{first:?}");
+    let entries = x.events.all();
+    let mut replies = entries.iter().filter(|(e, _)| e == "llm.response");
+    // The control's client left too.
+    let clients = if timed { 2 } else { 1 };
+    for _ in 0..clients {
+        let left = replies.next().unwrap();
+        assert_eq!(left.1["peer_gone"], true, "{left:?}");
+    }
     x.launcher.stop_role(h).await.unwrap();
     stamps
+}
+
+/// The shell's words that start `chat`, its reply going to `file`, and wait for the reply's first
+/// event. By a file: the harness's filter refuses to make a fifo. 30 s at most, then the proof fails.
+fn begun(chat: &str, file: &str) -> String {
+    format!(
+        "{chat} >{file} & n=0; \
+         until grep -q '^data: .*}}$' {file} || [ $((n += 1)) -gt 300 ]; do sleep 0.1; done"
+    )
+}
+
+/// Control: the streamed reply to the harness's command `chat` is not over `next` and a second after
+/// its first event, and its client still reads it then: neither the engine nor anything between
+/// them has ended it. The second is for what the test itself needs from the event to the next chat.
+/// Then the client leaves.
+async fn outlasts(harness: &str, chat: &str, next: Duration, proof: Proof) {
+    let (begun, wait) = (begun(chat, "/tmp/control"), next.as_secs() + 1);
+    // Without a first event nothing is timed, and nothing is shown.
+    let script = format!(
+        "{begun}; grep -q '^data: .*}}$' /tmp/control || exit 1; \
+         sleep {wait}; kill $! && echo 'still read'; wait; cat /tmp/control"
+    );
+    let (_, got) = within(harness, &script).await;
+    assert!(proof.holds_streamed(&got), "control: {proof:?}: {got}");
+    assert!(
+        got.starts_with("still read\n") && !got.contains("[DONE]"),
+        "control: the reply was over, or its client had ended, within {next:?} and a second of its \
+         first event: {got}"
+    );
 }
 
 /// The seconds since the host's start in the text of a `/proc/uptime`, which every container

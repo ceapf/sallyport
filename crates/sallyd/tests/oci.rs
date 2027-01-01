@@ -16,7 +16,7 @@ use sallyd::sandbox::{
 };
 
 mod common;
-use common::card::{DRIVER, card_with};
+use common::card::{DRIVER, card_with, cardless_argv};
 use common::container::*;
 use common::plant::{Hostile, Plant, assert_plain, hostile_home};
 use common::*;
@@ -1310,16 +1310,23 @@ fn assert_probe_clean(out: &str) {
 /// generated `containers.conf`, which this control drops; so the control differs from the
 /// product only in the defences it takes out. The probe's output.
 async fn unguarded_case(x: &Lx, tag: &str, h: &Hostile) -> String {
-    assert_eq!(h.plant, Plant::Analogue, "control: only the analogue plant");
     let v = x.f.load("");
     let paths = x.paths(tag);
     let dirs = SessionDirs::create(&paths, &x.xdg, &[], 0).unwrap();
     let built = harness_build(&x.common_args(&dirs), &paths, &v, &test_image(), &task()).unwrap();
-    let argv = without_hooks_dir(&built.argv, &x.podman.hooks_dir());
-    let env = without_private_config(x.podman.environment());
-    let runtime = x.runtime.path().display().to_string();
     // The entry ends when nothing takes its output, and the probe needs it running.
     take_output(&paths.harness_sockets());
+    let id = unguarded(x, &built.argv, h).await;
+    exec_in(&id, &["sh", "-c", PROBE]).1
+}
+
+/// Creates, initialises and starts `argv` with the defences off, as [`unguarded_case`] says; the
+/// container id.
+async fn unguarded(x: &Lx, argv: &[String], h: &Hostile) -> String {
+    assert_eq!(h.plant, Plant::Analogue, "control: only the analogue plant");
+    let argv = without_hooks_dir(argv, &x.podman.hooks_dir());
+    let env = without_private_config(x.podman.environment());
+    let runtime = x.runtime.path().display().to_string();
     let run = |args: &[&str]| {
         let mut c = tokio::process::Command::new(x.podman.bin());
         c.args(args)
@@ -1350,7 +1357,47 @@ async fn unguarded_case(x: &Lx, tag: &str, h: &Hostile) -> String {
     for verb in ["init", "start"] {
         run(&["--runtime", &runtime, verb, &id]).await;
     }
-    exec_in(&id, &["sh", "-c", PROBE]).1
+    id
+}
+
+/// RT-GPU-04, the hook: the argv of an engine on the graphics card, less the device and the
+/// driver's files, run by the launcher's own podman calls under a hostile `HOME`, without the check
+/// of the config that a launch makes between them. The user's hook does not run, and nothing else
+/// of the plant is in the container. Control, first: the same argv with the defences off, as
+/// [`unguarded_case`] says, all of them together (`--hooks-dir`, `CONTAINERS_CONF`,
+/// `XDG_CONFIG_HOME`, the private `HOME` and the empty mounts file): the hook runs, and the probe
+/// finds the rest. So this holds them together; with one of them gone the others still keep a hook
+/// out. The tests that fail for a single one are named at
+/// [`rt_sup_04_hostile_podman_configuration_never_reaches_a_container`].
+#[test]
+fn rt_gpu_04_a_hook_of_the_users_own_does_not_run_for_the_cards_engine() {
+    let c = hostile_home(Plant::Analogue);
+    rt().block_on(async {
+        let x = Lx::new();
+        let argv = cardless_argv(&x, "card-hook-control");
+        let id = unguarded(&x, &argv, &c).await;
+        let (_, out) = exec_in(&id, &["sh", "-c", PROBE]);
+        for line in ["LEAK /hostile", "LEAK /run/secrets/hostile", "HOSTILE=1"] {
+            assert!(out.lines().any(|l| l == line), "control: {line}: {out}");
+        }
+    });
+    assert!(c.hook_canary.exists(), "control: plain podman runs it");
+    drop(c);
+
+    let h = hostile_home(Plant::Full);
+    rt().block_on(async {
+        let x = Lx::with_home_and_podman(Some(h.home.clone()), Path::to_path_buf);
+        let id = create_and_init(&x, cardless_argv(&x, "card-hook")).await;
+        let start = x.podman.spec_args("start", &id);
+        let start = start.iter().map(|a| a.to_str().unwrap().to_owned());
+        x.hermetic(&start.collect::<Vec<_>>()).await;
+        let (_, out) = exec_in(&id, &["sh", "-c", PROBE]);
+        assert_probe_clean(&out);
+        assert!(!out.contains("HOSTILE"), "{out}");
+        assert!(out.contains("CapEff:\t0000000000000000"), "{out}");
+        assert_eq!(out.lines().last(), Some("lo"), "its own network: {out}");
+    });
+    assert!(!h.hook_canary.exists(), "the user's hook ran");
 }
 
 /// `argv` without its `--hooks-dir <hooks>` pair (which must be there).

@@ -42,7 +42,7 @@ fn card() -> (Intent, Facts) {
 /// filter in the card's container is refused, and the card's in the processor's; so is an image
 /// for the other kind. `linux.devices` stays an unknown key. Controls: each kind's own config.
 #[test]
-fn an_engines_filter_and_variables_are_its_kinds() {
+fn rt_gpu_11_an_engines_filter_and_variables_are_its_kinds() {
     let (i, f) = card();
     check(&good(&i, &f), &i, &f).unwrap();
     let (plain, fp) = inference();
@@ -155,7 +155,7 @@ fn a_root_with_a_propagation_of_its_own_is_refused_on_the_card() {
 /// other option more; what podman writes for a `--device`; another source or type; the mount
 /// missing.
 #[test]
-fn the_cards_device_is_exactly_the_mount_podman_writes_for_it() {
+fn rt_gpu_03_the_cards_device_is_exactly_the_mount_podman_writes_for_it() {
     let (i, f) = card();
     check(&good(&i, &f), &i, &f).unwrap();
     let mut turned = good(&i, &f);

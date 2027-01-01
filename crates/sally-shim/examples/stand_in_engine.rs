@@ -29,7 +29,8 @@ const PAUSE: Duration = Duration::from_millis(100);
 /// Events before a stream's end, or before what the mode does in its middle.
 const EVENTS: usize = 3;
 /// The tokens the `thinks` mode thinks before its answer, which is one more. A stream of them
-/// lasts longer than the harness that leaves stays (`STAYS` in `common::served`).
+/// lasts 10 s, far longer than the chat after a harness that left it may take
+/// (`tests/session_model.rs` of `sallyd`).
 const THOUGHTS: u32 = 100;
 /// What the `grow` mode writes at a time.
 const BLOCK: usize = 1024 * 1024;

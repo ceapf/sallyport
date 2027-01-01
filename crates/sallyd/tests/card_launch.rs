@@ -4,17 +4,21 @@
 //! wrapper takes the device and the files out of every command.
 //!
 //! So every launch here ends at the latest when the device is looked at again on the host. What
-//! comes after that needs a card, and no test does it yet (TODO(#116)): the comparison in the
-//! container, whose decision `sandbox/launch/recheck.rs` and `sandbox/card.rs` have unit tests of,
-//! and its limit there (`sandbox/look.rs`), which its type demands; the config with the
-//! real device and the driver's files (`tests/oci.rs` has it with a file in the device's place); an
-//! engine that ends as soon as it is started; and one that never gets ready, whose session's answer
-//! names the card.
+//! comes after that needs a card: `tests/card_rows.rs`, by hand (`tests/oci.rs` has the config that
+//! podman writes, with a file in the device's place). No test does these yet (TODO(#116)): the limit
+//! of the look in the container (`sandbox/look.rs`), which its type demands; an engine that ends as
+//! soon as a launch has started it; and one that never gets ready, whose session's answer names the
+//! card.
+//!
+//! Two tests, of the filter and of `/dev/shm`, launch nothing: each starts a container from the
+//! argv of the builder, less the device and the files (`common::card::cardless_argv`).
 //!
 //! The fixture is `common::container`; these tests never skip.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -23,8 +27,10 @@ use sallyd::sandbox::card::{Card, CardError, Looking};
 use sallyd::sandbox::{EngineKind, ImageRef, InstanceClaimError, LaunchError};
 
 mod common;
-use common::card::{DRIVER, made_up};
+use common::Fx;
+use common::card::{DRIVER, cardless_argv, made_up};
 use common::container::*;
+use common::real_engine::image_in;
 
 /// The label of the card's engine image.
 const LABEL: &str = "LABEL sallyport.engine-kind=card\n";
@@ -116,7 +122,7 @@ fn counted(_: &Looking) -> Result<Card, CardError> {
 /// engine never goes on with the processor instead. It is looked for only in a live session, and
 /// never for an engine on the processor, which launches: the control.
 #[test]
-fn a_card_that_cannot_be_used_is_refused_before_anything_is_made() {
+fn rt_gpu_06_a_card_that_cannot_be_used_is_refused_before_anything_is_made() {
     let (dir, _cleanup) = scratch("none");
     rt().block_on(async {
         let x = Lx::with_podman_and_card(|real| cardless_podman(&dir, real), counted);
@@ -376,6 +382,151 @@ async fn slot_is_free(x: &Lx, sid: &str) {
         !matches!(e, LaunchError::Instance(InstanceClaimError::Busy(_))),
         "the slot is not free: {e:?}"
     );
+}
+
+/// The calls to the device that the filter of the card's engine lets through, by hand
+/// (`docs/dev/PROBE_NOTES.md`): each number's whole, in the order the probe goes through them.
+const DEVICE_CALLS: [&str; 19] = [
+    "0xc0044705",
+    "0xc00c4749",
+    "0xc0184709",
+    "0xc0184713",
+    "0xc0184720",
+    "0xc0184736",
+    "0xc018473e",
+    "0xc0204707",
+    "0xc020470d",
+    "0xc0284704",
+    "0xc030470b",
+    "0xc0304718",
+    "0xc038470a",
+    "0xc0384734",
+    "0xc0404702",
+    "0xc0484706",
+    "0xc0484708",
+    "0xc0604710",
+    "0xc068470c",
+];
+
+/// RT-GPU-05, the filter of the engine on the graphics card, as far as it shows without a card: in
+/// a container with that engine's own argv, less the device and the driver's files, `ioctl` is
+/// called on a descriptor that does not exist, where the kernel itself says 9. Of every number of
+/// the device's type exactly the nineteen get that far, and every other one ends in the filter
+/// (38). `0x5410`, which the container's init asks, gets the filter's own 25, and the terminal's
+/// other calls 38. The filter compares the 32 bits that the kernel reads: with a bit above them a
+/// listed number still passes and another one does not. Control, first: the same probe on the host,
+/// with no filter, gets 9 for each of the single calls and 38 for no number of the type.
+#[test]
+fn rt_gpu_05_the_cards_filter_lets_nineteen_calls_of_the_device_through() {
+    const ALL: [(&str, &str); 7] = [
+        ("ioctl 0x5410", "errno=25"),
+        ("ioctl 0x5401", "errno=38"),
+        ("ioctl 0x5412", "errno=38"),
+        ("ioctl 0xc0404702", "errno=9"),
+        ("ioctl 0xc0404703", "errno=38"),
+        ("ioctl 0x7fffffffc0404702", "errno=9"),
+        ("ioctl 0x7fffffffc0404703", "errno=38"),
+    ];
+    rt().block_on(async {
+        let x = Lx::new();
+        let probe = x.f.root.join("probe");
+        probe_binary(&probe);
+        let on_host = |call: &str| {
+            let out = Command::new(&probe).args(call.split(' ')).output().unwrap();
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        for (call, _) in ALL {
+            assert_eq!(on_host(call), "errno=9", "control: {call}");
+        }
+        let every = on_host("ioctls 0x47");
+        let mut lines = every.lines();
+        assert_eq!(lines.next_back(), Some("count 16777216"), "control");
+        assert!(lines.all(|l| l.ends_with(" errno=9")), "control: {every}");
+
+        let argv = cardless_argv(&x, "card-filter");
+        let id = x.create_and_start(argv).await;
+        let inside = |call: &str| {
+            let args: Vec<&str> = [PROBE].into_iter().chain(call.split(' ')).collect();
+            exec_in(&id, &args).1
+        };
+        for (call, want) in ALL {
+            assert_eq!(inside(call).trim(), want, "{call}");
+        }
+        let got = inside("ioctls 0x47");
+        let mut want = DEVICE_CALLS.map(|n| format!("{n} errno=9")).to_vec();
+        want.push("count 19".to_owned());
+        assert_eq!(got.lines().collect::<Vec<_>>(), want);
+    });
+}
+
+/// RT-GPU-14, `/dev/shm`: the driver's library was seen to look for a file there
+/// (`docs/dev/PROBE_NOTES.md`). In a container with the card's engine's own argv, less the device
+/// and the driver's files, that file cannot be made: the place is read-only. Control, first: a file
+/// of that name is made in `/tmp`, which the engine may write to.
+#[test]
+fn rt_gpu_14_the_drivers_injection_file_cannot_be_made() {
+    rt().block_on(async {
+        let x = Lx::new();
+        let argv = cardless_argv(&x, "card-shm");
+        let id = x.create_and_start(argv).await;
+        let make = |folder: &str| {
+            let at = format!("{folder}/cuda_injection_path_shm");
+            exec_in(&id, &["sh", "-c", &format!(": > {at} && [ -f {at} ]")])
+        };
+        let (code, out) = make("/tmp");
+        assert_eq!((code, out.as_str()), (0, ""), "control");
+        let (code, out) = make("/dev/shm");
+        assert_ne!(code, 0, "{out}");
+        assert!(out.contains("Read-only file system"), "{out}");
+    });
+}
+
+/// Of the rows that need the card: the list that `IMAGES` names for them is read by the rules of
+/// `images.lock`, and an image that it does not name is an error, never the installed one. This
+/// starts no container.
+#[test]
+fn an_image_list_of_ones_own_is_read_by_the_same_rules() {
+    let x = Fx::new();
+    let list = x.root.join("own-images");
+    let line = |key: &str, digit: &str| {
+        let digest = digit.repeat(64);
+        format!("{key}=localhost/sallyport-{key}@sha256:{digest}\n")
+    };
+    let write = |text: &str, mode: u32| {
+        std::fs::write(&list, text).unwrap();
+        std::fs::set_permissions(&list, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let find = |kind| image_in(kind, Some(&list));
+    let refusal = |kind| find(kind).unwrap_err();
+    assert!(refusal(EngineKind::Card).contains("does not exist"));
+
+    let commit = sally_core::model::ENGINE_COMMIT;
+    let (processor, card) = (line("inference", "a"), line("inference-gpu", "b"));
+    let whole = format!("{processor}{card}engine_commit={commit}\n");
+    write(&whole, 0o600);
+    for (kind, line) in [
+        (EngineKind::Processor, &processor),
+        (EngineKind::Card, &card),
+    ] {
+        let found = find(kind).unwrap();
+        let named = line.trim_end().split_once('=').unwrap().1;
+        assert_eq!(found.image().as_str(), named);
+        assert_eq!(found.commit().unwrap().as_str(), commit);
+    }
+
+    write(&processor, 0o600);
+    assert!(refusal(EngineKind::Card).contains("names no image for Card"));
+    write(&card, 0o600);
+    assert!(refusal(EngineKind::Processor).contains("names no image for Processor"));
+    assert!(refusal(EngineKind::Card).contains("engine_commit must be"));
+    write(&whole.replace(commit, &"c".repeat(40)), 0o600);
+    assert!(refusal(EngineKind::Card).contains("engine_commit must be"));
+    write("inference-gpu=somewhere/else\n", 0o600);
+    assert!(refusal(EngineKind::Card).contains("line 1"));
+    write(&whole, 0o622);
+    assert!(refusal(EngineKind::Card).contains("writable by group or others"));
+    let relative = image_in(EngineKind::Card, Some(Path::new("own-images")));
+    assert!(relative.unwrap_err().contains("absolute"));
 }
 
 /// A digest-pinned image that is not in local storage.

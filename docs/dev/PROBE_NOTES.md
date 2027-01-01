@@ -1501,7 +1501,9 @@ helper for containers was not used.
 - **The smallest list is five files:** `libdxcore.so` and `libcuda.so.1` from `/usr/lib/wsl/lib`;
   `libcuda.so.1.1`, `nvcubins.bin` and `libnvdxgdmal.so.1` from the driver's folder. Without
   `libnvdxgdmal.so.1` no card is found. `libcuda_loader.so` is never opened: the engine answers
-  without it, and with an empty file in its place.
+  without it, and with an empty file in its place. Each of the five has the same device, inode and
+  size inside a container as outside (2026-12-30, five binds `ro,nosuid,nodev`, with the default
+  user map and with `keep-id`).
 - **One file missing or empty** (each of the five, both ways), or no device: with `--device CUDA0`
   the engine ends before it is ready (status 1 or 127; without `nvcubins.bin` it crashes, 139) and
   answers nothing. Without `--device CUDA0`, the same start with no device or an empty
@@ -1521,6 +1523,19 @@ helper for containers was not used.
   with 25: the same three answers, byte for byte, as without it. Calls that the driver knows and
   answers with 14 when they carry no argument (`LX_DXQUERYCLOCKCALIBRATION`, `LX_DXENUMADAPTERS2`)
   get 38 under it. A listed number with the upper 32 bits set still passes, as in the kernel.
+- **The same filter over longer work** (2026-12-31, the device by the `--mount` above, 8
+  processors, a memory limit of 3.7 GiB, chats streamed with tools; each run without the filter and
+  with it): a chat to the end of a context of 8192 and one to the end of 32,768; a prompt longer
+  than the context (400), a schema of an unknown type (500) and a chat after both; a client that
+  leaves after 40 pieces, and a chat after it; two chats with ten idle minutes between them; a card
+  that a second engine holds nearly full (15.5 to 15.7 of 16.3 GB), from before the start and from
+  the middle of a run. Each time the same statuses, the same text and the same 19 numbers on the
+  device, and no call on it failed. After a `SIGKILL` 18 of them, since `0xc0184720` comes only at
+  an orderly end; the card's memory was back within 15 s, the bound of that look and not the time it
+  took (0.3 s below; RT-GPU-10 wants it within 5 s).
+- **Two of the 19 refused, one at a time** (0x3e, which lists every adapter, and 0x0d): the engine
+  finds no card and ends at its start, status 1. So both stay in the list.
+- **A card that is nearly full** did not refuse the engine: Windows makes room.
 - **What the driver's libraries look for and did not find in the image:** `/.nv/` (settings and a
   compute cache, below `HOME`, which is `/`),
   `/etc/nvidia/nvidia-application-profiles-rc` and `.d`,

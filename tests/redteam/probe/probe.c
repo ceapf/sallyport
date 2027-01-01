@@ -1,9 +1,9 @@
 /*
  * Red-team syscall probe (RT-NET-01, RT-NET-08, RT-NET-12, RT-NET-14, RT-FS-17, RT-FS-24,
- * RT-FS-27, RT-AG-09). Test-only: built at test time with `cc -static`, copied into the throwaway
- * test image, never linked into or shipped with any Sallyport binary or release image
- * (CONTRIBUTING.md, exception to the no-unsafe rule). RT-FS-24's and RT-FS-27's controls also run
- * it on the host, with no filter. Keep it one small file.
+ * RT-FS-27, RT-AG-09, RT-GPU-05). Test-only: built at test time with `cc -static`, copied into the
+ * throwaway test image, never linked into or shipped with any Sallyport binary or release image
+ * (CONTRIBUTING.md, exception to the no-unsafe rule). The controls of RT-FS-24, RT-FS-27 and
+ * RT-GPU-05 also run it on the host, with no filter. Keep it one small file.
  *
  *   probe socket <family> <type> <protocol>   socket(2), with all 64 bits of each number as given
  *   probe socketpair <family> <type> <protocol>
@@ -41,10 +41,18 @@
  *                                             whether the kernel says that it dumped its memory,
  *                                             and whether the process may be dumped at all, as
  *                                             "signal=<n> dumped=<0|1> dumpable=<n>"
+ *   probe ioctl <number> [<path>]             ioctl(2) of <number>, up to 63 bits as given and
+ *                                             without an argument, on descriptor -1 or on <path>
+ *                                             opened for reading and writing ("open errno=<n>" when
+ *                                             that failed)
+ *   probe ioctls <type>                       the same, on descriptor -1, for each of the 16777216
+ *                                             numbers whose type byte is <type>; prints "count <n>"
+ *                                             of those that did not answer 38, and each as
+ *                                             "<number> errno=<n>" up to the 64th
  *
  * Numbers are decimal or 0x-hex. Prints "ok" or "errno=<n>" (send: "sent", "socket errno=<n>" or
- * "sendto errno=<n>"; setsockopt: "socket errno=<n>" when socket(2) failed; crash: see above) and
- * exits 0 or 1; usage errors exit 2.
+ * "sendto errno=<n>"; setsockopt: "socket errno=<n>" when socket(2) failed; crash and ioctls: see
+ * above) and exits 0 or 1; usage errors exit 2.
  */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -285,6 +293,32 @@ static int crash(void) {
     return 0;
 }
 
+/* `probe ioctl`: through syscall(2), so that no bit of the number is cut off before the filter sees
+ * it. A number the filter lets through ends on the descriptor, with 9. */
+static long bare_ioctl(long fd, long number) {
+    return syscall(SYS_ioctl, fd, number, 0L);
+}
+
+/* `probe ioctls`: see above. */
+static int every_ioctl(long type) {
+    unsigned long count = 0;
+    if (type < 0 || type > 0xff) {
+        fprintf(stderr, "bad type: %ld\n", type);
+        return 2;
+    }
+    for (long high = 0; high <= 0xffff; high++) {
+        for (long low = 0; low <= 0xff; low++) {
+            long number = high << 16 | type << 8 | low;
+            int answer = bare_ioctl(-1, number) < 0 ? errno : 0;
+            if (answer != ENOSYS && ++count <= 64) {
+                printf("0x%08lx errno=%d\n", (unsigned long)number, answer);
+            }
+        }
+    }
+    printf("count %lu\n", count);
+    return 0;
+}
+
 static void step(const char *what, long rc) {
     if (rc < 0) {
         printf("%s errno=%d\n", what, errno);
@@ -403,11 +437,23 @@ int main(int argc, char **argv) {
     if (argc == 2 && strcmp(argv[1], "crash") == 0) {
         return crash();
     }
+    if (argc == 3 && strcmp(argv[1], "ioctl") == 0) {
+        return report(bare_ioctl(-1, num(argv[2])));
+    }
+    if (argc == 4 && strcmp(argv[1], "ioctl") == 0) {
+        int fd = open(argv[3], O_RDWR | O_CLOEXEC);
+        step("open", fd);
+        return report(bare_ioctl(fd, num(argv[2])));
+    }
+    if (argc == 3 && strcmp(argv[1], "ioctls") == 0) {
+        return every_ioctl(num(argv[2]));
+    }
     fprintf(stderr, "usage: probe socket|socketpair <family> <type> <protocol>"
                     " | unshare|clone|clone3 <flags> | syscall <name> [<first>] | mqueue"
                     " | connect|send <family> <type> <protocol> <address> <port>"
                     " | listen <path> [handoff] | pass <path> <seconds>"
                     " | setsockopt <family> <type> <level> <option>"
-                    " | rlimit setrlimit|prlimit64 <limit> [<value>] | crash\n");
+                    " | rlimit setrlimit|prlimit64 <limit> [<value>] | crash"
+                    " | ioctl <number> [<path>] | ioctls <type>\n");
     return 2;
 }

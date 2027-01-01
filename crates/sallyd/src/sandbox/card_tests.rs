@@ -245,7 +245,7 @@ fn a_mount_is_one_of_its_own_and_of_the_type_wanted() {
 }
 
 #[test]
-fn only_an_owner_named_may_own_it_and_nobody_else_write_it() {
+fn rt_gpu_07_only_an_owner_named_may_own_it_and_nobody_else_write_it() {
     let (_s, root) = place("owned");
     let mut st = rustix::fs::stat(&root).unwrap();
     st.st_uid = 0;
@@ -288,11 +288,13 @@ fn a_whole_host_gives_its_five_files_in_order() {
     }
 }
 
-/// Every folder from `/` down is looked at before anything in the driver's folder is.
+/// Every folder from `/` down is looked at before anything in the driver's folder is. Control,
+/// first: the whole host is taken.
 #[test]
-fn a_folder_above_that_others_own_or_write_is_refused() {
+fn rt_gpu_07_a_folder_above_that_others_own_or_write_is_refused() {
     let (_s, root) = place("above");
     let (lib, drivers) = host(&root);
+    driver_at(&root, &us()).expect("control");
     std::fs::remove_file(lib.join(LIB_FILES[0])).unwrap();
     // Under root alone the first folder that is not root's is named, not the missing file.
     let first = root
@@ -380,10 +382,11 @@ fn other_files_and_folders_do_not_matter() {
 }
 
 #[test]
-fn two_whole_folders_are_refused_also_when_one_has_a_bad_name() {
+fn rt_gpu_06_two_whole_folders_are_refused_also_when_one_has_a_bad_name() {
     for second in ["drv.2", "drv 2"] {
         let (_s, root) = place("two");
         let (_, drivers) = host(&root);
+        driver_at(&root, &us()).expect("control");
         folder(&drivers, second, &DRIVER_FILES);
         let said = driver_said(driver_at(&root, &us()));
         assert!(
@@ -397,9 +400,10 @@ fn two_whole_folders_are_refused_also_when_one_has_a_bad_name() {
 
 /// A name that is a link counts: the folder is whole, and the file is refused for what it is.
 #[test]
-fn a_link_among_the_files_counts_and_is_refused() {
+fn rt_gpu_07_a_link_among_the_files_counts_and_is_refused() {
     let (_s, root) = place("link");
     let (_, drivers) = host(&root);
+    driver_at(&root, &us()).expect("control");
     let bins = drivers.join("drv.1/nvcubins.bin");
     std::fs::remove_file(&bins).unwrap();
     symlink("libcuda.so.1.1", &bins).unwrap();
@@ -530,7 +534,7 @@ fn a_refusal_names_eight_folders_and_counts_the_rest() {
 }
 
 #[test]
-fn a_file_is_regular_readable_and_nobody_else_s_to_write() {
+fn rt_gpu_07_a_file_is_regular_readable_and_nobody_else_s_to_write() {
     let (_s, root) = place("take");
     let here = walk(&root).unwrap().last;
     let said = |name: &str| driver_said(take(&here, name, &us()));
@@ -754,7 +758,7 @@ fn a_file_without_a_hash_is_refused_by_its_path() {
 
 /// The order: the device, the first mount, the second, then what is behind them.
 #[test]
-fn what_leaves_wsl_unproven_is_named_before_the_driver() {
+fn rt_gpu_06_what_leaves_wsl_unproven_is_named_before_the_driver() {
     let good = Places {
         device: Path::new("/dev/null"),
         lib: Folder {
@@ -937,7 +941,7 @@ async fn a_launch_asks_for_the_cards_own_device() {
 /// refused, and so is new content in the same file, of the same length or another; a link to the
 /// file that was checked; a folder; nothing at all. Control: untouched, all five pass.
 #[test]
-fn a_driver_file_that_changed_after_its_check_is_refused() {
+fn rt_gpu_15_a_driver_file_that_changed_after_its_check_is_refused() {
     let whole = |tag: &str| {
         let (s, root) = place(tag);
         host(&root);

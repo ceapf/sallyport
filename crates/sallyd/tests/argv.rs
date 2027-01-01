@@ -418,7 +418,7 @@ const NO_MOUNT: &str = "podman option --mount is not allowed here";
 /// source or target; and `--device`, beside it and in its place, whatever its value. Control: the
 /// builder's argv passes.
 #[test]
-fn the_cards_engine_has_the_one_device_by_the_one_mount() {
+fn rt_gpu_03_the_cards_engine_has_the_one_device_by_the_one_mount() {
     let f = Fx::new();
     let (a, policy) = card_base(&f);
     check_argv(&a, &policy).unwrap();
@@ -483,7 +483,7 @@ fn the_cards_engine_has_the_one_device_by_the_one_mount() {
 /// It has all five files, each read-only at its own path. Refused: a file missing, writable,
 /// elsewhere, or a sixth. Control: the builder's argv passes.
 #[test]
-fn the_cards_engine_has_the_five_files_exactly() {
+fn rt_gpu_03_the_cards_engine_has_the_five_files_exactly() {
     let f = Fx::new();
     let (a, policy) = card_base(&f);
     check_argv(&a, &policy).unwrap();
@@ -506,6 +506,48 @@ fn the_cards_engine_has_the_five_files_exactly() {
     }
     let sixth = "/usr/lib/wsl/lib/nvidia-smi:/usr/lib/wsl/lib/nvidia-smi:ro,nosuid,nodev,bind";
     assert_forbidden(&with(&a, &["-v", sixth]), &policy, "a sixth file");
+}
+
+/// The processor's engine takes nothing of the card's: its argv is refused with the device, with a
+/// file of the driver, with a library path, with the card's filter in place of its own or beside
+/// it, and with the card's command. Control, first: the builder's argv passes, and each of these but
+/// the library path is what the card's own argv holds.
+#[test]
+fn rt_gpu_11_the_processors_argv_takes_nothing_of_the_cards() {
+    let f = Fx::new();
+    let (a, policy) = inference_base(&f);
+    check_argv(&a, &policy).expect("control");
+    let (card, _) = card_base(&f);
+    let of_card = |want: &str| -> String {
+        let found = card.iter().find(|t| t.contains(want) && !a.contains(t));
+        found
+            .unwrap_or_else(|| panic!("control: the card's argv holds {want}"))
+            .clone()
+    };
+
+    let device = with(&a, &["--mount", &of_card("/dev/dxg")]);
+    assert_forbidden_by(&device, &policy, "the device", NO_MOUNT);
+    for path in DRIVER {
+        // Its reason names the file, so it is not another rule's.
+        let e = check_argv(&with(&a, &["-v", &of_card(path)]), &policy).unwrap_err();
+        assert!(e.to_string().contains(path), "{path}: {e}");
+    }
+    let library = with(&a, &["--env", "LD_LIBRARY_PATH=/usr/lib/wsl/lib"]);
+    let why = "--env LD_LIBRARY_PATH is not allowed for this role";
+    assert_forbidden_by(&library, &policy, "a library path", why);
+
+    let filter = of_card("seccomp=");
+    let why = format!("--security-opt {filter} is not allowed");
+    let own = a.iter().find(|t| t.starts_with("seccomp=")).unwrap();
+    let replaced = replacing(&a, own, &[&filter]);
+    assert_forbidden_by(&replaced, &policy, "the card's filter", &why);
+    let beside = with(&a, &["--security-opt", &filter]);
+    assert_forbidden_by(&beside, &policy, "both filters", &why);
+
+    let image = |argv: &[String]| argv.iter().position(|t| t.contains("@sha256:")).unwrap();
+    let command = [&a[..=image(&a)], &card[image(&card) + 1..]].concat();
+    let e = check_argv(&command, &policy).unwrap_err().to_string();
+    assert!(e.contains("command must be the fixed one"), "{e}");
 }
 
 /// A policy for the card names those five files and no other, whatever the builder was given: a
@@ -1713,8 +1755,10 @@ fn barred_options(command: &[String]) -> Vec<&str> {
 /// CPUs. The builder's argv ends in exactly these words after the image, and they are the
 /// command ARCHITECTURE §3.3 shows, with this launch's context and threads put in. No option
 /// that serves other models, writes slots to disk or turns the web interface on is among them.
-/// Control, in-test: the same scan finds each such option once it is spliced in, alone or with
-/// its value in the same word.
+/// RT-GPU-14: the command on the graphics card is this one with the words that place the model
+/// there, by hand too.
+/// Control, in-test: the same scan finds each such option once it is spliced in, alone or with its
+/// value in the same word.
 #[test]
 fn rt_sup_03_the_engines_command_is_the_one_written_by_hand() {
     const BY_HAND: &str = "llama-server --host /run/sallyport/infer.sock \
@@ -1728,6 +1772,14 @@ fn rt_sup_03_the_engines_command_is_the_one_written_by_hand() {
     let a = inference_argv(&f.common, &spec).unwrap();
     let image = a.iter().position(|x| x == spec.image.as_str()).unwrap();
     assert_eq!(a[image + 1..], by_hand, "the builder's command");
+
+    let placed = "-ngl all --device CUDA0 --split-mode none --fit off";
+    let on_card = BY_HAND.replace("-ngl 0", placed);
+    let on_card: Vec<&str> = on_card.split_whitespace().collect();
+    let spec = on_the_card(&f);
+    let a = inference_argv(&f.common, &spec).unwrap();
+    let image = a.iter().position(|x| x == spec.image.as_str()).unwrap();
+    assert_eq!(a[image + 1..], on_card, "the card's command");
 
     let doc = include_str!("../../../docs/ARCHITECTURE.md");
     let shown: Vec<&str> = doc.split("\n  llama-server ").skip(1).collect();

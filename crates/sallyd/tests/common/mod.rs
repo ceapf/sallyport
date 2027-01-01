@@ -18,6 +18,7 @@ pub mod intercept;
 pub mod locks;
 pub mod model;
 pub mod plant;
+pub mod real_engine;
 pub mod search;
 pub mod served;
 pub mod steps;

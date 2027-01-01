@@ -226,7 +226,7 @@ mod tests {
 
     /// But for `ioctl` the card's filter is the processor's, rule for rule and in the same order.
     #[test]
-    fn the_cards_filter_differs_from_the_processors_in_ioctl_alone() {
+    fn rt_gpu_11_the_cards_filter_differs_from_the_processors_in_ioctl_alone() {
         let without = |kind: EngineKind| -> Vec<Value> {
             rules((Role::Inference, kind))
                 .into_iter()

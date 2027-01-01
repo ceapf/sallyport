@@ -12,12 +12,17 @@ publish.workspace = true
 workspace = true
 
 [features]
-# Builds tests/engine_rows.rs, which needs the bundled engine and a model (`make engine-rows`).
+# Builds tests/engine_rows.rs, which needs the bundled engine and a model (`make engine-rows`), and
+# tests/card_rows.rs, which needs the graphics card too (`make redteam-gpu`).
 # It changes nothing in src/ (`make lint` checks that its name is not there).
 engine-rows = []
 
 [[test]]
 name = "engine_rows"
+required-features = ["engine-rows"]
+
+[[test]]
+name = "card_rows"
 required-features = ["engine-rows"]
 
 [dependencies]
