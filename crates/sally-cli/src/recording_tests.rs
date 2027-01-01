@@ -57,6 +57,10 @@ impl Scratch {
         std::fs::read_to_string(self.0.join("bin/args")).unwrap_or_default()
     }
 
+    pub(crate) fn folder(&self) -> &Path {
+        &self.0
+    }
+
     pub(crate) fn config(&self) -> PathBuf {
         self.0.join("conf/config.toml")
     }
@@ -456,43 +460,76 @@ fn without_the_program_nothing_is_asked_and_nothing_is_made() {
     assert_eq!(s.names(), ["conf"]);
 }
 
+/// The `Debug` of a key file names it and says that more was left out: none of its bytes are there,
+/// as text or as numbers.
+#[test]
+fn a_key_files_bytes_are_not_in_its_debug() {
+    let s = Scratch::new("debug");
+    std::fs::write(s.key(), "zzzz").unwrap();
+    let read = KeyFile::read(&s.key()).unwrap();
+    assert_eq!(read.bytes, b"zzzz", "control");
+    let name = s.key().display().to_string();
+    let want = format!("KeyFile {{ name: {name:?}, .. }}");
+    assert_eq!(format!("{read:?}"), want);
+}
+
 /// What is wrong with the key file is said with its name, and what is wrong with something else
 /// without it. A missing file, one that is no regular file and one that is too large are refused
-/// before the program is started.
+/// before the program is started. The exit code is 1 for what does not fit together, and 2 for what
+/// was not found out.
 #[test]
 fn a_key_file_that_does_not_open_is_refused_by_name() {
     let s = Scratch::new("open");
-    let refused = |path: &Path| {
-        let e = open_with(&s.program(), path, PASS, &[7; 32]).unwrap_err();
+    let open = |path: &Path| KeyFile::read(path)?.open(&s.program(), PASS, &[7; 32]);
+    let refused = |path: &Path, code: u8| {
+        let e = open(path).unwrap_err();
+        assert_eq!(e.exit_code(), code, "{e}");
+        let e = e.to_string();
         let (name, why) = e.split_once(": ").unwrap();
         assert_eq!(name, path.display().to_string());
         why.to_owned()
     };
+    let unread = |path: &Path| refused(path, EXIT_FAILED);
     let link = s.0.join("link");
     std::os::unix::fs::symlink(s.key(), &link).unwrap();
-    assert_eq!(refused(&link), "a symlink is not followed");
-    assert_eq!(refused(&s.0.join("conf")), "not a regular file");
+    assert_eq!(unread(&link), "a symlink is not followed");
+    assert_eq!(unread(&s.0.join("conf")), "not a regular file");
     // A pipe that nobody writes to is not waited for.
     let pipe = s.0.join("pipe");
     let made = std::process::Command::new("mkfifo").arg(&pipe).status();
     assert!(made.unwrap().success());
-    assert_eq!(refused(&pipe), "not a regular file");
-    assert!(refused(&s.0.join("none")).contains("No such file"));
+    assert_eq!(unread(&pipe), "not a regular file");
+    assert!(unread(&s.0.join("none")).contains("No such file"));
     std::fs::write(s.key(), vec![b'x'; MAX_FILE_BYTES + 1]).unwrap();
-    assert_eq!(refused(&s.key()), "is larger than 8192 bytes");
+    assert_eq!(unread(&s.key()), "is larger than 8192 bytes");
     assert_eq!(s.steps(), "");
     // Control: one byte less goes to the program whole.
     std::fs::write(s.key(), vec![b'x'; MAX_FILE_BYTES]).unwrap();
-    assert!(open_with(&s.program(), &s.key(), PASS, &[7; 32]).is_ok());
+    assert!(open(&s.key()).is_ok());
     let given = std::fs::read(s.0.join("bin/open")).unwrap();
     assert_eq!(given.iter().filter(|b| **b == b'x').count(), MAX_FILE_BYTES);
     s.answering("printf '\\002'");
-    assert!(refused(&s.key()).starts_with("the passphrase does not open it"));
+    assert!(refused(&s.key(), EXIT_REFUSED).starts_with("the passphrase does not open it"));
     s.answering("printf '\\003'");
-    assert!(refused(&s.key()).starts_with("it was cut or changed"));
-    s.answering("printf '\\004'");
-    let e = open_with(&s.program(), &s.key(), PASS, &[7; 32]).unwrap_err();
-    assert!(e.starts_with("the locked key was cut or changed"), "{e}");
+    assert!(refused(&s.key(), EXIT_REFUSED).starts_with("it was cut or changed"));
+    for (answer, code, why) in [
+        (
+            "printf '\\004'",
+            EXIT_REFUSED,
+            "the locked key was cut or changed",
+        ),
+        (
+            "printf '\\001'",
+            EXIT_FAILED,
+            "sally-keys did not take the request",
+        ),
+        ("exit 1", EXIT_FAILED, "sally-keys did not answer"),
+    ] {
+        s.answering(answer);
+        let e = open(&s.key()).unwrap_err();
+        assert!(e.to_string().starts_with(why), "{e}");
+        assert_eq!(e.exit_code(), code, "{e}");
+    }
 }
 
 /// The pair is made, but what the user must know could not be shown: no success.

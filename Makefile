@@ -219,7 +219,7 @@ MUTANTS_WIDE_CORE := $(addprefix crates/sally-core/src/,manifest/image.rs manife
                      audit/redact.rs audit/spelling.rs audit/verify.rs audit/writer.rs audit/declared.rs audit/layout.rs \
                      audit/tail.rs audit/fit.rs audit/late.rs audit/unaudited.rs \
                      fsutil.rs fd.rs text.rs paths.rs image_contract.rs \
-                     recording/mod.rs recording/seal.rs recording/open.rs \
+                     recording/mod.rs recording/seal.rs recording/open.rs recording/check.rs \
                      model/mod.rs \
                      model/detect.rs \
                      model/fit.rs \
@@ -267,7 +267,7 @@ MUTANTS_WIDE_SHIM := $(addprefix crates/sally-shim/src/,args.rs end.rs entry.rs 
 MUTANTS_WIDE_CLI := $(addprefix crates/sally-cli/src/,clean.rs client.rs commands.rs approve.rs \
                     secrets.rs local.rs doctor.rs usage.rs drive.rs run.rs consent.rs models.rs chat.rs marked.rs \
                     streams.rs pick.rs agent.rs drill.rs drill/acts.rs drill/folder.rs drill/judge.rs \
-                    recording.rs recording/keys.rs recording/program.rs recording/session.rs)
+                    recording.rs recording/keys.rs recording/program.rs recording/session.rs recording/read.rs)
 # The program that makes and opens the keys for recordings; its main.rs is out. tests/setup.rs, which
 # also runs it behind `sally`, is left out: what it adds is the two together.
 MUTANTS_WIDE_KEYS := $(addprefix crates/sally-keys/src/,keys.rs lib.rs wire.rs)

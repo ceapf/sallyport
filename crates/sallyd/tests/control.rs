@@ -96,6 +96,7 @@ fn control(
     Arc::new(Control::new(ControlParts {
         record: Recorder::of_daemon(audit, AuditLevel::default()),
         sessions: Arc::clone(reg),
+        held: Arc::clone(&x.sessions),
         hub: Arc::clone(hub),
         sessions_dir: Arc::new(open_sessions(&x.f.root.join(DATA)).unwrap()),
         env: Arc::new(x.f.env.clone()),

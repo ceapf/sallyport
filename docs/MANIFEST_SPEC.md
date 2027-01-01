@@ -127,7 +127,9 @@ beside `audit.level: actions`, whose log would not say what the recording holds,
 `secrets` entry. A recorded session needs a model of the library and serves whole replies only: a
 harness of your own that asks for a stream is refused, `no-stream`. The block of a recorded run
 shows the first 16 characters of the SHA-256 of the key it is locked for, as `sally manifest
-summary --model` does: compare them with what the setup printed.
+summary --model` does: compare them with what the setup printed. `sally recording verify` checks
+a recording against the audit log, and `sally recording show` opens it with your private key
+(ARCHITECTURE §4.4).
 
 ### 1.1 Approval gates, acknowledgements, and `[data-can-leave]` (SI-5)
 

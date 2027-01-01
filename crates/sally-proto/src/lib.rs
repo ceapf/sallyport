@@ -555,6 +555,11 @@ pub struct Session {
 pub struct Sessions {
     /// The live sessions, by id.
     pub sessions: Vec<Session>,
+    /// How many sessions `sallyd` holds a place for, listed or not: one that is starting counts,
+    /// and so does one whose containers could not be removed. `sallyd` always sends it; `None` is
+    /// one that does not say, never one that holds none.
+    #[serde(default)]
+    pub held: Option<usize>,
 }
 
 /// `sessions.stop` result: the container is gone and the session released.

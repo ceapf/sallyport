@@ -147,6 +147,13 @@ impl OnTerminal {
         Self::run(f, h, &run, args, ahead, None)
     }
 
+    /// `program` with `args`, a copy of the binary elsewhere, its stdout the terminal too, `columns`
+    /// wide.
+    #[allow(dead_code)] // Not every test binary that includes this module draws from a copy.
+    pub fn spawn_copy_on(f: &Fake, h: &Home, program: &str, args: &[String], columns: u16) -> Self {
+        Self::run(f, h, &[program], args, "", Some(columns))
+    }
+
     /// `program`, whose last word is the binary, with `args`.
     fn run(
         f: &Fake,

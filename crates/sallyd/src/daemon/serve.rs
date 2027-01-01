@@ -511,7 +511,7 @@ async fn serve(
         ids,
         xdg_runtime_dir: dirs.runtime.clone(),
         audit_dir: dirs.paths.audit(),
-        sessions,
+        sessions: Arc::clone(&sessions),
         audit: Arc::clone(&audit),
         limits,
         disk_floor,
@@ -575,6 +575,7 @@ async fn serve(
     let control = Arc::new(Control::new(ControlParts {
         record: Recorder::of_daemon(audit, AuditLevel::default()),
         sessions: registry.clone(),
+        held: sessions,
         hub,
         sessions_dir: Arc::new(sessions_dir),
         env: Arc::new(env),

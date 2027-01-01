@@ -104,7 +104,7 @@ flowchart LR
 | `sally-shim` (separate crate, musl static, std only) | generic relay (AMENDMENTS-01 §3.3) and the workspace and harness containers' entry (§3.3), reading no setting from the environment: `idle` serves its listeners, or none; `run … -- /abs/CMD` starts its listeners, then CMD (absolute, never looked up in `PATH`) as its child with an empty stdin, exits with the child's status, and writes nothing to stdout; each of the relay's own ends, a closed list (a lost listener, more than 100 transient accept failures in a row 50 ms apart, a stalled connect, a thread a connection needs that cannot start (`idle` and `run`), a panic in any thread, caught by a panic hook since `panic = "abort"` cannot be set for one crate) exits 70 in all three modes with one line on stderr, `run` mode killing and reaping the child first (70 is a diagnostic only: a child can exit 70 too, and under `sallyd` nothing reads the status or the line; an end the main thread does not act on within 2 s, and a panic on the main thread, exit at once and leave the child to the container's end; an end at which no further thread can start writes no line, since the last line needs a thread of its own and a direct write to a stalled stderr would block for ever); a relay that never came up (its start not finished: readiness lines written and `run`'s command started) exits 1 (70, below, if a stalled connect to `run`'s output socket held it up), as do `run`'s command whose status could not be read (ECHILD, with SIGCHLD ignored) and stdio mode's other errors, its stdin thread among them; a usage error exits 2; a stop signal reaches the relay alone and is not passed on to the child, which ends with its container (podman-init signals the entry's PID only, PROBE_NOTES; by design, #439); each takes `--listen LOOPBACK_IP:PORT=/abs/sock` (repeatable; `127.0.0.1:3128` → `net.sock`, `127.0.0.1:8080` → `llm.sock`) with one fresh UDS connection per TCP connection, opaque bidirectional copy with fixed 16 KiB buffers, half-close propagated, a read or write error ending only its own direction (after a failed write toward the server the client's bytes are discarded for at most the linger from that write, whether it then sends on, half-closes or goes silent, so a reply in flight is not cut before the linger, #76; a client read error also ends the server-to-client direction), at most `--max-connections` (default 16, shared by all listeners; each costs two threads against the sandbox's `pids` limit, so the default with every listener, `main`, the logger and the watchdog fits half the harness's fixed 128; a workspace relay's value from `runtime.pids` is #421; until then a workspace at its `pids` limit ends on its next connection) live connections, a watchdog that ends the relay (exit 70) when a connect to the server's socket, stdio mode's and `run`'s to its output socket included, is still pending more than five checks (a check a second) after the check it began under (so a stall ends the relay between 5 and 6 s, never before 5 s, and 2 s later when it is `run`'s to its output socket, §3.3; a freeze, however long, adds one check), which happens only when that socket's queue is full (the relay's own connections cannot fill it, #313), diagnostics handed to one logger thread through a queue of 4 lines (a line due while stderr stopped draining is dropped, so no accept loop or connection waits on stderr), and a 30 s linger for a client that never closes, or still sends, after the server finished; a write call toward the client that gets no byte accepted within the linger fails, so a client that stops reading is cut some lingers later, the count being the kernel's, and one that reads again then gets the reply cut short and an EOF (a reset if it had sent bytes the relay never read), left to the relayed protocol's framing (#155); `--stdio /abs/sock` for stdio clients. Parses nothing, holds no policy, listens on IPv4 loopback (127/8) only (`::1` too is refused); `make shim-check` keeps it static and dependency-free | low (dumb, inside the sandbox) |
 | `sally-proto` | Shared request/response types; `ts-rs` generates TypeScript for the UI | no |
 | `sally-keys` (separate crate, a program of its own) | The keys for recording a session's conversation, and the only holder of the `age` library (`deny.toml` and `sally-keys` `tests/alone.rs`: neither `sally` nor `sallyd` has it in its tree). One start does one step, named by its one argument: `make` a key pair, `lock` a session's key to the public half, `open` it with the private half's file and its passphrase. It turns core dumps off and makes itself non-dumpable before it greets, and only then `sally` writes the request; request and answer go over two pipes, at most 20 KiB and 16 KiB, and a refusal is one byte. `sally` starts it from the folder that it runs from itself, by its full path and with an empty environment, and only if nobody but the user and root could have written it, its folder or one above; so it has to be installed beside `sally` | **yes** |
-| `sally` CLI | `doctor`, `manifest validate`, `models …`, `secrets …`, `recording setup`, `sandbox run`, `run`, `chat`, `approvals`, `audit tail\|verify`, `sessions …` | no |
+| `sally` CLI | `doctor`, `manifest validate`, `models …`, `secrets …`, `recording setup\|verify\|show`, `sandbox run`, `run`, `chat`, `approvals`, `audit tail\|verify`, `sessions …` | no |
 
 ## 3. Process and sandbox layout
 
@@ -1219,8 +1219,8 @@ refused, and so is one in the folder of `config.toml`), reads that file back and
 with it, and only then puts the public half into `config.toml` (§3.1, "Trusted files"). If a step up
 to that one fails the file is removed again, or named when it cannot be, so both halves stay or
 neither; a kill in between, Ctrl-C included, can leave the locked file alone, which nothing uses. It
-prints the public half's SHA-256. Only a session whose manifest asks for it is recorded (§4.4), and
-no command opens a recording yet. `audit verify` exits 0 verified, 1 failed verification (a
+prints the public half's SHA-256. Only a session whose manifest asks for it is recorded (§4.4).
+`recording verify ID` and `recording show` read a recording (§4.4). `audit verify` exits 0 verified, 1 failed verification (a
 log with no entries, or one entry and no head, too, unless `--allow-empty`), 2 unreadable; with 0
 it also names the sessions with no recorded end (§7). The
 `doctor.*`, `manifests.*`, `secrets.*` and `audit.*` methods above stay for the UI.
@@ -1629,6 +1629,10 @@ request is `-32000` with `data`
   last entry, with `waiting_for`: its containers not yet confirmed gone, in stop order (absent
   when none is left). An instance its supervisor owns is `sp-infer-<id>`; one it does not own,
   or an abandoned cleanup's, is `sp-probe-infer-<id>` and `sp-infer-<id>`; then the workspace.
+  Beside them it has `held`, always: how many sessions the launcher holds a place for, listed or
+  not. A session is counted from before anything of it is created until its containers are
+  confirmed gone, so one that starts counts, and one whose failed start's containers could not be
+  removed does until `sallyd` ends.
 - `sessions.changes`: needs no manifest, so it serves a live and a stopped session alike, across
   restarts; it trusts only the directory names `sallyd` writes and fails closed on any other
   (`listing-failed`, `session.refuse`). Paths are escaped by `sallyd`.
@@ -1981,7 +1985,29 @@ engine and the harness get the same bytes as without it.
   `record-full` and what was recorded before is whole.
 - *How a cut reads.* After a kill or a power loss the last chat can have its request alone, and
   the last frame can be there in part. Without `session.stop`'s count nothing shows that the end
-  is missing.
+  is missing. A power loss can also leave the file's length and not the last bytes: that reads as a
+  frame that was changed, which it cannot be told from.
+- *How it is read.* By `sally` alone; `sallyd` never opens one. `recording verify ID` needs no
+  secret and no `sallyd`: the whole audit log has to verify and say that the session was recorded,
+  then the file is compared with the session's entries. The first frame that is changed, missing or
+  out of its place is said. The log has the chain with the last frame of each chat, so of a frame
+  that is right in itself and not the log's only the range is said: from after the last frame that
+  an entry confirms to the one that the next entry names. The exit code is then 1, also when the
+  file is gone, or is no regular file or too long for one of `sallyd`'s; it is 2 when the log or
+  the file cannot be read. What is said and is no refusal:
+  frames at the end that no entry names, a part of one after them when no entry names or counts it
+  (a kill or a power loss leaves both), and that nothing counts the frames. The last line is that
+  the recording fits the log, not proven against someone with your account.
+  `recording show ID --key FILE` first does the same, and shows nothing of a recording that is not
+  right. `recording show --file FILE --key FILE` is for another computer: it compares with no log,
+  says so, and shows the frames before the first bad one. Both read the key's file before they ask
+  for the passphrase on the terminal, and `sally-keys` opens the session's key. `sallyd` has to say
+  that no session is there, before the passphrase is asked and again after it: `sessions.list` lists
+  none and its `held` is 0; without a `held` nothing is shown. With `--file` there may be no
+  `sallyd`, and without `XDG_RUNTIME_DIR` none is looked for: one that is not found is taken for
+  none, also beside a sandbox that runs (THREAT_MODEL section 6). A session whose start `sallyd` is
+  still checking, or that begins after the second look, is not noticed. The text is untrusted: all
+  of it is escaped, line ends too, and stands on marked rows, as a harness's output does.
 
 ## 5. Data flows
 

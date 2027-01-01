@@ -9,13 +9,15 @@
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
 use std::path::PathBuf;
 
+use sally_cli::recording::read::{CLAIM, Kept, verify};
+use sally_core::audit::{Actor, AuditWriter, NewEntry, SystemClock};
 use sally_core::config::recording_key_fingerprint;
-use sally_core::manifest::Cpus;
+use sally_core::manifest::{AuditLevel, Cpus};
 use sally_core::model::fit::EngineSize;
 use sally_core::recording::{End, Kind, open};
 use sallyd::llm::engine::Limits;
 use sallyd::recording::{RecordingStart, SessionKey};
-use sallyd::sandbox::EngineKind;
+use sallyd::sandbox::{CleanupSchedule, EngineKind};
 use sallyd::session::{ModelStart, NotAlone, SessionInfo, StartError};
 
 use super::library_model::{engines, stored};
@@ -134,6 +136,41 @@ fn entries(c: &Cx) -> String {
     let all = c.x.events.all().into_iter();
     all.map(|(event, args)| format!("{event} {args}\n"))
         .collect()
+}
+
+/// What `sally recording verify` makes of session `id`, whose entries are all there are so far: its
+/// exit code, and its output with its errors. The log is written anew from `sallyd`'s entries,
+/// with the session's end or without it. The four that `verify` reads of two chats have to name the
+/// session themselves, since each gets its name here.
+fn verified(c: &Cx, id: &str, ended: bool) -> (u8, String) {
+    let wrote = c.x.events.debug();
+    let named = ["session.start", "llm.response", "session.stop"].map(|event| {
+        let named = format!("event: {event:?}, session: Some({id:?})");
+        wrote.iter().filter(|e| e.contains(&named)).count()
+    });
+    assert_eq!(named, [1, 2, 1], "{wrote:#?}");
+    let root = &c.x.f.root;
+    let audit = root.join(if ended { "log-ended" } else { "log-cut" });
+    let mut log = AuditWriter::open(&audit, Box::new(SystemClock)).unwrap();
+    for (event, args) in c.x.events.all() {
+        if ended || event != "session.stop" {
+            let entry = NewEntry::new(Actor::Sallyd, event.as_str());
+            log.append(entry.session(id).args(args), AuditLevel::Full)
+                .unwrap();
+        }
+    }
+    drop(log);
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let kept = Kept {
+        state: &root.join(DATA),
+        audit: &audit,
+    };
+    let mut o = sally_cli::commands::Out {
+        out: &mut out,
+        err: &mut err,
+    };
+    let code = verify(id, kept, &mut o);
+    (code, String::from_utf8([out, err].concat()).unwrap())
 }
 
 /// A create that has to go well: its session's id.
@@ -422,6 +459,15 @@ fn rt_aud_08_a_recorded_session_lives_alone() {
 /// [`engines`] whose podman is the script `body` in the new folder `dir`, which it is given with
 /// the real one's path. `$v` in it is the command that podman is asked for.
 fn engines_over(dir: &Path, body: impl FnOnce(&str, &str) -> String) -> Cx {
+    engines_cleaning(dir, CleanupSchedule::PRODUCTION, body)
+}
+
+/// [`engines_over`] whose failed starts are cleaned up with the pauses of `cleanup`.
+fn engines_cleaning(
+    dir: &Path,
+    cleanup: CleanupSchedule,
+    body: impl FnOnce(&str, &str) -> String,
+) -> Cx {
     let _ = std::fs::remove_dir_all(dir);
     std::fs::create_dir_all(dir).unwrap();
     let wrapped = |real: &Path| {
@@ -440,7 +486,7 @@ fn engines_over(dir: &Path, body: impl FnOnce(&str, &str) -> String) -> Cx {
     cx_logging(
         test_image(),
         |x| {
-            *x = Lx::with_podman(wrapped);
+            *x = Lx::with_podman_and_cleanup(wrapped, cleanup);
             x.events.clone()
         },
         Some(as_engine(engine_image("valid"))),
@@ -512,6 +558,62 @@ fn rt_aud_08_a_recorded_session_does_not_start_beside_what_a_failed_start_left()
     });
 }
 
+/// What `sally recording show` asks for: `sessions.list` counts what it does not list, a session
+/// whose container is still being created, and one whose start failed and whose container is there
+/// after the last try to remove it. Control: in-test, the count is 0 before a session and once it
+/// has ended, and 1 while it is listed.
+#[test]
+fn rt_aud_08_a_list_counts_the_sessions_that_it_does_not_name() {
+    /// Ten tries, about 7 s each, on a machine that has other tests to run.
+    const LAST_TRY: Duration = Duration::from_secs(300);
+    const SHORT: CleanupSchedule = CleanupSchedule::with_pauses([Duration::from_millis(100); 9]);
+    let (dir, _cleanup) = scratch("counts");
+    rt().block_on(async {
+        let c = engines_cleaning(&dir, SHORT, |at, _| {
+            format!(
+                "if [ \"$v\" = create ] && [ -e '{at}/park' ]; then : >'{at}/parked'\n\
+                 while [ -e '{at}/park' ]; do sleep 0.1; done; fi\n\
+                 if [ -e '{at}/stuck' ]; then case \"$v\" in start|kill|rm) exit 125 ;; esac; fi"
+            )
+        });
+        let none = json!({"sessions": [], "held": 0});
+        let one = json!({"sessions": [], "held": 1});
+        let mut w = c.connect();
+        assert_eq!(list(&mut w).await, none, "control");
+
+        std::fs::write(dir.join("park"), b"").unwrap();
+        let mut other = c.connect();
+        let (id, ()) = tokio::join!(created(&mut other, json!({"manifest": HEADER})), async {
+            until_done(&c.x, "a create", || dir.join("parked").exists()).await;
+            assert_eq!(list(&mut w).await, one, "while it is created");
+            std::fs::remove_file(dir.join("park")).unwrap();
+        });
+        let listed = list(&mut w).await;
+        assert_eq!(listed["sessions"][0]["id"], *id, "control: {listed}");
+        assert_eq!(listed["held"], 1, "{listed}");
+        stopped(&mut w, &id).await;
+        assert_eq!(list(&mut w).await, none, "control: once it has ended");
+
+        std::fs::write(dir.join("stuck"), b"").unwrap();
+        let r = w.call("sessions.create", json!({"manifest": HEADER})).await;
+        assert!(r.get("error").is_some(), "{r}");
+        let end = std::time::Instant::now() + LAST_TRY;
+        while all(&c, "sandbox.cleanup_abandoned").is_empty() {
+            assert!(std::time::Instant::now() < end, "the last try");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(c.x.listed(), "control: its container is there");
+        assert_eq!(list(&mut w).await, one, "after the last try");
+        std::fs::remove_file(dir.join("stuck")).unwrap();
+        c.x.assert_no_crash();
+    });
+}
+
+/// The result of `sessions.list`.
+async fn list(w: &mut Wire) -> Value {
+    w.call("sessions.list", json!({})).await["result"].clone()
+}
+
 /// A session whose recording's file cannot be made does not start: something has its name already,
 /// and that is left as it is. The workspace is removed, and there is no `session.start`. The next
 /// recorded session starts, so the failed one has given its place back.
@@ -554,8 +656,9 @@ fn rt_aud_08_a_session_whose_recording_cannot_be_made_does_not_start() {
 
 /// Two chats of a harness, whose file has the request as the engine was sent it and the engine's
 /// answer as it came, with the reasoning that the harness did not get; the log names each chat's
-/// two frames with the chain up to them, and `session.stop` the count and the chain's end. The
-/// file is the user's alone, stays after the stop, and no container of the session has it or a
+/// two frames with the chain up to them, and `session.stop` the count and the chain's end. From
+/// these entries `sally recording verify` finds the file whole and every frame named. The file is
+/// the user's alone, stays after the stop, and no container of the session has it or a
 /// folder above it. Neither the file nor an entry has the session's key. Controls: in-test, the
 /// workspace does see the staged folder beside the file, the file has the locked copy and an entry
 /// its SHA-256, and the same session without the setting has no file and no word of one in its
@@ -640,6 +743,16 @@ fn rt_aud_08_a_recorded_chat_is_in_the_file_as_the_log_says() {
         assert_ne!(told[0]["chain"], told[1]["chain"]);
         let stop = all(&c, "session.stop").pop().unwrap();
         assert_eq!(stop["recorded"], json!({"frames": 4, "chain": chain}));
+        // `sally` finds the file where it is, and reads in these entries what it compares. Without
+        // the session's end the two chats' entries alone have to name every frame.
+        let whole = format!("session {id}: 4 frames, each whole and in its place\n");
+        assert_eq!(verified(&c, &id, true), (0, format!("{whole}{CLAIM}\n")));
+        let cut = "the audit log has no end of this session: it still runs, or its end was cut, \
+                   and frames can be missing at the end\n";
+        assert_eq!(
+            verified(&c, &id, false),
+            (0, format!("{whole}{cut}{CLAIM}\n"))
+        );
         // Only the owner's key opens it: nothing of the chats is in the file as text, and the
         // session's key is in neither the file nor an entry, raw or in hex.
         let bytes = std::fs::read(&at).unwrap();

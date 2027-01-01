@@ -81,6 +81,12 @@ fn resummed(mut file: Vec<u8>, from: usize) -> Vec<u8> {
     file
 }
 
+/// The size that the writer and the reader of a recording hold it to, in bytes.
+#[test]
+fn a_recording_has_at_most_64_mib() {
+    assert_eq!(MAX_FILE, 67_108_864);
+}
+
 /// Both halves agree with the other implementation, to the byte.
 #[test]
 fn the_fixed_file_is_what_is_sealed_and_opens() {

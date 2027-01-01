@@ -7,9 +7,7 @@ use std::path::{Path, PathBuf};
 
 use rustix::fs::{Mode, OFlags, Stat, fstat, lstat};
 use sally_core::fd;
-
-/// Its name in the session's folder.
-pub(crate) const FILE: &str = "record";
+use sally_core::recording::FILE_NAME;
 
 /// Why the file cannot be gone on with.
 #[derive(Debug, thiserror::Error)]
@@ -45,7 +43,7 @@ impl RecordFile {
     /// # Errors
     /// [`FileError`]; a name that is taken, by a link too, is one.
     pub(super) fn create(session: &Path, header: &[u8]) -> Result<Self, FileError> {
-        let path = session.join(FILE);
+        let path = session.join(FILE_NAME);
         let flags = OFlags::WRONLY
             .union(OFlags::CREATE)
             .union(OFlags::EXCL)

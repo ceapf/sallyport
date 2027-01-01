@@ -2,7 +2,8 @@
 //! sealed with, and the chain that the audit log holds of it. Bytes in, bytes out: no file is
 //! opened here and no clock is read.
 //!
-//! `sallyd` seals ([`seal`]) and never opens; `sally` opens ([`open`]). Both halves stand here, so
+//! `sallyd` seals ([`seal`]) and never opens; `sally` opens ([`open`]) and compares a file with
+//! what the log says of it ([`check`]). Both halves stand here, so
 //! that they cannot drift apart: a recording that does not open is found only when somebody needs
 //! it.
 //!
@@ -29,6 +30,7 @@
 //! changed. They are no proof against someone who writes them anew: the log's chain is, for as
 //! long as the log itself stands.
 
+pub mod check;
 pub mod open;
 pub mod seal;
 
@@ -36,8 +38,12 @@ use ring::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey};
 use ring::hkdf::{HKDF_SHA256, Salt};
 use sha2::{Digest as _, Sha256};
 
+/// The file's name in its session's folder.
+pub const FILE_NAME: &str = "record";
 /// How the file begins.
 pub const MAGIC: &[u8; 20] = b"sallyport recording\n";
+/// The most bytes of a whole recording: `sallyd` writes no more, and `sally` reads no more.
+pub const MAX_FILE: u64 = 64 * 1024 * 1024;
 /// The number of this format.
 pub const FORMAT: u16 = 1;
 /// The longest session id.

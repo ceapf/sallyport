@@ -166,7 +166,17 @@ struct Chain {
 /// # Errors
 /// [`VerifyError`] naming the first bad `seq`; never includes log text.
 pub fn verify(dir: &Path) -> Result<VerifyReport, VerifyError> {
-    verify_with(dir, || read_head(dir))
+    verify_seeing(dir, &mut |_| {})
+}
+
+/// [`verify`], which gives each entry to `see` once its own hash and its place in the chain are
+/// right. What was seen counts only if the whole verifies: what comes after an entry can still
+/// show that the log was changed.
+///
+/// # Errors
+/// As for [`verify`].
+pub fn verify_seeing(dir: &Path, see: &mut dyn FnMut(&Entry)) -> Result<VerifyReport, VerifyError> {
+    verify_with(dir, see, || read_head(dir))
 }
 
 /// The head file of `dir`, its errors as [`VerifyError`]s.
@@ -174,10 +184,11 @@ fn read_head(dir: &Path) -> Result<Option<Head>, VerifyError> {
     Head::read(dir).map_err(|k| fail(0, k, HEAD_FILE, None))
 }
 
-/// [`verify`], with the head read again after the walk taken from `reread`: a test moves the
+/// [`verify_seeing`], with the head read again after the walk taken from `reread`: a test moves the
 /// head there, as a writer appending during the walk would.
 fn verify_with(
     dir: &Path,
+    see: &mut dyn FnMut(&Entry),
     reread: impl FnOnce() -> Result<Option<Head>, VerifyError>,
 ) -> Result<VerifyReport, VerifyError> {
     let head = read_head(dir)?;
@@ -201,7 +212,7 @@ fn verify_with(
             .file_name()
             .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
         let last_file = i + 1 == files.len();
-        walk_file(path, &name, last_file, head.as_ref(), &mut chain)?;
+        walk_file(path, &name, last_file, head.as_ref(), &mut chain, see)?;
     }
     let last_seq = chain.next_seq.saturating_sub(1);
     let end = End {
@@ -228,6 +239,7 @@ fn walk_file(
     last_file: bool,
     head: Option<&Head>,
     chain: &mut Chain,
+    see: &mut dyn FnMut(&Entry),
 ) -> Result<(), VerifyError> {
     let is_file = std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file());
     let Some(file) = is_file.then(|| File::open(path).ok()).flatten() else {
@@ -270,6 +282,7 @@ fn walk_file(
             ));
         }
         chain.open.see(&entry);
+        see(&entry);
         chain.before = std::mem::replace(&mut chain.prev_hash, entry.hash);
         chain.next_seq = chain.next_seq.saturating_add(1);
     }
@@ -433,7 +446,7 @@ mod tests {
         let dir = &gone.0;
         let again = |seq: u64, hash: &str| {
             let moved = head(seq, hash);
-            verify_with(dir, move || Ok(Some(moved)))
+            verify_with(dir, &mut |_| {}, move || Ok(Some(moved)))
         };
         assert_eq!(again(4, &h[3]).unwrap().head, HeadStatus::LogAhead);
         assert_eq!(again(5, &h[4]).unwrap().head, HeadStatus::Current);
@@ -443,6 +456,31 @@ mod tests {
         // Read for real, the head still names the second entry.
         let e = verify(dir).unwrap_err();
         assert_eq!((e.kind, e.seq), (VerifyErrorKind::PastHead, 4));
+    }
+
+    /// Each entry is given in its order, and none that is not in the chain: a changed one ends the
+    /// walk before it is.
+    #[test]
+    fn what_is_seen_is_in_the_chain() {
+        let (gone, h) = lagging_log("seen");
+        let last = head(5, &h[4]);
+        std::fs::write(gone.0.join(HEAD_FILE), last.line()).unwrap();
+        let seen = || {
+            let mut seen = Vec::new();
+            let r = verify_seeing(&gone.0, &mut |e| seen.push(e.hash.clone()));
+            (r.is_ok(), seen)
+        };
+        assert_eq!(seen(), (true, h.clone()));
+        let (_, path) = list_log_files(&gone.0).unwrap().pop().unwrap();
+        let log = std::fs::read_to_string(&path).unwrap();
+        let mut lines: Vec<_> = log.lines().map(str::to_owned).collect();
+        // One gone: the next one is right in itself, and not in its place.
+        let without = [&lines[..2], &lines[3..]].concat();
+        std::fs::write(&path, without.join("\n") + "\n").unwrap();
+        assert_eq!(seen(), (false, h[..2].to_vec()));
+        lines[3] = lines[3].replace("tool.run", "tool.ran");
+        std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+        assert_eq!(seen(), (false, h[..3].to_vec()));
     }
 
     /// `event` of session `n`, as the walk sees it: only the fields it reads for this are real.

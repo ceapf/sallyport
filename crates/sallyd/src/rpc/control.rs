@@ -69,6 +69,9 @@ pub struct ControlParts<S> {
     pub record: Recorder,
     /// The live sessions.
     pub sessions: S,
+    /// The launcher's sessions, for `sessions.list`: how many it holds a place for, a start's and a
+    /// failed one's among them, which `sessions` does not list.
+    pub held: Arc<crate::sandbox::Sessions>,
     /// The daemon's one approver: `approvals.watch` attaches to it.
     pub hub: Arc<Hub>,
     /// The open `sessions/` data directory, for `sessions.changes`.

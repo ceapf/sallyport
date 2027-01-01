@@ -65,7 +65,7 @@ pub(crate) async fn kept(name: &str) -> Kept {
     Kept {
         recording,
         fault,
-        path: session.join(file::FILE),
+        path: session.join(sally_core::recording::FILE_NAME),
         said,
         _folder: folder,
     }

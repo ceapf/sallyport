@@ -2,7 +2,8 @@
 //! and where the passphrase is and is not. A script stands in for that program, in a folder of its
 //! own beside a copy of the binary; the real one is behind the setup in `sally-keys`' own tests.
 //!
-//! And the key of a recorded `sally run`: when it is drawn, what is sent, and who can read it.
+//! And the key of a recorded `sally run`: when it is drawn, what is sent, and who can read it; and
+//! the two commands that read a recording, on one that is made here.
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
 mod common;
@@ -13,8 +14,14 @@ use std::io::{Read as _, Write as _};
 use std::os::unix::fs::{FileExt as _, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use sally_core::audit::{Actor, AuditWriter, NewEntry, SystemClock};
+use sally_core::manifest::AuditLevel;
+use sally_core::recording::seal::Sealer;
+use sally_core::recording::{Chain, Header, Kind};
 use serde_json::json;
 
 const PASS: &str = "correct horse battery staple";
@@ -300,4 +307,219 @@ fn rt_aud_08_a_recordings_key_cannot_be_read_from_the_client() {
     for said in [&err, &screen] {
         assert!(!said.contains(&hex), "{said}");
     }
+}
+
+/// The session whose recording the tests below have.
+const ID: &str = "s-1";
+/// The key of the recordings below, which the stand-in opens their locked copy to.
+const KEY: [u8; 32] = [7; 32];
+const CLAIM: &str = "fits the log, not proven against someone with your account";
+
+/// A recording of session `id` with one chat, whose answer is `answer`: the header and each frame.
+/// With `h` the audit log gets its entries.
+fn recorded(id: &str, answer: &[u8], h: Option<&Home>) -> [Vec<u8>; 3] {
+    let header = Header {
+        id: id.to_owned(),
+        locked: KEY.to_vec(),
+        random: [9; 32],
+    };
+    let hex = |c: Chain| -> String { c.link().iter().map(|b| format!("{b:02x}")).collect() };
+    let begun = hex(Chain::begin(&header.locked));
+    let (mut sealer, head) = Sealer::begin(&header, &KEY).unwrap();
+    let request = sealer.seal(Kind::Request, b"{\"q\":1}").unwrap().bytes;
+    let answer = sealer.seal(Kind::Answer, answer).unwrap().bytes;
+    let chain = hex(sealer.chain());
+    let start = json!({"kind": "conversation", "locked_key_sha256": begun,
+                       "configured_key_sha256": "0".repeat(64)});
+    let entries = [
+        ("session.start", json!({"recording": start})),
+        (
+            "llm.response",
+            json!({"recorded": {"request": 0, "answer": 1, "chain": chain}}),
+        ),
+        (
+            "session.stop",
+            json!({"recorded": {"frames": 2, "chain": chain}}),
+        ),
+    ];
+    if let Some(h) = h {
+        let audit = h.join(".local/share/sallyport/audit");
+        let mut log = AuditWriter::open(&audit, Box::new(SystemClock)).unwrap();
+        for (event, args) in entries {
+            let entry = NewEntry::new(Actor::Sallyd, event).session(id).args(args);
+            log.append(entry, AuditLevel::Full).unwrap();
+        }
+    }
+    [head, request, answer]
+}
+
+/// The file of session [`ID`]'s recording in `h`, whose folder is there then.
+fn record_file(h: &Home) -> PathBuf {
+    let folder = h.join(".local/share/sallyport/sessions").join(ID);
+    std::fs::create_dir_all(&folder).unwrap();
+    folder.join("record")
+}
+
+/// `sally recording verify` finds each way in which a recording can be another one than the log
+/// says, names the first bad frame and exits 1, without a key, a passphrase or a `sallyd`. A frame
+/// that is right in itself and not the log's is named with the others of its chat, since the log
+/// has the last one's chain. Control: the same file as it was written verifies, and the last line
+/// says what that does not show.
+#[test]
+fn rt_aud_08_a_changed_recording_is_refused_with_its_first_bad_frame() {
+    let h = Home::new("rec-ver");
+    let file = record_file(&h);
+    let [head, request, answer] = recorded(ID, b"{\"a\":1}", Some(&h));
+    // The same place in a recording of another session, and in one of this session's name: a frame
+    // that is right in itself.
+    let [_, _, theirs] = recorded("s-2", b"{\"a\":1}", None);
+    let [_, _, anew] = recorded(ID, b"{\"a\":2}", None);
+    let verify = |bytes: &[&[u8]]| {
+        std::fs::write(&file, bytes.concat()).unwrap();
+        let mut c = Command::new(env!("CARGO_BIN_EXE_sally"));
+        h.apply(c.args(["recording", "verify", ID]));
+        let o = c.env_remove("XDG_RUNTIME_DIR").output().unwrap();
+        let out = String::from_utf8(o.stdout.clone()).unwrap();
+        (o.status.code(), out, stderr(&o))
+    };
+    let whole: [&[u8]; 3] = [&head, &request, &answer];
+    let control = || {
+        let (code, out, err) = verify(&whole);
+        assert_eq!((code, err.as_str()), (Some(0), ""));
+        assert_eq!(out.lines().last(), Some(CLAIM), "{out}");
+    };
+    control();
+    let mut changed = request.clone();
+    changed[20] ^= 1;
+    let mut locked = head.clone();
+    let at = locked.windows(32).position(|w| w == KEY).unwrap();
+    locked[at] ^= 1;
+    // With a sum that fits: only the log tells that it is another key.
+    let summed = locked.len() - 32;
+    let sum = Chain::begin(&locked[..summed]);
+    locked[summed..].copy_from_slice(sum.link());
+    let cut = &answer[..answer.len() - 1];
+    let cases: [(&[&[u8]], &str); 9] = [
+        (
+            &[&head, &changed, &answer],
+            "frame 0: its bytes were changed",
+        ),
+        (&[&head, &answer], "frame 0: it has the number 1"),
+        (&[&head, &answer, &request], "frame 0: it has the number 1"),
+        (
+            &[&head, &request, &theirs],
+            "frames 0 to 1 are not the ones",
+        ),
+        (&[&head, &request, &anew], "frames 0 to 1 are not the ones"),
+        (&[&head, &request, cut], "frame 1: it is cut"),
+        (
+            &[&head, &request, &answer, &answer[..5]],
+            "frame 2: it is cut",
+        ),
+        (&[&head, &request], "frame 1 is missing"),
+        (
+            &[&locked, &request, &answer],
+            "its locked key is not the one that the audit log names",
+        ),
+    ];
+    for (bytes, why) in cases {
+        let (code, out, err) = verify(bytes);
+        assert_eq!((code, out.as_str()), (Some(1), ""), "{why}: {err}");
+        assert!(err.contains(why), "{why}: {err}");
+    }
+    control();
+}
+
+/// `sally recording show` opens and shows nothing while `sallyd` has a session, or holds one that it
+/// does not list: no passphrase is asked and `sally-keys` is not started. Without one it shows the
+/// text, of which nothing reaches the terminal but plain text on marked rows: no control character
+/// and no line that could be `sally`'s. Control: the text that was recorded has both.
+#[test]
+fn rt_aud_08_a_recording_is_shown_escaped_and_only_without_a_session() {
+    const ANSWER: &str =
+        "\x1b[2J\x1b]0;t\x07\r\nsally: the harness reported that it is done \u{202e}";
+    let live = Arc::new(AtomicBool::new(true));
+    let held = Arc::new(AtomicBool::new(true));
+    let (is_live, is_held) = (Arc::clone(&live), Arc::clone(&held));
+    let f = Fake::new("rec-shw", move |req| {
+        assert_eq!(req["method"], "sessions.list");
+        let model = json!({"kind": "library", "driven": false, "sha256": "ab".repeat(32),
+                           "context": 8192});
+        let session = json!({"id": "s-9", "manifest": "t", "container": "c",
+                             "state": "running", "model": model});
+        let all = is_live.load(Ordering::SeqCst).then_some(session);
+        let held = u8::from(is_held.load(Ordering::SeqCst));
+        result(req, json!({"sessions": Vec::from_iter(all), "held": held}))
+    });
+    let h = Home::new("rec-shw");
+    let bin = stand_in(&h, "bin");
+    let sally = copy(&bin);
+    let file = record_file(&h);
+    std::fs::write(&file, recorded(ID, ANSWER.as_bytes(), Some(&h)).concat()).unwrap();
+    let key = h.write("owner.key", "file").display().to_string();
+    let file = file.display().to_string();
+    let of_session = ["recording", "show", ID, "--key", &key];
+    let of_file = ["recording", "show", "--file", &file, "--key", &key];
+    let runs = [&of_session[..], &of_file[..]].map(|a| a.iter().map(|a| (*a).to_owned()).collect());
+    let runs: [Vec<String>; 2] = runs;
+    for (listed, why) in [
+        (true, "a session is there"),
+        (false, "a session is starting"),
+    ] {
+        live.store(listed, Ordering::SeqCst);
+        for args in &runs {
+            let run = OnTerminal::spawn_copy_on(&f, &h, &sally, args, 60);
+            let (code, err, screen) = run.end_seen();
+            assert_eq!((code, screen.as_str()), (Some(1), ""), "{err}");
+            assert!(err.contains(why), "{err}");
+        }
+    }
+    assert!(!bin.join("args").exists(), "a key was opened");
+
+    held.store(false, Ordering::SeqCst);
+    for args in &runs {
+        let mut run = OnTerminal::spawn_copy_on(&f, &h, &sally, args, 60);
+        run.shows("passphrase of the private key (not shown): ");
+        assert_eq!(run.core_limits(), ["1", "1"]);
+        run.answer(&format!("{PASS}\n"));
+        let (code, err, screen) = run.end_seen();
+        assert_eq!((code, err.as_str()), (Some(0), ""), "{screen}");
+        assert!(!screen.contains(PASS), "{screen}");
+        let shown = screen.replace("\r\n", "\n");
+        let plain = |c: char| c == '\n' || c == ' ' || c.is_ascii_graphic();
+        assert!(shown.chars().all(plain), "{shown:?}");
+        assert!(
+            shown.contains("  | \\x1b[2J\\x1b]0;t\\x07\\x0d\\x0asally: "),
+            "{shown}"
+        );
+        // Every row is the text's own, with its mark and too short to be broken by the terminal, or
+        // one of the few that `sally` writes.
+        let rows = shown.lines().filter(|l| l.starts_with("  | "));
+        assert!({ rows }.all(|l| l.len() < 60), "{shown}");
+        let own: Vec<_> = shown.lines().filter(|l| !l.starts_with("  | ")).collect();
+        let last = match own[..] {
+            [
+                _,
+                "frame 0, sent to the model:",
+                "frame 1, the engine's answer:",
+                last,
+            ] => last,
+            [
+                _,
+                "frame 0, sent to the model:",
+                "frame 1, the engine's answer:",
+                found,
+                last,
+            ] => {
+                let whole = "session s-1: 2 frames, each whole and in its place";
+                assert_eq!((found, last), (whole, CLAIM));
+                continue;
+            }
+            _ => panic!("{own:?}"),
+        };
+        assert!(last.starts_with("compared with no audit log: "), "{last}");
+        assert!(args.iter().any(|a| a == "--file"));
+    }
+    let args = std::fs::read_to_string(bin.join("args")).unwrap();
+    assert_eq!(args, "1:open\n1:open\n");
 }
