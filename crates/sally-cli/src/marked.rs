@@ -104,7 +104,8 @@ pub(crate) fn tell(err: &mut dyn Sink, line: &str) {
 /// broken before the terminal would break it, and its rows after the first stand behind [`MORE`].
 /// A line that is a marked row already ([`rows_of`]) keeps its mark, and is broken after it. The
 /// first begins in the first column, whatever was typed there before. With no `size` each is
-/// written as it is.
+/// written as it is. On a terminal this keeps a manifest's text from starting a row without a mark
+/// (RT-MAN-05).
 ///
 /// # Errors
 /// The stream takes no more.
