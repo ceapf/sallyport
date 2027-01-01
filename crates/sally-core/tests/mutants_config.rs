@@ -589,6 +589,18 @@ fn a_mutant_is_built_without_the_incremental_cache() {
     }
 }
 
+/// The profile that every mutant is built with leaves the symbol tables out of the programs that
+/// each mutant links anew: they are about two fifths of what that writes, and no test reads them.
+#[test]
+fn a_mutants_programs_have_no_symbol_tables() {
+    let config: toml::Value = toml::from_str(&config_text()).unwrap();
+    let name = config["profile"].as_str().expect("a profile's name");
+    let text = std::fs::read_to_string(root().join("Cargo.toml")).unwrap();
+    let cargo: toml::Value = toml::from_str(&text).unwrap();
+    let strip = cargo["profile"][name].get("strip");
+    assert_eq!(strip.and_then(toml::Value::as_str), Some("symbols"));
+}
+
 /// Block comments nest, so the tail of an outer one stays blank (its `|` adds no operand,
 /// its `{` opens no body) and `/*/` does not close one.
 #[test]

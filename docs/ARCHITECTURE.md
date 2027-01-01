@@ -3343,9 +3343,10 @@ other shards wait, and all of them take about 15 hours. `scripts/nightly-shards.
 job's `make` line runs another target than its rows name. It also fails when such a job could be
 skipped or narrowed: by an `if` other than `always()`, a `needs`, an `exclude` in its matrix, or
 `MAKEFLAGS` anywhere in the workflow.
-Each mutant builds with the `mutants` cargo profile (the test profile without debug info and
-without the compiler's incremental cache, over which it crashed on some mutants) and runs its tests
-under nextest's `mutants` profile (`.config/nextest.toml`, 4 test threads): a
+Each mutant builds with the `mutants` cargo profile (the test profile without debug info, without
+the compiler's incremental cache, over which it crashed on some mutants, and without the symbol
+tables of the programs it links, which no test reads) and runs its tests under nextest's `mutants`
+profile (`.config/nextest.toml`, 4 test threads): a
 test past the 30 s per-test limit is terminated and its mutant counts as caught, and the gate
 lists it in the job summary. A test that runs past the 7.5 s slow period in the unmutated
 baseline fails the gate, which keeps the limit at least 4x the slowest test that runs there. That
