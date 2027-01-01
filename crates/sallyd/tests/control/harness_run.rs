@@ -94,7 +94,7 @@ async fn assert_told(c: &Cx, w: &mut Wire, end: &Value, reason: &str, harness: &
     assert!(!c.x.listed() && c.reg.list().is_empty());
     // Its own reply is the next frame: the end was told once.
     let r = w.call("sessions.list", json!({})).await;
-    assert_eq!(r["result"], json!({"sessions": []}), "{r}");
+    assert_eq!(r["result"], json!({"sessions": [], "held": 0}), "{r}");
     c.x.assert_no_crash();
 }
 
@@ -384,7 +384,7 @@ fn a_session_is_told_closed_as_a_stop_of_it_is_answered() {
         assert!(!c.x.listed());
         // Its own reply is the next frame: the end was told once.
         let r = w.call("sessions.list", json!({})).await;
-        assert_eq!(r["result"], json!({"sessions": []}), "{r}");
+        assert_eq!(r["result"], json!({"sessions": [], "held": 0}), "{r}");
         c.x.assert_no_crash();
     });
 }

@@ -9,8 +9,10 @@
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
 use std::path::PathBuf;
 
+use sally_cli::recording::read::{CLAIM, Kept, verify};
+use sally_core::audit::{Actor, AuditWriter, NewEntry, SystemClock};
 use sally_core::config::recording_key_fingerprint;
-use sally_core::manifest::Cpus;
+use sally_core::manifest::{AuditLevel, Cpus};
 use sally_core::model::fit::EngineSize;
 use sally_core::recording::{End, Kind, open};
 use sallyd::llm::engine::Limits;
@@ -134,6 +136,34 @@ fn entries(c: &Cx) -> String {
     let all = c.x.events.all().into_iter();
     all.map(|(event, args)| format!("{event} {args}\n"))
         .collect()
+}
+
+/// What `sally recording verify` makes of session `id`, whose entries are all there are so far: its
+/// exit code, and its output with its errors. The log is written anew from `sallyd`'s entries,
+/// with the session's end or without it.
+fn verified(c: &Cx, id: &str, ended: bool) -> (u8, String) {
+    let root = &c.x.f.root;
+    let audit = root.join(if ended { "log-ended" } else { "log-cut" });
+    let mut log = AuditWriter::open(&audit, Box::new(SystemClock)).unwrap();
+    for (event, args) in c.x.events.all() {
+        if ended || event != "session.stop" {
+            let entry = NewEntry::new(Actor::Sallyd, event.as_str());
+            log.append(entry.session(id).args(args), AuditLevel::Full)
+                .unwrap();
+        }
+    }
+    drop(log);
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let kept = Kept {
+        state: &root.join(DATA),
+        audit: &audit,
+    };
+    let mut o = sally_cli::commands::Out {
+        out: &mut out,
+        err: &mut err,
+    };
+    let code = verify(id, kept, &mut o);
+    (code, String::from_utf8([out, err].concat()).unwrap())
 }
 
 /// A create that has to go well: its session's id.
@@ -619,8 +649,9 @@ fn rt_aud_08_a_session_whose_recording_cannot_be_made_does_not_start() {
 
 /// Two chats of a harness, whose file has the request as the engine was sent it and the engine's
 /// answer as it came, with the reasoning that the harness did not get; the log names each chat's
-/// two frames with the chain up to them, and `session.stop` the count and the chain's end. The
-/// file is the user's alone, stays after the stop, and no container of the session has it or a
+/// two frames with the chain up to them, and `session.stop` the count and the chain's end. From
+/// these entries `sally recording verify` finds the file whole and every frame named. The file is
+/// the user's alone, stays after the stop, and no container of the session has it or a
 /// folder above it. Neither the file nor an entry has the session's key. Controls: in-test, the
 /// workspace does see the staged folder beside the file, the file has the locked copy and an entry
 /// its SHA-256, and the same session without the setting has no file and no word of one in its
@@ -705,6 +736,16 @@ fn rt_aud_08_a_recorded_chat_is_in_the_file_as_the_log_says() {
         assert_ne!(told[0]["chain"], told[1]["chain"]);
         let stop = all(&c, "session.stop").pop().unwrap();
         assert_eq!(stop["recorded"], json!({"frames": 4, "chain": chain}));
+        // `sally` finds the file where it is, and reads in these entries what it compares. Without
+        // the session's end the two chats' entries alone have to name every frame.
+        let whole = format!("session {id}: 4 frames, each whole and in its place\n");
+        assert_eq!(verified(&c, &id, true), (0, format!("{whole}{CLAIM}\n")));
+        let cut = "the audit log has no end of this session: it still runs, or its end was cut, \
+                   and frames can be missing at the end\n";
+        assert_eq!(
+            verified(&c, &id, false),
+            (0, format!("{whole}{cut}{CLAIM}\n"))
+        );
         // Only the owner's key opens it: nothing of the chats is in the file as text, and the
         // session's key is in neither the file nor an entry, raw or in hex.
         let bytes = std::fs::read(&at).unwrap();
