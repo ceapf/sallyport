@@ -88,9 +88,10 @@ impl<W: Write> Write for Stdio<W> {
         let Some(first) = buf.first() else {
             return Ok(0);
         };
-        // A newline of the text's own ends the cut row as well.
-        if self.cut.get() && *first != b'\n' {
-            self.send(b"\n")?;
+        // A newline of the text's own ends the cut row as well. One that is not taken is a write
+        // that failed: nothing of the text goes on in that row.
+        if self.cut.get() && *first != b'\n' && self.send(b"\n")? == 0 {
+            return Ok(0);
         }
         self.send(buf)
     }
