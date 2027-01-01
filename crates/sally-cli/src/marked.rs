@@ -4,12 +4,12 @@
 //! width would break it, so a long line puts no row without a mark on its screen.
 //! [`crate::streams`] says where a row can lack it all the same.
 
-use std::io::{self, IsTerminal as _, Write};
+use std::io::{self, Write};
 
 use sally_core::text::escaped_rows;
 
 use crate::EXIT_REFUSED;
-use crate::approve::{GUTTER, MIN_COLUMNS, Size, terminal_size};
+use crate::approve::{GUTTER, MIN_COLUMNS, Size};
 
 /// The mark of an item's rows after its first, as long as [`GUTTER`]. A third party can choose
 /// where a row ends and what the next one says, so one item is told from two by the mark alone,
@@ -18,22 +18,10 @@ const MORE: &str = "  : ";
 
 /// A stream that `sally` writes its own lines on, which knows whether it is a terminal: a third
 /// party's words in such a line go on marked rows there ([`Rows::item`]), and stay in the line
-/// anywhere else.
+/// anywhere else. `sally`'s two are in [`crate::stdio`].
 pub trait Sink: Write {
     /// Its size, if it is a terminal.
     fn terminal(&self) -> Option<Size>;
-}
-
-impl Sink for io::Stdout {
-    fn terminal(&self) -> Option<Size> {
-        self.is_terminal().then(|| terminal_size(self))
-    }
-}
-
-impl Sink for io::Stderr {
-    fn terminal(&self) -> Option<Size> {
-        self.is_terminal().then(|| terminal_size(self))
-    }
 }
 
 /// Text kept in memory is no terminal.
@@ -186,6 +174,11 @@ impl<'w, 's> Rows<'w, 's> {
     /// for open that nothing more fits on.
     pub(crate) fn begin_anew(&mut self) {
         self.open = Some(usize::MAX);
+    }
+
+    /// Whether a row is open, or taken for it after a failed write.
+    pub(crate) const fn is_open(&self) -> bool {
+        self.open.is_some()
     }
 
     /// Writes `escaped`, one line that passed the clean-check, as an item of its own: its first row

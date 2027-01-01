@@ -49,6 +49,7 @@ mod pick;
 pub mod recording;
 pub mod run;
 pub mod secrets;
+pub mod stdio;
 pub mod streams;
 #[cfg(test)]
 pub(crate) mod testkit;

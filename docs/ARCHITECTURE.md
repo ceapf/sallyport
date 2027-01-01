@@ -1691,9 +1691,12 @@ so none starts a row as a line of `sally`'s: what a tool gave or the script says
 in `sally models`, and the entries of `sally audit tail`. The first row of an item has the mark
 `  | ` and each later one `  : `, which no text can print there, so one item is not read as two. A
 terminal of less than 6 columns has no room for a mark and a character, and breaks the rows itself;
-one that does not tell its size is taken for 40 columns, and does so if it has fewer. Off a terminal
-each stands in its line, unbroken and with no mark. TODO(#130): readable non-ASCII text passed
-through on a terminal known to take it.
+one that does not tell its size is taken for 40 columns, and does so if it has fewer. An item's rows
+are all cut for one reading of the size, so a terminal made narrower while it is written breaks the
+later ones. After a write that a terminal did not take whole, the next one on either of `sally`'s two
+streams starts a new row, and nothing of the failed one comes later (sally-cli `stdio.rs`). Off a
+terminal each stands in its line, unbroken and with no mark. TODO(#130): readable non-ASCII text
+passed through on a terminal known to take it.
 
 ### 4.2 `agent.sock` — untrusted client (the harness). **Method table is a strict allowlist.**
 

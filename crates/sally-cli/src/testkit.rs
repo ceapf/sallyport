@@ -93,10 +93,11 @@ pub(crate) fn script(folder: &std::path::Path, body: &str) {
     std::fs::remove_file(text).unwrap();
 }
 
-/// A terminal of 10 columns that takes `left` characters, fails once and takes everything from
-/// there; two references to it are two streams on one terminal.
+/// A terminal of 10 columns that takes `left` characters, fails once, and `more` times after that,
+/// and takes everything from there; two references to it are two streams on one terminal.
 pub(crate) struct FailsOnce {
     left: Cell<Option<usize>>,
+    more: Cell<usize>,
     taken: RefCell<String>,
 }
 
@@ -104,8 +105,16 @@ impl FailsOnce {
     pub(crate) fn after(left: usize) -> Self {
         Self {
             left: Cell::new(Some(left)),
+            more: Cell::new(0),
             taken: RefCell::default(),
         }
+    }
+
+    /// It fails twice in a row: the write after the failed one is not taken either.
+    pub(crate) fn twice_after(left: usize) -> Self {
+        let out = Self::after(left);
+        out.more.set(1);
+        out
     }
 
     pub(crate) const SIZE: Size = Size {
@@ -124,7 +133,9 @@ impl io::Write for &FailsOnce {
     fn write(&mut self, b: &[u8]) -> io::Result<usize> {
         let n = self.left.get().map_or(b.len(), |left| left.min(b.len()));
         if n == 0 && !b.is_empty() {
-            self.left.set(None);
+            let more = self.more.get().checked_sub(1);
+            self.left.set(more.map(|_| 0));
+            self.more.set(more.unwrap_or_default());
             return Err(io::ErrorKind::StorageFull.into());
         }
         self.left.set(self.left.get().map(|left| left - n));

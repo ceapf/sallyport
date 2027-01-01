@@ -62,14 +62,16 @@ impl<'w, 's> Side<'w, 's> {
     }
 
     /// Ends its open row, before text of the other stream's `rows`: the two may share one terminal,
-    /// so where the row could not be ended those start with one of their own. A line open off a
-    /// terminal is left as it is.
+    /// so where the row could not be ended those start with one of their own. So they do where they
+    /// have a row open too, which is so only after an end that was not taken: the one written now
+    /// takes the cursor off their row. A line open off a terminal is left as it is.
     fn end_row_before(&mut self, rows: &mut Rows<'_, '_>) -> io::Result<()> {
-        let ended = match self {
-            Self::Marked(own) => own.end(),
-            Self::Plain { .. } => Ok(()),
+        let Self::Marked(own) = self else {
+            return Ok(());
         };
-        if ended.is_err() {
+        let both = own.is_open() && rows.is_open();
+        let ended = own.end();
+        if both || ended.is_err() {
             rows.begin_anew();
         }
         ended
@@ -483,6 +485,30 @@ mod tests {
             let shown = screen.shown();
             assert!(shown.starts_with("  | ab\n  | cdefg\n"), "{shown}");
         }
+    }
+
+    /// The end that was not taken is written before the next piece, behind a row that the other
+    /// stream has open by then: that piece starts a row of its own, and not in the first column
+    /// with no mark. Control: in-test, the end is taken only then.
+    #[test]
+    fn a_row_end_that_comes_late_leaves_no_text_without_a_mark() {
+        let ten = || FailsOnce::SIZE;
+        let screen = FailsOnce::after("  | ab".len());
+        let (mut out, mut err) = (&screen, &screen);
+        let mut o = Out {
+            out: &mut out,
+            err: &mut err,
+        };
+        let sizes = Sizes {
+            out: Some(&ten),
+            err: Some(&ten),
+        };
+        let mut streams = Streams::on(&mut o, sizes);
+        streams.text(Stdout, "ab").unwrap();
+        assert!(streams.text(Stderr, "cd").is_err());
+        streams.text(Stderr, "ef").unwrap();
+        streams.end();
+        assert_eq!(screen.shown(), "  | ab\n  | cd\n\n  | ef\n");
     }
 
     /// Once some of the output was not clean, all of it is so, whatever comes after.

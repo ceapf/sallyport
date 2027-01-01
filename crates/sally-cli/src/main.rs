@@ -13,6 +13,7 @@ use sally_cli::client::{Client, Error, socket_path};
 use sally_cli::commands::{self, Out, failed};
 use sally_cli::given::Given;
 use sally_cli::marked::SizeOf;
+use sally_cli::stdio;
 use sally_cli::streams::Sizes;
 use sally_cli::{
     EXIT_FAILED, EXIT_OK, EXIT_REFUSED, agent, chat, clean, consent, doctor, drill, drive, local,
@@ -428,10 +429,10 @@ fn run(cmd: Cmd) -> u8 {
 /// themselves (`sally run`, `sally drill`, `sally manifest summary --model`); the others come back
 /// as `Err`, a chat with its prompt read and checked.
 fn local(cmd: Cmd, paths: &Paths) -> Result<u8, Remote> {
-    let (mut stdout, mut stderr) = (std::io::stdout(), std::io::stderr());
+    let mut own = stdio::both();
     let mut o = Out {
-        out: &mut stdout,
-        err: &mut stderr,
+        out: &mut own.out,
+        err: &mut own.err,
     };
     Ok(match cmd {
         Cmd::Doctor => doctor::doctor(&doctor::facts(paths), &mut o),
@@ -588,7 +589,10 @@ fn run_secrets(cmd: SecretsCmd, paths: &Paths, o: &mut Out<'_>) -> u8 {
 }
 
 fn run_remote(cmd: Remote, paths: &Paths) -> u8 {
-    let (mut stdout, mut stderr) = (std::io::stdout(), std::io::stderr());
+    let stdio::Both {
+        out: mut stdout,
+        err: mut stderr,
+    } = stdio::both();
     // The terminal first: without one, `approve` exits before it watches.
     let tty = match cmd {
         Remote::Approve => match open_tty() {

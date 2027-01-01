@@ -266,7 +266,7 @@ MUTANTS_WIDE_SHIM := $(addprefix crates/sally-shim/src/,args.rs end.rs entry.rs 
 # for recordings); its clap definitions and main.rs are out. Its tests start no container (a fake daemon on a Unix socket).
 MUTANTS_WIDE_CLI := $(addprefix crates/sally-cli/src/,clean.rs client.rs commands.rs approve.rs \
                     secrets.rs local.rs doctor.rs usage.rs drive.rs run.rs consent.rs models.rs chat.rs marked.rs \
-                    streams.rs pick.rs agent.rs given.rs drill.rs drill/acts.rs drill/folder.rs drill/judge.rs \
+                    stdio.rs streams.rs pick.rs agent.rs given.rs drill.rs drill/acts.rs drill/folder.rs drill/judge.rs \
                     recording.rs recording/keys.rs recording/program.rs recording/session.rs recording/read.rs)
 # The program that makes and opens the keys for recordings; its main.rs is out. tests/setup.rs, which
 # also runs it behind `sally`, is left out: what it adds is the two together.
